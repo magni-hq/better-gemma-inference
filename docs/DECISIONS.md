@@ -770,3 +770,23 @@ Depth 8 adds ≈ 2.9 ms per step for one draft token, far more than a draft pass
 vLLM's `MAX_3D_QUERY_LEN = 8`, so every attention layer leaves the 3D split-K path for the 2D kernel (few CTAs at
 c = 1); depth 10 (D-075) paid the same. Checking the source next; if the limit is only a heuristic, raising it to 16
 would make depth 8–10 pay (depth 10 acceptance 6.42).
+
+**D-079 (2026-11-18) `max3d_qlen`: vLLM's split-K query limit is a heuristic; patch it to an env switch.** vLLM v0.33.0
+`v1/attention/ops/triton_unified_attention.py:37` `MAX_3D_QUERY_LEN = 8` ("longest per-request query run by
+split-K") gates the 3D path (1070-1091); 2D and 3D are one kernel with different grids, and the only hard limit is
+split-K scratch rows, which the backend sizes from the same constant (`backends/triton_attn.py` 175-180) and
+`unified_attention` re-checks (3D → 2D if too few rows). Patch `max3d_qlen` reads `G4_MAX_3D_QLEN` at import
+(unset = 8). `prefill_attn_g4` gains `G4_PREFILL_ATTN_MIN_Q` (runtime routing threshold, default 8) so depth-8+
+verify rows stay on unified attention. Configs `v2-int4-d8-m16` / `v2-int4-d10-m16` set both to 16. Read from
+GitHub after two Modal source-dump jobs were aborted by queue delay.
+
+**D-080 (2026-11-18) 1K × 4: INT4 + depth 7 is +2.4 %; p90 TTFT is set by collisions, not the first burst.**
+Pair (`…-221740Z`, n = 2): B/A 1.013 / 1.034 (≈ 836–846 vs 818–825 tok/s). Per-request TTFTs (40 requests, both
+configs alike): first burst one request ≈ 73–84 ms and three ≈ 267–270 ms; steady-state arrivals (one request joining
+three decoding ones) 85–101 ms; occasionally two arrivals land in the same step and both take ≈ 128–152 ms. InferenceX
+p90 of 40 values is ≈ the 5th-largest, i.e. the second-worst steady-state request: **98 ms in a run without a
+collision, ≈ 150 ms with one** (v1: 98 and 149 in the two A segments). v1's published 152 ms was the unlucky case.
+Backboard's 80.4 ms therefore implies steady-state TTFT ≲ 80 ms and no slow collisions; ours is ≈ 95 ms against
+≈ 70 ms at c = 1, so ≈ 25 ms comes from joining a running batch (waiting for the in-flight ≈ 22 ms step, plus the
+verify rows and draft work in the prefill step). Levers to test: shorter in-flight steps when a request is waiting,
+and a cheaper prefill step (prefill GEMMs at M = 1024 already run at ≈ 87 % of the measured BF16 peak).
