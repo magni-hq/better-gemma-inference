@@ -753,3 +753,20 @@ non-floor item left is the 1.36 ms target LM head, which an exact bounded quanti
 upper bound beats the best lower bound) could cut without changing outputs. Screens now: INT4 draft head
 (`vllm-0.33.0-v2-int4`) and depth 7 at c ≤ 4 (`vllm-0.33.0-v2-d7`, verify q_len 8 keeps the 8-row GEMM tile; depth 10
 needed 16-row tiles).
+
+**D-078 (2026-11-18) INT4 draft head + depth 7: 1.060× v1 at 1K × 1; depth 8 falls off a cliff.** Same-GPU pairs at
+1K × 1 (seed 0, n = 2 each, every pair within 0.3 % of its twin; greedy gate as v1: 8/8 probes, near-ties only):
+
+| config (vs v1 final) | B/A tok/s | acceptance length | step ms (TPOT × AL) |
+|---|---:|---:|---:|
+| `v2-int4` (INT4 head scan, depth 6) | 1.021 / 1.022 | 5.44 (= v1) | 21.4 |
+| `v2-d7` (FP8 head, depth 7 at c ≤ 4) | 1.036 / 1.035 | 5.81 | 22.4 |
+| `v2-int4-d7` | **1.060 / 1.060** | 5.81 | 21.9 |
+| `v2-int4-d8` | 0.959 / 0.962 | 5.93 | 24.8 |
+
+INT4 loses no acceptance at all on these prompts (the exact BF16 rescore of the top 32 recovers every FP8 hit).
+Depth 8 adds ≈ 2.9 ms per step for one draft token, far more than a draft pass. The GEMM bench rules out the linears
+(15.50 ms at M = 7 vs 15.57 ms at M = 14 per forward, `…-gemm_bench-025434`). Suspect: verify q_len 9 exceeds
+vLLM's `MAX_3D_QUERY_LEN = 8`, so every attention layer leaves the 3D split-K path for the 2D kernel (few CTAs at
+c = 1); depth 10 (D-075) paid the same. Checking the source next; if the limit is only a heuristic, raising it to 16
+would make depth 8–10 pay (depth 10 acceptance 6.42).
