@@ -802,3 +802,17 @@ c4 148 / 590; sliding 1K c1 18 / 60, 8K c1 22 / 60 — ≈ 2.2 ms per forward at
 8K × 1. The 0.375-nat flip is a reduction-order effect at a close call, consistent with the acceptance change
 (6.42 → 6.87: different but equally valid trajectories). To adopt: a wider greedy gate (more prompts) must show only
 close calls, and the gain must hold at 8K × 1 and c = 4.
+
+**D-082 (2026-11-18) Depth 10–12 with split-K 16 holds at 8K × 1; depth 12 passes the near-tie gate.** Same-GPU pairs
+vs v1 (seed 0, n = 2 each, twins within 0.3 %):
+
+| config | workload | B/A tok/s | acceptance | greedy gate (8 prompts) |
+|---|---|---:|---:|---|
+| `v2-int4-d8-m16`  | 1K × 1 | 1.062 / 1.059 | 6.08 | 4 near-ties |
+| `v2-int4-d10-m16` | 1K × 1 | 1.146 / 1.144 | 6.87 | 5 near-ties + one 0.375 nats |
+| `v2-int4-d10-m16` | 8K × 1 | 1.156 / 1.156 | 6.45 | (same server config, same gate) |
+| `v2-int4-d12-m16` | 1K × 1 | **1.153 / 1.153** | 7.21 | 5 near-ties, none above 0.25 |
+
+8K × 1 p90 TTFT unchanged (≈ 546 vs 546 ms; prefill does not depend on depth). Depth 12 is now the lead for c ≤ 4: it
+passes the v1 gate unchanged, which also supports D-081's reading of depth 10's flip as a reduction-order close call.
+Article-normalized (v1 × B/A): 1K × 1 ≈ 266, 8K × 1 ≈ 235 tok/s (Backboard 314.1 / 264.4). Next: depth 12 at c = 4.
