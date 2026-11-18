@@ -790,3 +790,15 @@ Backboard's 80.4 ms therefore implies steady-state TTFT ≲ 80 ms and no slow co
 ≈ 70 ms at c = 1, so ≈ 25 ms comes from joining a running batch (waiting for the in-flight ≈ 22 ms step, plus the
 verify rows and draft work in the prefill step). Levers to test: shorter in-flight steps when a request is waiting,
 and a cheaper prefill step (prefill GEMMs at M = 1024 already run at ≈ 87 % of the measured BF16 peak).
+
+**D-081 (2026-11-18) Depth 10 with split-K up to q_len 16: 1.145× v1 at 1K × 1; the 3D path is exact at q_len 11.**
+Pair `v2-int4-d10-m16` vs v1 (`…-222100Z`, 1K × 1, n = 2): **B/A 1.146 / 1.144** (281 vs 245 tok/s), acceptance length
+6.87, step ≈ 23.9 ms. Greedy gate: 8/8 probes; 6 divergent of 8, 5 near-ties (≤ 0.25 nats) and one at 0.375 nats
+(ctx3k-b, token 206) — above the v1 near-tie threshold, so the config is not adopted on this gate alone. Kernel check
+(`attn_bench --q-len 11 --max3d 16`, `…-attn_bench-eeac51`, real Gemma 4 layer shapes, paged cache): 3D path verified
+(scratch written), max |err| vs fp32 reference 0.0039 (global) / 0.0039 (sliding) vs 2D 0.0042 / 0.0042, i.e. as
+exact as the path upstream uses. Per call at q_len 11, 3D vs 2D µs: global 1K c1 17 / 79, c4 35 / 79, 8K c1 54 / 591,
+c4 148 / 590; sliding 1K c1 18 / 60, 8K c1 22 / 60 — ≈ 2.2 ms per forward at 1K × 1 (the D-078 cliff) and ≈ 6 ms at
+8K × 1. The 0.375-nat flip is a reduction-order effect at a close call, consistent with the acceptance change
+(6.42 → 6.87: different but equally valid trajectories). To adopt: a wider greedy gate (more prompts) must show only
+close calls, and the gain must hold at 8K × 1 and c = 4.
