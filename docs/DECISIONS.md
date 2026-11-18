@@ -719,3 +719,7 @@ Working hypotheses, in order of expected payoff (each to be tested, not assumed)
 
 Rules unchanged from v1: same model and precision (BF16 target, outputs checked against the no-speculation reference),
 same-GPU A/B pairs against the article recipe, tune on seed 0, confirm on seeds 1 and 2.
+
+**D-074 (2026-11-18) Campaign limit raised for v2.** The owner approved raising the project limit for the v2 campaign
+(`spend.Caps`, D-073); the per-job limit is unchanged. Screens stay single-workload same-GPU pairs; a full 8-workload
+confirmation is run only for a candidate that wins its screens.
