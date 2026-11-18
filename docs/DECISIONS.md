@@ -723,3 +723,13 @@ same-GPU A/B pairs against the article recipe, tune on seed 0, confirm on seeds 
 **D-074 (2026-11-18) Campaign limit raised for v2.** The owner approved raising the project limit for the v2 campaign
 (`spend.Caps`, D-073); the per-job limit is unchanged. Screens stay single-workload same-GPU pairs; a full 8-workload
 confirmation is run only for a candidate that wins its screens.
+
+**D-075 (2026-11-18) Depth 10 at c ≤ 4 is slower: the draft loop, not acceptance, limits low-concurrency speed.**
+Same-GPU pair (`…-pair-vllm-0.33-vs-vllm-0.33-d40e`, 1K × 1, seed 0, n = 2, ABBA): `vllm-0.33.0-v2-d10` / v1 final =
+**0.966 and 0.965** output tok/s (236.9 vs 245.4). Acceptance length rises 5.44 → 6.42 (+18 %), but the step grows
+21.8 → 26.7 ms (mean TPOT × acceptance length), i.e. ≈ 1.2 ms per extra draft token, while the target forward is
+≈ 16.4 ms (weight read at 1.46 TB/s) and the FP8 draft head ≈ 0.2 ms. Most of each draft step is therefore neither the
+head nor the target. Backboard's 314 tok/s at 1K × 1 needs ≈ 5.4–6.4 tokens per ≈ 17–20 ms step, i.e. a draft step
+well under 0.5 ms. Next: torch profile of the v1 config at 1K × 1 to split a draft step into layers, attention,
+head, sampling and launch gaps; depth stays 6 until the draft step is cheaper. Greedy gate: both configs 8/8 probes,
+only near-tie divergences (≤ 0.25 nats), as in v1.
