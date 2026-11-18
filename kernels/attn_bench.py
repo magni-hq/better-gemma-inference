@@ -73,6 +73,8 @@ def parse_args(argv):
     p.add_argument("--skip-vllm", action="store_true")
     p.add_argument("--skip-mqa", action="store_true")
     p.add_argument("--budget-s", type=float, default=330.0, help="stop starting new cases after this wall time")
+    p.add_argument("--max3d", type=int, default=0,
+                   help="D-079: set vLLM's MAX_3D_QUERY_LEN at runtime (0 = leave upstream 8) so q_len > 8 can run 3D")
     return p.parse_args(argv)
 
 
@@ -443,7 +445,11 @@ def main(argv=None) -> int:
     if not args.skip_vllm:
         try:
             import vllm
+            from vllm.v1.attention.ops import triton_unified_attention as tua
             from vllm.v1.attention.ops.triton_unified_attention import unified_attention as ua
+            if args.max3d:
+                tua.MAX_3D_QUERY_LEN = args.max3d  # read as a module global at call time
+            info["max_3d_query_len"] = tua.MAX_3D_QUERY_LEN
             info["vllm"] = getattr(vllm, "__version__", "?")
             info["unified_attention_params"] = list(inspect.signature(ua).parameters)
         except Exception as e:  # noqa: BLE001
