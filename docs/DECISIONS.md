@@ -733,3 +733,7 @@ head nor the target. Backboard's 314 tok/s at 1K × 1 needs ≈ 5.4–6.4 tokens
 well under 0.5 ms. Next: torch profile of the v1 config at 1K × 1 to split a draft step into layers, attention,
 head, sampling and launch gaps; depth stays 6 until the draft step is cheaper. Greedy gate: both configs 8/8 probes,
 only near-tie divergences (≤ 0.25 nats), as in v1.
+
+**D-076 (2026-11-18) Per-job limit raised.** The owner left the per-job limit to the agent; it is now twice the v1
+value so one container can hold three-config screens or n = 3 pairs at 8K × 64 without splitting jobs. The
+project limit (D-074) is unchanged.
