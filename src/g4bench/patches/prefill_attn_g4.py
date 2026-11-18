@@ -119,6 +119,10 @@ ENV = "G4_PREFILL_ATTN"
 ENV_GLOBAL = "G4_PREFILL_ATTN_GLOBAL"
 ENV_SLIDING = "G4_PREFILL_ATTN_SLIDING"
 MIN_Q = 8   # q_len > MIN_Q -> custom kernel; == MAX_3D_QUERY_LEN (requests vLLM's split-K path could take)
+# Runtime threshold (D-079): G4_PREFILL_ATTN_MIN_Q raises it (e.g. to 16 with max3d_qlen G4_MAX_3D_QLEN=16 so
+# depth-8+ verify rows stay on unified_attention). The text patch keeps MIN_Q (8) as its cheap host prefilter;
+# plan() applies RUNTIME_MIN_Q and returns None (upstream) when no request exceeds it.
+RUNTIME_MIN_Q = max(MIN_Q, int(os.environ.get("G4_PREFILL_ATTN_MIN_Q") or MIN_Q))
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
 LOG2E = 1.4426950408889634
 
@@ -524,11 +528,11 @@ def plan_from_query_start_loc(qsl, num_reqs: int, num_actual_tokens: int, max_qu
     q_len 1..MIN_Q request after one (not the Model Runner V2 order) -> upstream for the whole batch."""
     q = [int(x) for x in qsl[: num_reqs + 1]]
     qlen = [q[i + 1] - q[i] for i in range(num_reqs)]
-    pf = [i for i in range(num_reqs) if qlen[i] > MIN_Q]
+    pf = [i for i in range(num_reqs) if qlen[i] > RUNTIME_MIN_Q]
     if not pf:
         return None
     first = pf[0]
-    if any(0 < qlen[i] <= MIN_Q for i in range(first, num_reqs)):
+    if any(0 < qlen[i] <= RUNTIME_MIN_Q for i in range(first, num_reqs)):
         _once(logging.WARNING, "unordered", "%s: decode request after a prefill in the batch; upstream attention for "
               "such batches", NAME)
         return None
