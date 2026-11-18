@@ -816,3 +816,12 @@ vs v1 (seed 0, n = 2 each, twins within 0.3 %):
 8K × 1 p90 TTFT unchanged (≈ 546 vs 546 ms; prefill does not depend on depth). Depth 12 is now the lead for c ≤ 4: it
 passes the v1 gate unchanged, which also supports D-081's reading of depth 10's flip as a reduction-order close call.
 Article-normalized (v1 × B/A): 1K × 1 ≈ 266, 8K × 1 ≈ 235 tok/s (Backboard 314.1 / 264.4). Next: depth 12 at c = 4.
+
+**D-083 (2026-11-18) Depth 12 at c = 4: +13 % at 1K, +4 % at 8K.** Pairs vs v1 (n = 2): 1K × 4 **1.139 / 1.130**
+(932 tok/s, acceptance 6.92); 8K × 4 1.054 / 1.025 (565 tok/s, acceptance 6.78). Gates clean (near-ties only).
+At 8K × 4 the 52-row verify reads 4 × 8K of KV per layer and each extra draft pass competes with heavier steps, so
+deep speculation pays less; a shallower depth for long contexts would need ISL-aware depth (not in vLLM's
+per-batch-size schedule). p90 TTFT 109 ms at 1K × 4 (collision-dominated, D-080) and 693 ms at 8K × 4.
+Article-normalized estimates (v1 × B/A) vs Backboard 2026-11-18: 1K × 1 266 / 314, 1K × 4 925 / 969, 8K × 1 235 / 264
+(depth 10), 8K × 4 549 / 616. Next: deeper speculation at c = 16 (depth 8 needs `G4_SPLITK_T_FULL` ≥ 144 so the
+global layers stay on split-K at 16 × 9 rows).
