@@ -1,0 +1,76 @@
+vllm 0.33.0
+FIELD enforce_eager = None
+FIELD num_speculative_tokens = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Gt(gt=0)]
+FIELD model = None
+FIELD method = None
+FIELD draft_tensor_parallel_size = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD tensor_parallel_size = None
+FIELD quantization = None
+FIELD moe_backend = None
+FIELD attention_backend = None
+FIELD kv_cache_dtype = None
+FIELD max_model_len = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD revision = None
+FIELD code_revision = None
+FIELD index_share_for_mtp_iteration = None
+FIELD disable_padded_drafter_batch = False
+FIELD disable_eagle_block_drop = False
+FIELD disable_lookahead_block_hashes = False
+FIELD draft_lm_head_quantization = None
+FIELD use_local_argmax_reduction = False
+FIELD use_heterogeneous_vocab = False
+FIELD prompt_lookup_max = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD prompt_lookup_min = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD parallel_drafting = False
+FIELD target_model_config = None
+FIELD target_parallel_config = None
+FIELD num_speculative_tokens_per_batch_size = None
+FIELD draft_model_config = None
+FIELD draft_parallel_config = None
+FIELD suffix_decoding_max_tree_depth = 24
+FIELD suffix_decoding_max_cached_requests = 10000
+FIELD suffix_decoding_max_spec_factor = 1.0
+FIELD suffix_decoding_min_token_prob = 0.1
+FIELD draft_load_config = None
+FIELD rejection_sample_method = 'standard'
+FIELD synthetic_acceptance_rates = None
+FIELD synthetic_acceptance_length = None
+FIELD enable_adaptive_verification = False
+FIELD draft_sample_method = 'greedy'
+FIELD dspark_draft_topk = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD xpress_topc = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=0)]
+FIELD fly_window_size = FieldInfo(annotation=NoneType, required=False, default=None, metadata=[Ge(ge=1)]
+FIELD fly_entropy_threshold = FieldInfo(annotation=NoneType, required=False, default=0.3, metadata=[Ge(ge=0)])
+FIELD fly_entropy_top_k = FieldInfo(annotation=NoneType, required=False, default=3, metadata=[Ge(ge=1)])
+config/speculative.py:484: sharing a KV store and external consumers of KV cache events must use the | same setting.""" | draft_lm_head_quantization: Literal["fp8", "nvfp4"] | None = None | """Quantize the drafter's copy of a target lm_head it shares (EAGLE and | MTP). "fp8" uses per-row weight and per-token activation scales on the
+config/speculative.py:1425: max_model_len=self.max_model_len,  # type: ignore[arg-type] | spec_target_max_model_len=self.target_model_config.max_model_len, | quantization=self.quantization, | enforce_eager=self.target_model_config.enforce_eager, | max_logprobs=self.target_model_config.max_logprobs,
+config/speculative.py:1564: "DSparkV41DraftModel" if is_v41 else "DSparkDraftModel" | ] | self.draft_model_config.quantization = ( | self.target_model_config.quantization | )
+config/speculative.py:1953: ) |  | if self.draft_lm_head_quantization is not None: | # Gemma-4 MTP scores tied embedding rows directly; no lm_head to share. | if self.method not in ("eagle", "eagle3", "mtp") or self.use_gemma4_mtp():
+config/speculative.py:1957: if self.method not in ("eagle", "eagle3", "mtp") or self.use_gemma4_mtp(): | raise ValueError( | "draft_lm_head_quantization is not supported for method " | f"{self.method!r}." | )
+config/speculative.py:1963: if draft is not None and draft.head_dtype != draft.dtype: | raise ValueError( | "draft_lm_head_quantization needs the lm_head to run in the " | f"model dtype, got head_dtype={draft.head_dtype}." | )
+config/vllm.py:3118: if self.speculative_config.enable_adaptive_verification: | unsupported.append("adaptive draft verification") | if self.speculative_config.draft_lm_head_quantization is not None: | unsupported.append("draft lm_head quantization") | 
+model_executor/layers/fused_moe/oracle/fp8.py:359: weight_block_size: list[int], | activation_key: QuantKey, | is_checkpoint_fp8_serialized: bool, | ) -> tuple[list[int], tuple[int, int] | None]: | """Return the TP-adapted block shape and refine factor:
+model_executor/layers/fused_moe/oracle/fp8.py:364: refine if kernels allow, else pad to the TP shard.""" | refined_shape = refine_fp8_moe_block_shape(config, weight_block_size) | if is_checkpoint_fp8_serialized and config.moe_backend != "auto": | kernel_classes = backend_to_kernel_cls(map_fp8_backend(config.moe_backend)) | can_refine = refined_shape is not None and any(
+model_executor/layers/quantization/fp8.py:97: def __init__( | self, | is_checkpoint_fp8_serialized: bool = True, | activation_scheme: str = "dynamic", | ignored_layers: list[str] | None = None,
+model_executor/layers/quantization/fp8.py:98: self, | is_checkpoint_fp8_serialized: bool = True, | activation_scheme: str = "dynamic", | ignored_layers: list[str] | None = None, | weight_block_size: list[int] | None = None,
+model_executor/layers/quantization/fp8.py:105: super().__init__() |  | self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized | if not is_checkpoint_fp8_serialized: | raise ValueError(
+model_executor/layers/quantization/fp8.py:106:  | self.is_checkpoint_fp8_serialized = is_checkpoint_fp8_serialized | if not is_checkpoint_fp8_serialized: | raise ValueError( | "The `fp8` quantization method no longer supports online "
+model_executor/layers/quantization/fp8.py:114: ) |  | if activation_scheme not in ACTIVATION_SCHEMES: | raise ValueError(f"Unsupported activation scheme {activation_scheme}") | self.activation_scheme = activation_scheme
+model_executor/layers/quantization/fp8.py:115:  | if activation_scheme not in ACTIVATION_SCHEMES: | raise ValueError(f"Unsupported activation scheme {activation_scheme}") | self.activation_scheme = activation_scheme | self.ignored_layers = ignored_layers or []
+model_executor/layers/quantization/fp8.py:116: if activation_scheme not in ACTIVATION_SCHEMES: | raise ValueError(f"Unsupported activation scheme {activation_scheme}") | self.activation_scheme = activation_scheme | self.ignored_layers = ignored_layers or [] | self.ignored_layers_match_mode: Literal["exact", "substring", "suffix"] = (
+model_executor/layers/quantization/fp8.py:128: f"dimensions, but got {len(weight_block_size)} dimensions" | ) | if activation_scheme != "dynamic": | raise ValueError( | "The block-wise quantization only supports "
+model_executor/layers/quantization/fp8.py:132: "The block-wise quantization only supports " | "dynamic activation scheme for now, but got " | f"{activation_scheme} activation scheme." | ) | self.weight_block_size = weight_block_size
+model_executor/layers/quantization/fp8.py:160: def from_config(cls, config: dict[str, Any]) -> "Fp8Config": | quant_method = cls.get_from_keys(config, ["quant_method"]) | is_checkpoint_fp8_serialized = "fp8" in quant_method | activation_scheme = cls.get_from_keys(config, ["activation_scheme"]) | ignored_layers = cls.get_from_keys_or(config, ["ignored_layers"], None)
+model_executor/layers/quantization/fp8.py:161: quant_method = cls.get_from_keys(config, ["quant_method"]) | is_checkpoint_fp8_serialized = "fp8" in quant_method | activation_scheme = cls.get_from_keys(config, ["activation_scheme"]) | ignored_layers = cls.get_from_keys_or(config, ["ignored_layers"], None) | weight_block_size = cls.get_from_keys_or(config, ["weight_block_size"], None)
+model_executor/layers/quantization/fp8.py:170: ) | return cls( | is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized, | activation_scheme=activation_scheme, | ignored_layers=ignored_layers,
+model_executor/layers/quantization/fp8.py:171: return cls( | is_checkpoint_fp8_serialized=is_checkpoint_fp8_serialized, | activation_scheme=activation_scheme, | ignored_layers=ignored_layers, | weight_block_size=weight_block_size,
+model_executor/layers/quantization/fp8.py:259: self.weight_block_size = self.quant_config.weight_block_size | self.block_quant = self.weight_block_size is not None | self.act_q_static = self.quant_config.activation_scheme == "static" |  | if self.block_quant:
+model_executor/layers/quantization/fp8.py:502: self.weight_block_size, | kFp8Dynamic128Sym, | self.quant_config.is_checkpoint_fp8_serialized, | ) | )
+model_executor/layers/quantization/fp8.py:511: else: | weight_key = kFp8StaticTensorSym | if self.quant_config.activation_scheme == "static": | activation_key = kFp8StaticTensorSym | elif envs.VLLM_BATCH_INVARIANT:
+model_executor/layers/quantization/fp8.py:651:  | # INPUT_SCALES | if self.quant_config.activation_scheme == "static": | assert not self.block_quant | w13_input_scale = torch.nn.Parameter(
+model_executor/layers/quantization/fp8.py:741:  | # Per tensor kernels require single activation scale. Use the max. | if self.quant_config.activation_scheme == "static": | assert not self.block_quant | assert w13_input_scale is not None and w2_input_scale is not None
+v1/worker/gpu/spec_decode/eagle/utils.py:113: ): | draft_head = target_lm_head | if speculative_config.draft_lm_head_quantization is not None: | draft_head = quantized_lm_head_copy( | target_lm_head, speculative_config.draft_lm_head_quantization
+v1/worker/gpu/spec_decode/eagle/utils.py:115: if speculative_config.draft_lm_head_quantization is not None: | draft_head = quantized_lm_head_copy( | target_lm_head, speculative_config.draft_lm_head_quantization | ) | if draft_lm_head is not None:
+v1/worker/gpu/spec_decode/eagle/utils.py:131: del sh.head | sh.head = draft_head | elif speculative_config.draft_lm_head_quantization is not None: | raise ValueError( | "draft_lm_head_quantization needs a drafter that shares the target lm_head."
+v1/worker/gpu/spec_decode/eagle/utils.py:133: elif speculative_config.draft_lm_head_quantization is not None: | raise ValueError( | "draft_lm_head_quantization needs a drafter that shares the target lm_head." | ) | 
+v1/worker/gpu_worker.py:1581: if draft_model is not None: | # Load through the unquantized target head, as without | # draft_lm_head_quantization; finish re-derives the copies. | share_source_lm_heads(draft_model) | self.weight_transfer_engine.start_weight_update()

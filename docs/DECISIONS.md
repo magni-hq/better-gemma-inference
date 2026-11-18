@@ -737,3 +737,19 @@ only near-tie divergences (≤ 0.25 nats), as in v1.
 **D-076 (2026-11-18) Per-job limit raised.** The owner left the per-job limit to the agent; it is now twice the v1
 value so one container can hold three-config screens or n = 3 pairs at 8K × 64 without splitting jobs. The
 project limit (D-074) is unchanged.
+
+**D-077 (2026-11-18) Profile at 1K × 1: no launch gaps; the draft pass costs ≈ 0.8 ms, the target ≈ 17 ms.** Torch
+profile of the v1 config (`…-hybtok-…-2103`, 3 s window, 138 engine steps, profiler overhead included): GPU idle
+fraction **1.3 %**, so CUDA-graph/launch work cannot buy anything at c = 1. Per step (21.9 ms): target forward
+≈ 17.0 ms (`execute_context` GPU time; weight-read floor ≈ 16.4 ms incl. the 1.36 ms 262144 × 3840 BF16 LM head),
+leaving ≈ 4.9 ms for 6 draft passes ≈ **0.82 ms per draft token**: ≈ 0.37 ms draft GEMMs (≈ 300 MB of draft layer
+weights, floor ≈ 0.21 ms), 0.18 ms FP8 head scan (`_g4_dhq_fp8_scan`), ≈ 0.27 ms attention, norms, top-k and
+small kernels. vLLM 0.33.0 no longer supports online FP8 (`Fp8Config` raises for unserialized checkpoints), so
+FP8 draft layers need a patch or a pre-quantized draft checkpoint (`kernels/spec_quant_probe.py`).
+
+Arithmetic for Backboard's 314 tok/s at 1K × 1: with a ≈ 0.3 ms draft pass, depth 6 gives ≈ 5.44 / 18.8 ms ≈ 290 tok/s
+and depth 8 (acceptance ≈ 6) ≈ 300 tok/s. Reaching 314 likely also needs a cheaper target step; the only large
+non-floor item left is the 1.36 ms target LM head, which an exact bounded quantized scan (rescore every token whose
+upper bound beats the best lower bound) could cut without changing outputs. Screens now: INT4 draft head
+(`vllm-0.33.0-v2-int4`) and depth 7 at c ≤ 4 (`vllm-0.33.0-v2-d7`, verify q_len 8 keeps the 8-row GEMM tile; depth 10
+needed 16-row tiles).
