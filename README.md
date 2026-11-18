@@ -1,28 +1,39 @@
-# gemma4-inference
+# better-gemma-inference
 
-**Stock vLLM 0.33.0, a tuned config and five patches on one GPU: faster than or on par with Backboard's proprietary
-engine on Gemma 4 12B, on almost every number across the board.**
+**Stock vLLM 0.33.0, a tuned config and patches on one GPU, chasing Backboard's revised Gemma 4 12B engine.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0-30a2ff.svg)](https://github.com/vllm-project/vllm/releases/tag/v0.33.0)
 [![GPU: RTX PRO 6000 Blackwell](https://img.shields.io/badge/GPU-RTX%20PRO%206000%20Blackwell-76b900.svg)](#setup)
 
-[Results](#results) · [What we changed](#what-we-changed) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
-
-![Throughput and p90 TTFT speed-up over Backboard, per workload](docs/results-vs-backboard.svg)
-
-- **+5.4% throughput vs Backboard** (geometric mean over 8 workloads), up to **+14%** at concurrency 1.
-- **Lower p90 time-to-first-token at 7 of 8 workloads.**
-- **1.07–1.33× the article's own vLLM recipe**, side by side on the same GPU.
-- **Same model, same precision:** BF16 target, outputs checked against a no-speculation BF16 reference.
+[Targets](#targets) · [v1 results](#v1-results) · [What we changed](#what-we-changed) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
 
 Backboard's [Gemma 4 12B benchmark](https://backboard.io/blog/gemma-4-12b-vllm-sglang-inference) (2026-11-09)
-showed its engine beating vLLM and SGLang everywhere. We reproduced the article's vLLM and SGLang baselines, then
-tuned and patched stock vLLM until it beat Backboard's own numbers.
+showed its engine beating vLLM and SGLang everywhere. Our first round, [gemma4-inference](https://github.com/amw720386/gemma4-inference),
+tuned and patched stock vLLM until it matched or beat those numbers: +5.4% throughput (geometric mean) and lower p90
+TTFT at 7 of 8 workloads. Backboard then shipped a new engine version,
+[Gemma 4 Revisited](https://backboard.io/blog/gemma-4-revisited) (2026-11-18). This repository continues from v1 with
+full history and targets the new numbers.
 
-## Results
+## Targets
 
-One frozen config, [`vllm-0.33.0-best-e8-pfa2-sync-hybtok`](configs/engines/vllm-0.33.0-best-e8-pfa2-sync-hybtok.yaml),
+Backboard's 2026-11-18 numbers ([`configs/targets/backboard-2026-11-18.json`](configs/targets/backboard-2026-11-18.json))
+against our v1 config, and the factor v1 still has to find ([D-073](docs/DECISIONS.md)).
+
+| Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | v1<br><sub>tok/s</sub> | Needed | Backboard<br><sub>p90 TTFT ms</sub> | v1<br><sub>p90 TTFT ms</sub> | Needed |
+|---|---:|---:|---:|---:|---:|---:|
+| 1K × 1  | 314.1  | 231  | 1.36× | 70.6   | 81   | 1.15× |
+| 1K × 4  | 968.7  | 816  | 1.19× | 80.4   | 152  | 1.89× |
+| 1K × 16 | 2636.7 | 2214 | 1.19× | 169.3  | 218  | 1.29× |
+| 1K × 64 | 4246.7 | 3901 | 1.09× | 367.5  | 510  | 1.39× |
+| 8K × 1  | 264.4  | 203  | 1.30× | 501.7  | 552  | 1.10× |
+| 8K × 4  | 616.0  | 528  | 1.17× | 565.8  | 656  | 1.16× |
+| 8K × 16 | 1138.5 | 999  | 1.14× | 1040.0 | 1327 | 1.28× |
+| 8K × 64 | 1333.8 | 1256 | 1.06× | 2040.3 | 3005 | 1.47× |
+
+## v1 results
+
+Against Backboard's 2026-11-09 numbers. One frozen config, [`vllm-0.33.0-best-e8-pfa2-sync-hybtok`](configs/engines/vllm-0.33.0-best-e8-pfa2-sync-hybtok.yaml),
 for all eight workloads.
 
 | Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | Ours¹<br><sub>tok/s</sub> | Throughput<br><sub>speed-up</sub> | Backboard<br><sub>p90 TTFT ms</sub> | Ours<br><sub>p90 TTFT ms</sub> | TTFT<br><sub>speed-up</sub> |
@@ -152,11 +163,11 @@ publishing detailed numbers to compare against.
 ## Citation
 
 ```bibtex
-@misc{gemma4-inference,
-  title  = {gemma4-inference: Open-source vLLM beyond Backboard's published Gemma 4 12B serving numbers},
+@misc{better-gemma-inference,
+  title  = {better-gemma-inference: Open-source vLLM against Backboard's Gemma 4 12B serving numbers},
   author = {Wajibu, Ahamed Mohamed},
   year   = {2026},
-  url    = {https://github.com/amw720386/gemma4-inference}
+  url    = {https://github.com/amw720386/better-gemma-inference}
 }
 ```
 

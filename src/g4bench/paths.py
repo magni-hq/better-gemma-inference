@@ -9,3 +9,4 @@ CONFIGS = REPO / "configs"
 RESULTS = REPO / "results"
 THIRD_PARTY_INFERENCEX = REPO / "third_party" / "inferencex"
 TARGETS = CONFIGS / "targets" / "backboard-2026-11-09.json"
+TARGETS_V2 = CONFIGS / "targets" / "backboard-2026-11-18.json"  # D-073: the revised engine

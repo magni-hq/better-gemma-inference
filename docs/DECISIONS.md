@@ -676,3 +676,46 @@ first-burst outlier; its twin 0.75×). Above 32 running requests the config draf
 (acceptance ratio ≈ 1.00 vs 1.25 below), so 1K × 48 gets the patches' gain but not deeper speculation; whether 6
 drafts pay up to 48 at 1K is untested. The pair launcher's cost estimate now interpolates the article's throughput
 between published concurrencies instead of assuming 50 tok/s for unpublished ones.
+
+**D-073 (2026-11-18) New campaign, new repository: beat Backboard's revised numbers.** Backboard published
+[Gemma 4 Revisited](https://backboard.io/blog/gemma-4-revisited) (2026-11-18): same setup, new engine version, only
+output throughput and p90 TTFT published, transcribed to `configs/targets/backboard-2026-11-18.json`
+(`paths.TARGETS_V2`). The work continues in `better-gemma-inference`, cloned from `gemma4-inference` with full
+history so every v1 run and decision stays traceable. Two findings from the transcription:
+
+- The 2026-11-09 article was re-read on 2026-11-18 and is unchanged (same numbers, same text). The new post's
+  "previous" throughput matches it exactly, but its "previous" p90 TTFT differs at every point (1K × 16 273.6 vs
+  244.6 ms, 1K × 64 509.3 vs 547.3, 8K × 4 818.6 vs 724.1, 8K × 64 3365.6 vs 3102). Both columns are kept.
+- v1 against the 2026-11-09 numbers (final config, same-GPU pairs normalized through the article's vLLM figure):
+  throughput ahead at 6 of 8 workloads (1.02–1.14×) and tied at 8K × 4 (0.996, 95 % CI 0.973–1.020) and 8K × 64
+  (1.00); p90 TTFT ahead at 7 of 8, behind at 8K × 1 (552 vs 548.6 ms). Against the restated TTFT column v1 is also
+  behind at 1K × 64 (510 vs 509.3 ms).
+
+Gap from v1 to the new targets (factor v1 must improve by):
+
+| workload | tok/s target | v1 | needed | p90 TTFT target ms | v1 | needed |
+|---|---:|---:|---:|---:|---:|---:|
+| 1K × 1  | 314.1  | 231  | 1.36× | 70.6   | 81   | 1.15× |
+| 1K × 4  | 968.7  | 816  | 1.19× | 80.4   | 152  | 1.89× |
+| 1K × 16 | 2636.7 | 2214 | 1.19× | 169.3  | 218  | 1.29× |
+| 1K × 64 | 4246.7 | 3901 | 1.09× | 367.5  | 510  | 1.39× |
+| 8K × 1  | 264.4  | 203  | 1.30× | 501.7  | 552  | 1.10× |
+| 8K × 4  | 616.0  | 528  | 1.17× | 565.8  | 656  | 1.16× |
+| 8K × 16 | 1138.5 | 999  | 1.14× | 1040.0 | 1327 | 1.28× |
+| 8K × 64 | 1333.8 | 1256 | 1.06× | 2040.3 | 3005 | 1.47× |
+
+Working hypotheses, in order of expected payoff (each to be tested, not assumed):
+
+1. **Much deeper speculation at low concurrency.** v1 acceptance length is ≈ 5.0 of 7 at depth 6 with near-flat
+   verify cost at c ≤ 4 (the target forward is weight-read bound). Backboard's 1K × 1 (314 tok/s ≈ 5+ tokens per
+   ≈ 17 ms step) implies depth ≈ 10–12 with a cheap draft. Levers: depth 8–12 per batch size, INT4 draft-head scan
+   (already in `mtp_draft_head_q`), CUDA-graphed multi-step drafting.
+2. **First-burst TTFT.** 1K × 4 p90 TTFT 152 ms vs 80.4 means simultaneous arrivals are not prefilled together in
+   one step (4 × 1K tokens is ≈ 25 ms of compute). Trace admission and step timing for the burst; fix scheduling,
+   then make prefill and draft prefill one graph launch where possible.
+3. **Prefill under load (8K × 16/64 TTFT, 1.28–1.47×).** Prefill priority / chunk placement so new prompts are not
+   queued behind decode steps; faster global-layer prefill attention.
+4. **High-concurrency throughput (1.06–1.09×).** Depth 6 above 32 requests (untested, D-072), fused draft loop.
+
+Rules unchanged from v1: same model and precision (BF16 target, outputs checked against the no-speculation reference),
+same-GPU A/B pairs against the article recipe, tune on seed 0, confirm on seeds 1 and 2.
