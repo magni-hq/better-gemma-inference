@@ -1040,3 +1040,17 @@ checked against vLLM v0.33.0: GELU tanh, gate = first half of gate_up, plain `w�
 config saves only 4–8 µs per pass (16.6 at M 32), ≈ 0.4 % of a depth-12 step. The removed launches were not where the
 time is: the W8A16 GEMVs are already near their tile floors at these sizes. Norm fold skipped (every draft norm shares
 an Inductor kernel with a residual add whose output is still needed). Switch stays (off).
+
+**D-106 (2026-11-19) Fused draft head: no gain on the full vocabulary; a generic vocabulary subset does not pay.**
+Bench (`draft_head_scan_v2_bench`, subagent `be69538`, real head, CUDA graphs): full vocabulary, M = 1/4/16: old (scan +
+`torch.topk` + rescore) 129.9 / 133.1 / 134.1 µs vs fused (scan + one merge-and-rescore kernel) 130.1 / 129.4 /
+131.3 µs — the merge costs what `gatherTopK` did; the v1 scan is already at 89 % of its 94.8 µs floor (`tiled=1`:
+92 %, −3 µs). Fused picks identical tokens (fused = old on both test sets). Subsets (rows scanned, M = 1): 32K →
+32.6 µs, 64K → 42.2 µs, ≈ 90 µs saved per pass. But at depth 12 acceptance is very sensitive to per-token agreement
+(p 0.90 → 0.87 drops the depth-12 expected acceptance ≈ 15 %), so a subset must cover ≳ 99.5 % of generated tokens. A generic subset
+(Gemma SentencePiece ids are roughly frequency-ordered; single characters and punctuation sit at ≈ 236 000–238 000)
+covers, on held-out seed-1/2 generations: first 64K ids + that block 96.9 %, first 98K + block 98.9 % — not enough.
+The benchmark's own generations use only 941 distinct tokens (the model mostly explains that the prompt is random
+characters), so a subset fitted to them would cover ≈ 100 %, but that is fitting to the test set; not done. Neither
+switch is adopted. With D-105, the draft pass is near its practical floor for exact-output, per-kernel changes; what
+is left would need a single persistent kernel for the whole draft model.
