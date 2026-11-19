@@ -73,12 +73,20 @@ GLOBAL_VARIANTS = {v.name: v for v in [
     Variant("g_m16_n32_d512", 16, 32, 512, 512, 4, 1),    # 1 node per program (vLLM-like packing) - control
     Variant("g_m64_n32_dv256", 64, 32, 64, 256, 8, 2),    # 4 nodes, Q in 64-wide chunks, 2 dv programs
     Variant("g_m64_n16_dv512", 64, 16, 64, 512, 8, 1),    # 4 nodes, full dv (128 fp32 acc regs/thread: may spill)
+    # D-115: row blocks re-read the whole K/V range from L2 (49 nodes = 49 x m16 blocks on the 1-KV-head layer);
+    # bigger row blocks with Q kept in registers and only V / output columns split cut that traffic 2-4x.
+    Variant("g_m64_n32_d512_dv256", 64, 32, 512, 256, 8, 1),   # 4 nodes, Q in regs, 2 dv programs
+    Variant("g_m32_n32_d512_dv256", 32, 32, 512, 256, 4, 1),   # 2 nodes, Q in regs, 2 dv programs
+    Variant("g_m128_n16_d512_dv128", 128, 16, 512, 128, 8, 1),  # 8 nodes, Q in regs, 4 dv programs
 ]}
 SLIDING_VARIANTS = {v.name: v for v in [
     Variant("s_m32_n32_d256", 32, 32, 256, 256, 4, 2),    # 16 nodes x 2 heads per program
     Variant("s_m64_n32_d256", 64, 32, 256, 256, 8, 2),    # 32 nodes x 2 heads
     Variant("s_m16_n32_d256", 16, 32, 256, 256, 4, 2),    # 8 nodes x 2 heads
     Variant("s_m64_n64_d256", 64, 64, 64, 256, 8, 2),     # Q in chunks, bigger KV tiles
+    Variant("s_m64_n32_d256_dv128", 64, 32, 256, 128, 4, 2),   # 32 nodes, Q in regs, 2 dv programs
+    Variant("s_m128_n32_d256_dv128", 128, 32, 256, 128, 8, 2),  # 64 nodes (all of a 49-node tree), 2 dv programs
+    Variant("s_m128_n16_d256_dv64", 128, 16, 256, 64, 8, 2),    # 64 nodes, 4 dv programs
 ]}
 DEFAULT_GLOBAL = "g_m32_n32_d512"
 DEFAULT_SLIDING = "s_m32_n32_d256"

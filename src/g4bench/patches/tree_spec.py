@@ -243,13 +243,14 @@ class TreeConfig:
                     raise ValueError(f"{ENV}: budget {n} must be D * k with D = {self.depth}, 2 <= k <= 8, N + 1 "
                                      f"<= {MAX_NODES}")
                 self.k[n] = n // self.depth
-        self.variant = {"global": env.get("G4_TREE_ATTN_GLOBAL", "").strip() or "g_m32_n32_d512",
-                        "sliding": env.get("G4_TREE_ATTN_SLIDING", "").strip() or "s_m32_n32_d256"}
+        # "" = per-shape table (SHAPE_TABLE), else one variant for every shape
+        self.variant = {"global": env.get("G4_TREE_ATTN_GLOBAL", "").strip(),
+                        "sliding": env.get("G4_TREE_ATTN_SLIDING", "").strip()}
         self.splits = {"global": env.get("G4_TREE_SPLITS_GLOBAL", "").strip() or DEFAULT_SPLITS["global"],
                        "sliding": env.get("G4_TREE_SPLITS_SLIDING", "").strip() or DEFAULT_SPLITS["sliding"]}
         for kind, v in self.splits.items():
-            if v != "auto" and int(v) < 1:
-                raise ValueError(f"G4_TREE_SPLITS_{kind.upper()} must be 'auto' or >= 1")
+            if v not in ("auto", "table") and int(v) < 1:
+                raise ValueError(f"G4_TREE_SPLITS_{kind.upper()} must be 'table', 'auto' or >= 1")
         self.min_split_tokens = int(env.get("G4_TREE_MIN_SPLIT_TOKENS", "").strip() or 128)
         self.log_every = int(env.get("G4_TREE_LOG_EVERY", "").strip() or 200)
 
@@ -650,12 +651,30 @@ VARIANTS = {  # name -> (block_m, block_n, block_d, block_dv, warps, stages); = 
     "s_m64_n32_d256": (64, 32, 256, 256, 8, 2),
     "s_m16_n32_d256": (16, 32, 256, 256, 4, 2),
     "s_m64_n64_d256": (64, 64, 64, 256, 8, 2),
+    "g_m64_n32_d512_dv256": (64, 32, 512, 256, 8, 1),
+    "g_m32_n32_d512_dv256": (32, 32, 512, 256, 4, 1),
+    "g_m128_n16_d512_dv128": (128, 16, 512, 128, 8, 1),
+    "s_m64_n32_d256_dv128": (64, 32, 256, 128, 4, 2),
+    "s_m128_n32_d256_dv128": (128, 32, 256, 128, 8, 2),
+    "s_m128_n16_d256_dv64": (128, 16, 256, 64, 8, 2),
 }
 MAX_SPLITS = 16
 # Default context splits per layer type (G4_TREE_SPLITS_*). Milestone-1 profile (D-113): the old auto rule (programs
 # >= 2 x SMs, up to 16 splits) plus a separate merge kernel cost 31 + 15 us per layer at 49 nodes; the Phase 1 bench
 # (results/kernels/*tree_verify_attn_bench*) has sliding best at 4 splits and global improving up to ~8.
-DEFAULT_SPLITS = {"global": "8", "sliding": "4"}
+DEFAULT_SPLITS = {"global": "table", "sliding": "table"}
+# Per-shape defaults (variant, splits) from the split sweep results/kernels/20261119T235033Z-tree_verify_attn_bench-
+# bddd4d (min split tokens 128): the entry minimising cold us at 1K + 8K context (splits are baked into the CUDA
+# graphs per (requests, nodes), so one choice must serve every context; the device-side min_per adapts). Key:
+# (layer type, requests) -> [(max nodes, variant, splits)], first bucket with nodes <= max wins; beyond the last
+# bucket / more requests: G4_TREE_ATTN_* variant and the auto split rule.
+SHAPE_TABLE = {
+    ("global", 1): [(25, "g_m32_n32_d512", 8), (45, "g_m16_n32_d512", 8), (49, "g_m16_n32_d512", 16),
+                    (64, "g_m32_n32_d512", 16)],
+    ("global", 2): [(25, "g_m16_n32_d512", 16), (45, "g_m32_n32_d512", 4), (64, "g_m32_n32_d512", 16)],
+    ("sliding", 1): [(64, "s_m16_n32_d256", 4)],
+    ("sliding", 2): [(25, "s_m16_n32_d256", 4), (64, "s_m64_n32_d256", 4)],
+}
 
 
 GEMMA4_SHAPES = {"global": (1, 512, 16), "sliding": (8, 256, 16)}  # (KV heads, head_dim, q heads) fallback
@@ -814,6 +833,9 @@ class TreeRuntime:
         self.propose_n = 0
         self.bound = False
         self.compactor_cache = None
+        self.shape_cfg: dict = {}
+        self.ws: dict = {}
+        self.sms = 0
         self.counters = None
         self.tree_steps = 0
         self.checked: set = set()
@@ -847,8 +869,7 @@ class TreeRuntime:
         self.dstats = st
         if self.cfg.side:
             B = self.cfg.rows_per_req
-            if not getattr(spec, "supports_decode_metadata_update", False):
-                raise RuntimeError(f"{NAME}: side chains need the fused draft decode (decode metadata update)")
+            # (spec.supports_decode_metadata_update is configured later, in set_attn: checked per propose)
             if self.max_tree_reqs * B > min(int(runner.max_num_reqs), st["rows"]):
                 raise RuntimeError(f"{NAME}: {self.max_tree_reqs} requests x {B} draft rows > max_num_reqs")
             self.side_idx = {}
@@ -866,21 +887,25 @@ class TreeRuntime:
         # makes head counts / head dims per-layer attributes; global config reads raise in transformers 5.x).
         self.shapes, H = layer_shapes(runner.compilation_config.static_forward_context)
         nmax = max(self.cfg.budgets) + 1
+        self.shape_cfg = {}
         self.ws = {}
-        for kind, (kvh, hd, _) in self.shapes.items():
-            var = self._variant(kind)
-            H = self.shapes[kind][2]
-            # the largest split count any tree batch size 1..max_tree_reqs bakes (graphs per batch size)
-            s = max(self._splits(kind, r, n, H // kvh, kvh, hd, var, capacity_check=False)
-                    for r in range(1, self.max_tree_reqs + 1) for n in range(2, nmax + 1))
-            if s > 1:
-                rp = rows_padded(nmax, H // kvh, var[0])
-                bh = self.max_tree_reqs * kvh
-                n_prog0 = _cdiv(nmax * (H // kvh), var[0]) * (hd // var[3])
-                self.ws[kind] = ((torch.empty((bh, s + 1, rp, hd), dtype=torch.float32, device=dev),
-                                  torch.empty((bh, s + 1, rp), dtype=torch.float32, device=dev),
-                                  torch.empty((bh, s + 1, rp), dtype=torch.float32, device=dev),
-                                  torch.zeros(bh * n_prog0, dtype=torch.int32, device=dev)), s, rp, bh)
+        for kind, (kvh, hd, hq) in self.shapes.items():
+            group = hq // kvh
+            need_acc = need_ml = need_cnt = 0
+            for r in range(1, self.max_tree_reqs + 1):
+                for n in range(2, nmax + 1):
+                    var, sp = self._shape(kind, r, n, group, kvh, hd)
+                    if sp > 1:
+                        rp = rows_padded(n, group, var[0])
+                        need_acc = max(need_acc, r * kvh * (sp + 1) * rp * hd)
+                        need_ml = max(need_ml, r * kvh * (sp + 1) * rp)
+                        need_cnt = max(need_cnt, r * kvh * _cdiv(n * group, var[0]) * (hd // var[3]))
+            if need_acc:
+                # flat buffers viewed per launch; counters start at zero and every launch leaves them at zero
+                self.ws[kind] = (torch.empty(need_acc, dtype=torch.float32, device=dev),
+                                 torch.empty(need_ml, dtype=torch.float32, device=dev),
+                                 torch.empty(need_ml, dtype=torch.float32, device=dev),
+                                 torch.zeros(need_cnt, dtype=torch.int32, device=dev))
         # host -> device staging for the per-step tree rows (pinned: the copy never blocks the host)
         self.stage_host = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32).pin_memory()
         self.stage_dev = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32, device=dev)
@@ -890,26 +915,44 @@ class TreeRuntime:
                          "reqs": torch.zeros((), dtype=torch.int64, device=dev),
                          "hist": torch.zeros(self.width, dtype=torch.int64, device=dev)}
         self.bound = True
-        logger.info("g4bench tree_spec: budgets %s (k %s, depth %d) at batch sizes <= %d; chain counts %s; attention "
-                    "%s / %s, splits %s, min split tokens %d; workspace %s", self.cfg.budgets, self.cfg.k,
-                    self.cfg.depth, self.max_tree_reqs, sorted(chain_ks), self.cfg.variant["global"],
-                    self.cfg.variant["sliding"], self.cfg.splits, self.cfg.min_split_tokens,
-                    {k: (v[1], v[2], v[3]) for k, v in self.ws.items()})
+        logger.info("g4bench tree_spec: budgets %s (k %s, depth %d, side %d) at batch sizes <= %d; chain counts "
+                    "%s; attention variants %s, splits %s, min split tokens %d; workspace floats %s",
+                    self.cfg.budgets, self.cfg.k, self.cfg.depth, self.cfg.side, self.max_tree_reqs,
+                    sorted(chain_ks), self.cfg.variant, self.cfg.splits, self.cfg.min_split_tokens,
+                    {k: v[0].numel() for k, v in self.ws.items()})
 
-    def _variant(self, kind):
-        name = self.cfg.variant[kind]
+    def _shape(self, kind, R, max_nodes, group, kvh, hd):
+        """(variant tuple, splits) for one launch shape; cached (host only, no device work)."""
+        key = (kind, R, max_nodes)
+        hit = self.shape_cfg.get(key)
+        if hit is not None:
+            return hit
+        name, sp = self.cfg.variant[kind], self.cfg.splits[kind]
+        row = next((e for e in SHAPE_TABLE.get((kind, R), ()) if max_nodes <= e[0]), None)
+        if not name:
+            name = row[1] if row is not None else ("g_m32_n32_d512" if kind == "global" else "s_m32_n32_d256")
         if name not in VARIANTS or not name.startswith(kind[0] + "_"):
             raise ValueError(f"{NAME}: unknown {kind} variant {name!r}; known: {sorted(VARIANTS)}")
-        return VARIANTS[name]
+        var = VARIANTS[name]
+        if sp == "table":
+            sp = str(row[2]) if row is not None else "auto"
+        s_ = int(sp) if sp != "auto" else auto_splits(R, kvh, max_nodes, group, hd, var, self.sms)
+        self.shape_cfg[key] = (var, s_)
+        return var, s_
 
-    def _splits(self, kind, R, max_nodes, group, kvh, hd, var, capacity_check=True):
-        raw = self.cfg.splits[kind]
-        s = int(raw) if raw != "auto" else auto_splits(R, kvh, max_nodes, group, hd, var, self.sms)
-        if capacity_check and s > 1:
-            w = self.ws.get(kind)
-            if (w is None or s > w[1] or rows_padded(max_nodes, group, var[0]) > w[2] or R * kvh > w[3]):
-                return 1
-        return s
+    def _workspace(self, kind, R, max_nodes, group, kvh, hd, var, sp):
+        """SPLIT-mode views into the flat per-kind buffers, or None (DIRECT) if they would not fit."""
+        w = self.ws.get(kind)
+        if w is None:
+            return None
+        rp = rows_padded(max_nodes, group, var[0])
+        bh = R * kvh
+        n_acc, n_ml = bh * (sp + 1) * rp * hd, bh * (sp + 1) * rp
+        n_cnt = bh * _cdiv(max_nodes * group, var[0]) * (hd // var[3])
+        if n_acc > w[0].numel() or n_ml > w[1].numel() or n_cnt > w[3].numel():
+            return None
+        return (w[0][:n_acc].view(bh, sp + 1, rp, hd), w[1][:n_ml].view(bh, sp + 1, rp),
+                w[2][:n_ml].view(bh, sp + 1, rp), w[3])
 
     # ---------------------------------------------------------------------------------------------- inputs
     def inputs(self, runner, input_batch) -> None:
@@ -1010,9 +1053,10 @@ class TreeRuntime:
             logger.info("g4bench tree_spec: tree verify attention on %s layers (head_dim %d, %d KV heads, window %d)",
                         kind, head_dim, kvh, window)
         R = int(md.seq_lens.shape[0]) if plan.pure else plan.n_tree
-        var = self._variant(kind)
-        s = self._splits(kind, R, plan.max_nodes, group, kvh, head_dim, var)
-        ws = self.ws[kind][0] if s > 1 else None
+        var, s = self._shape(kind, R, plan.max_nodes, group, kvh, head_dim)
+        ws = self._workspace(kind, R, plan.max_nodes, group, kvh, head_dim, var, s) if s > 1 else None
+        if ws is None:
+            s = 1
         tree_verify_attention(q, key_cache, value_cache, md.block_table[:R], md.seq_lens[:R],
                               md.query_start_loc[:R + 1], self.depth_b, self.anc_b, out, impl.scale, window,
                               plan.max_nodes, s, var, ws, self.cfg.min_split_tokens)
@@ -1152,6 +1196,8 @@ class TreeRuntime:
             why = "logprobs requested"
         elif getattr(input_batch, "has_structured_output_reqs", False):
             why = "structured output"
+        elif self.cfg.side and not getattr(runner.speculator, "supports_decode_metadata_update", False):
+            why = "side chains need the fused draft decode loop (draft attention cannot update metadata in place)"
         if why is not None:
             _once(logging.WARNING, ("ineligible", why.split()[0]), "%s: tree budget %d but %s; upstream %d-deep chain "
                   "for such steps", NAME, int(num_spec), why, int(num_spec))

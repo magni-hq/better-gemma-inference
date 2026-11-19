@@ -317,7 +317,7 @@ def test_tree_configs_are_lead_plus_tree(name, n, k, side):
 # ------------------------------------------------------------------------------------------------ config / shapes
 def test_tree_config_validation():
     c = P.TreeConfig({P.ENV: "24, 48", "G4_TREE_SPLITS_GLOBAL": "4"})
-    assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "4"}
+    assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "table"}
     assert c.min_split_tokens == 128 and c.log_every == 200
     for bad in ("", "12", "50", "108", "x"):
         with pytest.raises(ValueError):
@@ -603,7 +603,8 @@ def test_auto_splits():
     assert P.auto_splits(2, 8, 49, 2, 256, s, 188) == 4
     assert P.auto_splits(64, 8, 49, 2, 256, s, 188) == 1
     c = P.TreeConfig({P.ENV: "48"})
-    assert c.splits == {"global": "8", "sliding": "4"} and P.TreeConfig({P.ENV: "48", "G4_TREE_SPLITS_GLOBAL": "auto"}).splits["global"] == "auto"
+    assert c.splits == {"global": "table", "sliding": "table"} and c.variant == {"global": "", "sliding": ""}
+    assert P.TreeConfig({P.ENV: "48", "G4_TREE_SPLITS_GLOBAL": "auto"}).splits["global"] == "auto"
 
 
 def test_layer_shapes_from_attention_impls():
@@ -746,3 +747,46 @@ def test_side_chain_draft_rows_build_the_template_tree(L, R):
     # not a side step: unchanged counts
     rt.propose_tree = False
     assert rt.side_expand(spec, batch, R, N) == R and rt.side_restore(spec, R) == R
+
+
+def test_shape_table_lookup_overrides_and_workspace_views():
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: "48"}))
+    rt.sms, rt.shape_cfg = 188, {}
+    g, s_ = P.VARIANTS["g_m16_n32_d512"], P.VARIANTS["s_m64_n32_d256"]
+    assert rt._shape("global", 1, 49, 16, 1, 512) == (g, 16)
+    assert rt._shape("global", 1, 13, 16, 1, 512) == (P.VARIANTS["g_m32_n32_d512"], 8)
+    assert rt._shape("sliding", 2, 49, 2, 8, 256) == (s_, 4)
+    assert rt._shape("sliding", 1, 55, 2, 8, 256) == (P.VARIANTS["s_m16_n32_d256"], 4)
+    v, sp = rt._shape("global", 3, 49, 16, 1, 512)        # beyond the table: default variant, auto splits
+    assert v == P.VARIANTS["g_m32_n32_d512"] and sp == P.auto_splits(3, 1, 49, 16, 512, v, 188)
+    for name in P.SHAPE_TABLE.values():
+        for _, var, _ in name:
+            assert var in P.VARIANTS
+    rt2 = P.TreeRuntime(P.TreeConfig({P.ENV: "48", "G4_TREE_ATTN_SLIDING": "s_m128_n32_d256_dv128",
+                                      "G4_TREE_SPLITS_SLIDING": "8"}))
+    rt2.sms, rt2.shape_cfg = 188, {}
+    assert rt2._shape("sliding", 1, 49, 2, 8, 256) == (P.VARIANTS["s_m128_n32_d256_dv128"], 8)
+    with pytest.raises(ValueError):
+        P.TreeRuntime(P.TreeConfig({P.ENV: "48", "G4_TREE_ATTN_GLOBAL": "s_m16_n32_d256"}))._shape(
+            "global", 1, 49, 16, 1, 512)
+    # flat workspace views (DIRECT when a launch would not fit)
+    rt.ws = {"global": (torch.empty(2 * 17 * 784 * 512), torch.empty(2 * 17 * 784), torch.empty(2 * 17 * 784),
+                        torch.zeros(2 * 49, dtype=torch.int32))}
+    w = rt._workspace("global", 1, 49, 16, 1, 512, g, 16)
+    assert w[0].shape == (1, 17, 784, 512) and w[1].shape == (1, 17, 784) and w[3].numel() == 98
+    assert rt._workspace("global", 3, 49, 16, 1, 512, g, 16) is None
+    assert rt._workspace("sliding", 1, 49, 2, 8, 256, s_, 4) is None
+
+
+def test_draft_steps_refuses_side_chains_without_fused_decode():
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: "45", "G4_TREE_SIDE": "2"}))
+    rt.bound, rt.max_tree_reqs = True, 2
+    temp = np.zeros(8, dtype=np.float32)
+    ss = types.SimpleNamespace(temperature=types.SimpleNamespace(np=temp), num_logprobs=np.full(8, -1))
+    spec = types.SimpleNamespace(supports_decode_metadata_update=False)
+    runner = types.SimpleNamespace(speculator=spec, sampler=types.SimpleNamespace(
+        sampling_states=ss, needs_logits_processing=np.zeros(8, bool)))
+    b = types.SimpleNamespace(num_reqs=1, idx_mapping_np=np.array([0]), has_structured_output_reqs=False)
+    assert rt.draft_steps(runner, b, 45) is None and not rt.propose_tree
+    spec.supports_decode_metadata_update = True
+    assert rt.draft_steps(runner, b, 45) == 45 and rt.propose_tree   # side mode: the budget picks the graphs
