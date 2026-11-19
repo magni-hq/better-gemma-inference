@@ -1123,3 +1123,11 @@ acceptance 7.92 vs 7.41, sibling accepted in 43 % of steps, step ≈ 26.6 vs 24.
 nodes) **1.000 / 1.000**, acceptance 7.81, sibling 26 %, step ≈ 25.6 ms. Token gain matches the D-110 simulation for leaves
 (+5–7 %); the verify step costs ≈ +1.35 ms (24 nodes) / +2.4 ms (48 nodes), more than the attention bench alone (≈ +0.3 /
 +0.6 ms). Next: profile a tree step, cut the verify overhead, then side chains (simulated +13–20 % tokens).
+
+**D-114 (2026-11-19) Tree step profile: attention splits and host gaps are the overhead.** Torch profile of
+`v2-lead-tree1` at 1K × 1 (`…-dabb`): target GPU ≈ 19.4 ms per step vs ≈ 17 ms for the chain. Tree attention
+`_tree_attn_partial` 1.48 ms + `_tree_attn_merge` 0.68 ms per step ≈ 2.16 ms vs ≈ 0.9 ms for vLLM's chain kernel (the
+2×SMs split rule over-splits 49 rows); GEMMs unchanged; LM head +0.12 ms. GPU idle 5.4 % (chain 1.3 %): ≈ 1.1 ms per
+step of gaps before the target forward (after a device-to-device copy, between small elementwise kernels, pageable
+host-to-device copies) from the tree hooks' host work. Fixes (device-side metadata, pinned buffers, fewer splits /
+fused merge) are expected to move the 48-node tree from 0.97× to ≈ +5 %; side chains follow.
