@@ -507,7 +507,8 @@ def build_for(model) -> dict | None:
 
 # D-093: the draft only proposes tokens (the target verifies every one), so its attention may be approximate. Each
 # draft pass re-reads the target's KV through the 4 shared-KV draft layers (D-092: ~2.4 ms per step at 1K x 16).
-# G4_DRAFT_ATTN_WINDOW=N makes every draft attention layer a sliding window of the last N tokens: unified_attention
+# G4_DRAFT_ATTN_WINDOW=N shrinks every draft sliding-window attention layer to the last N tokens (full-attention
+# draft layers are left alone): unified_attention
 # derives its tile loop bounds from SLIDING_WINDOW, so older KV tiles are not read at all. Unset/0: upstream windows.
 ENV_DRAFT_WINDOW = "G4_DRAFT_ATTN_WINDOW"
 
@@ -524,7 +525,11 @@ def limit_draft_attention(model, environ=None) -> list:
         if not (isinstance(sw, tuple) and len(sw) == 2):
             continue
         old = sw[0] + 1 if sw[0] >= 0 else None          # window in tokens, None = full attention
-        if old is not None and old <= n:
+        if old is None:
+            # Full-attention (head_dim 512) layers keep full attention: a windowed head_dim-512 variant of
+            # unified_attention needs 116 KB shared memory on sm_120 (limit 99 KB; first dwin256 run, D-093).
+            continue
+        if old <= n:
             continue                                      # never widen a window
         impl.sliding_window = (n - 1, 0)                  # causal: keys within the last n positions
         changed.append((name, old, n))
