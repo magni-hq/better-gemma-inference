@@ -858,3 +858,13 @@ burst (64 requests, up to ≈ 3.96 s) is again the excluded top 10 %. `vllm-0.33
 depth 12 / 8 / 4 at ≤ 4 / 5–32 / > 32 requests, `max3d_qlen` 16, global split-K threshold 160) is the reference for
 the TTFT screens. First screen: `v2-lead-b4k` (step budget 4096 instead of 8192) at 1K × 64, so prompt groups are
 prefilled over several steps and the earlier ones in a group return sooner.
+
+**D-087 (2026-11-19) Step budget 4096 at 1K × 64: −8 % p90 TTFT within noise; FP8 draft patch needs a fresh compile.**
+Pair `v2-lead-b4k` vs `v2-lead` (1K × 64, n = 2): B/A 0.999 / 0.998; p90 TTFT 450 / 431 vs 497 / 479 ms; steady-state
+median unchanged (210–212 ms). The reference's own p90 differs by 10 % from v1's on another GPU (431 / 447, D-086) with
+identical behaviour at 64 requests, so an 8 % TTFT effect needs ≥ 4 pairs to separate from noise. A 4096 budget also
+splits every 8K prompt over two steps; not adopted. Patch `mtp_draft_fp8` (subagent, `a229256`): loads and converts
+all 18 draft linears with the CUTLASS FP8 backend (294.5 → 147.6 MiB), but the engine then failed in profile_run:
+vLLM's AOT compile cache on the shared Volume (`/cache/vllm/torch_compile_cache`) replayed a draft graph traced with the
+BF16 weights (`assert_size_stride(... (1024, 7680) ...)`); the cache key does not include the patch. Config
+`v2-lead-dfp8` now sets `VLLM_DISABLE_COMPILE_CACHE=1`; rerunning.
