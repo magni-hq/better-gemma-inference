@@ -825,3 +825,14 @@ per-batch-size schedule). p90 TTFT 109 ms at 1K × 4 (collision-dominated, D-080
 Article-normalized estimates (v1 × B/A) vs Backboard 2026-11-18: 1K × 1 266 / 314, 1K × 4 925 / 969, 8K × 1 235 / 264
 (depth 10), 8K × 4 549 / 616. Next: deeper speculation at c = 16 (depth 8 needs `G4_SPLITK_T_FULL` ≥ 144 so the
 global layers stay on split-K at 16 × 9 rows).
+
+**D-084 (2026-11-18) Goal for v2 and what p90 TTFT actually measures.** Owner's goal: faster than Backboard on most of
+the 16 published numbers, parity (within noise) on the rest. Per-request TTFTs show that at every concurrency c the
+first burst of c simultaneous requests is excluded from InferenceX's p90 (10 requests per unit of concurrency, so the
+burst is exactly the top 10 %): at 1K × 16 one burst request returns in ≈ 80 ms and the other 15 in ≈ 595 / 955 ms
+(two prefill waves of 8 192 tokens), and p90 lands on ≈ the second-worst *steady-state* request (220–280 ms;
+typical steady-state 170–180 ms; Backboard 169.3). Requests stay in waves because outputs are fixed at 1024 tokens,
+so steady-state arrivals come two or more per step and their prefills share a step. Parity at c ≥ 4 therefore means
+making a step that contains one or two new prefills plus c − 1 decodes shorter; the first burst does not matter.
+Server-side (1K × 16, incl. warm-up requests): mean queue 32 ms, mean prefill 186 ms. `v2-c16d8` at 1K × 16: B/A
+1.056 / 1.053, gate clean. `v2-c64d6` (6 drafts above 32 requests) screens next.
