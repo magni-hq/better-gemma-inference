@@ -49,6 +49,7 @@ env:
   G4_DRAFT_HEAD_Q: int4         # quantized draft-head scan format (fp8 | int4)
   G4_DRAFT_HEAD_K: "32"         # candidates rescored exactly in BF16
   G4_DRAFT_FP8: "1"             # mtp_draft_fp8: FP8 weights for the draft linears (head untouched); unset = upstream
+  VLLM_DISABLE_COMPILE_CACHE: "1"  # mtp_draft_fp8 changes draft weight shapes; the shared AOT compile cache key does not see it (D-087)
   G4_PREFILL_ATTN: "1"          # q_len > 8 requests -> packed-head prefill kernel (prefill_attn_g4)
   G4_PREFILL_ATTN_GLOBAL: "v2:gl_m32_n32_w2x2"   # global layers: v2 bench winner (190.8 TFLOPS, 1.51x v1 at 8K)
   G4_PREFILL_ATTN_SLIDING: "v2:gl_m64_n32_w4x1"  # sliding layers: v2 bench winner (190.9 TFLOPS, 1.42x v1 at 8K)
