@@ -977,3 +977,12 @@ acceptance, plus a ≈ 9 % faster prefill. Prefill attention v4 (subagent, `a0b7
 global layers' K and V are identical is wrong — `attention_k_eq_v` shares the projection only; the cache holds
 K = RoPE(k_norm(x·Wk)) and V = v_norm(x·Wk) — so v4 streams K and V chunks through one shared-memory ring
 (64-row Q tiles, chunked fp32 output accumulators, heaviest-first order). Quick bench running.
+
+**D-099 (2026-11-19) Prefill attention v4: global layers 1.48×, sliding 1.39×; +3.6 % and −14 ms p90 TTFT at 8K × 1.**
+Kernel bench (`prefill_attn_v4_bench`, paged, real shapes, numerics = v2 vs fp32 reference): global 8K
+`v4:cs_m64_n64_c64_w4x2_s3` 4.23 ms vs v2 `gl_m32_n32_w2x2` 6.24 ms (260 vs 176 TFLOPS), mixed 4K+2K 3.12 vs 4.49 ms;
+sliding 8K `v4:cs_m64_n32_c64_w4x1_s4` 548 µs vs v2 `gl_m64_n32_w4x1` 762 µs (235 vs 169 TFLOPS; vs the `_kvs` variant
+652 µs), mixed 413 vs 591 µs. Serving pair `v2-lead-pfa4` (global v4 only) vs `v2-dw8h-c16d10` at 8K × 1 (n = 3, gates
+clean): B/A 1.034 / 1.037 / 1.037 (245 vs 236 tok/s); p90 TTFT 538–540 vs 551–556 ms, mean 515–516 vs 527–529 ms.
+The throughput gain exceeds what ≈ 16 ms of prefill per ≈ 4.2 s request explains (≈ 0.4 %); consistent across three
+pairs, cause not isolated. Next: `v2-lead-pfa4s` (v4 on both layer groups) vs `v2-lead-pfa4`.
