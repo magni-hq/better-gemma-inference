@@ -294,3 +294,18 @@ requests, the lead's 12-chain at 3-4.
 * After sampling: compaction (both layer classes, block tables taken from the step's attention metadata), then
   the draft's first row is moved to the accepted leaf and forced onto the 1-row draft prefill.
 * Logs `g4bench tree_spec: {mean_accepted, sibling_accept_rate, accepted_hist}` every `G4_TREE_LOG_EVERY` steps.
+
+## 14. Milestone 1.5 and Phase 3a as implemented
+
+* Milestone 1.5: the verify kernel merges split partials in the last-arriving split (an atomic counter per row
+  block, reset by the merger: no merge launch, graph-safe); split defaults 8 (global) / 4 (sliding); per-step tree
+  rows go through one pinned non-blocking copy and are reused while the batch shape is unchanged (the milestone-1
+  pageable copies stalled the host until the GPU drained, losing the overlap with the previous draft).
+* Phase 3a (`G4_TREE_SIDE` = L): `side_template(12, L)` (= `static_template`), N = 54 (L = 3) / 45 (L = 2) at depth
+  12. Draft pass 0 is the existing 1-row prefill from the accepted leaf; `side_expand` turns R requests into R × B
+  rows (B = next_pow2(1 + L)) sharing each request's slot, position, seq_len and block-table row; `side_decode`
+  replaces the fused decode loop for side budgets (and is what vLLM's decode graphs capture for (rows, N)): after pass
+  j, row 0 continues the chain, row (j mod L) + 1 starts the side chain under the chain row's rank-2 candidate
+  (the chain row's hidden state), other rows continue their side chains; `side_restore` gathers the N node tokens
+  from the draft-head stats buffers ([row, pass, rank] per the template's source table). Configs
+  `vllm-0.33.0-v2-lead-tree2` (L = 3) and `-tree2-l2` (L = 2).

@@ -122,6 +122,8 @@ class TritonAttentionImpl:
 '''
 
 SPEC_EXCERPT = '''\
+from typing import Any
+
 logger = init_logger(__name__)
 
 
@@ -133,6 +135,37 @@ class S:
             self.pcp_manager.prepare_draft_prefill(
                 input_batch, self.input_buffers.input_ids[:num_tokens_padded]
             )
+
+    def propose_decode(self, input_batch, num_reqs, num_speculative_tokens):
+        prepare_decode_inputs(
+            self.draft_tokens[:num_reqs, 0],
+            advance_draft_positions=self.advance_draft_positions,
+        )
+
+        decode_batch_sync, num_batch_tokens = (
+            None,
+            num_reqs,
+        )
+        self.on_multi_step_decode_end(num_reqs)
+
+        return self.draft_tokens[:num_reqs]
+
+    def _generate_fused_drafts(
+        self,
+        num_reqs: int,
+        num_tokens_padded: int,
+        attn_metadata: dict[str, Any] | None,
+        slot_mappings: dict[str, torch.Tensor] | None,
+        num_tokens_across_dp: torch.Tensor | None,
+        cudagraph_runtime_mode: CUDAGraphMode,
+        num_speculative_steps: int,
+    ) -> None:
+        idx_mapping = self.idx_mapping[:num_reqs]
+        positions = self.input_buffers.positions[:num_reqs]
+        query_start_loc = self.input_buffers.query_start_loc[: num_reqs + 1]
+
+        for step in range(1, num_speculative_steps):
+            pass
 
     def _g4_use_last_token_prefill(self, prefill_batch_desc, max_query_len, dummy_run, is_profile):
         on = True
@@ -213,6 +246,10 @@ def test_attn_and_draft_edits_use_prior_patch_text():
     sp, _ = PD.patch_text(SPEC_EXCERPT)
     assert sp.index('hook("fix_prefill"') < sp.index("if self.pcp_manager is not None:")
     assert sp.count("_g4_tree_last_row()") == 3  # def + two guard alternatives
+    assert sp.index('"side_expand", self, input_batch, num_reqs, num_speculative_tokens') < sp.index(
+        "decode_batch_sync, num_batch_tokens")
+    assert sp.index('hook("side_restore", self, num_reqs)') < sp.index("return self.draft_tokens[:num_reqs]")
+    assert sp.index("return _g4_tree_rt().side_decode(") < sp.index("idx_mapping = self.idx_mapping[:num_reqs]")
 
 
 def test_draft_graph_ks_mapping(monkeypatch):
@@ -228,6 +265,8 @@ def test_draft_graph_ks_mapping(monkeypatch):
     assert f([0, 48, 8]) == {0, 10, 8}
     assert f([0, 8]) == {0, 8}
     assert ns["M"]().capture([0, 48, 8], {"full": ["d"]}) == {"full": [("d", 10), ("d", 8)]}
+    monkeypatch.setenv("G4_TREE_SIDE", "3")  # side chains: the budget selects the side-chain graphs
+    assert f([0, 54, 12, 8]) == {0, 54, 12, 8}
 
 
 @pytest.mark.skipif(not os.environ.get("G4_VLLM_SRC"), reason="set G4_VLLM_SRC to the pinned vllm package dir")
@@ -251,13 +290,17 @@ def test_registered_in_experimental_image_after_their_prerequisites():
     assert order.index("spec_stats") < order.index(P.NAME)
 
 
-@pytest.mark.parametrize("name,n,k", [("vllm-0.33.0-v2-lead-tree1", 48, 4), ("vllm-0.33.0-v2-lead-tree1-k2", 24, 2)])
-def test_tree_configs_are_lead_plus_tree(name, n, k):
+@pytest.mark.parametrize("name,n,k,side", [("vllm-0.33.0-v2-lead-tree1", 48, 4, 0),
+                                         ("vllm-0.33.0-v2-lead-tree1-k2", 24, 2, 0),
+                                         ("vllm-0.33.0-v2-lead-tree2", 54, 2, 3),
+                                         ("vllm-0.33.0-v2-lead-tree2-l2", 45, 2, 2)])
+def test_tree_configs_are_lead_plus_tree(name, n, k, side):
     import json
     e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
     assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
     env = dict(e.env)
-    assert env.pop(P.ENV) == str(n) and env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
+    assert env.pop(P.ENV) == str(n) and env.pop("G4_TREE_DEPTH") == "12"
+    assert env.pop("G4_TREE_SIDE", "0") == str(side) and env == dict(base.env)
     assert env["G4_DRAFT_PREFILL_LAST"] == "1" and env["G4_DRAFT_HEAD_Q"]
     sc = lambda c: json.loads(next(a[1] for a in c.args if a[0] == "--speculative-config"))  # noqa: E731
     s, b = sc(e), sc(base)
@@ -266,7 +309,9 @@ def test_tree_configs_are_lead_plus_tree(name, n, k):
     others = [a for a in e.args if a[0] != "--speculative-config"]
     assert others == [a for a in base.args if a[0] != "--speculative-config"]
     cfg = P.TreeConfig(e.env)
-    assert cfg.budgets == (n,) and cfg.k == {n: k} and cfg.depth == 12
+    assert cfg.budgets == (n,) and cfg.k == {n: k} and cfg.depth == 12 and cfg.side == side
+    if side:
+        assert len(P.side_template(12, side)[0]) == n  # the whole depth-12 side template
 
 
 # ------------------------------------------------------------------------------------------------ config / shapes
@@ -576,3 +621,128 @@ def test_layer_shapes_from_attention_impls():
         P.layer_shapes({"a": lay(8, 256, (1023, 0)), "b": lay(4, 256, (1023, 0))})
     src = (PATCH_DIR / "tree_spec.py").read_text(encoding="utf-8")
     assert "hf_text_config" not in src and "hf_config" not in src
+
+
+# ------------------------------------------------------------------------------------------------ side chains
+@pytest.mark.parametrize("L", [1, 2, 3, 4])
+def test_side_template_matches_static_template_and_row_rotation(L):
+    D = 12
+    par, src = P.side_template(D, L)
+    ref = KT.static_template(D, L)
+    assert par == [p for p, _ in ref] and [r for *_, r in src] == [r for _, r in ref]
+    t = KT.Tree(list(range(len(par) + 1)), [-1] + par)
+    depth = t.depth
+    for i, (j, b, rank) in enumerate(src, start=1):
+        assert j == depth[i] - 1                      # produced by the pass that reaches its depth
+        if rank == 1 or i <= D:                       # chain node / rank-2 sibling: the chain row
+            assert b == 0
+        else:                                         # side node: the rotating side row of its chain
+            assert 1 <= b <= L
+    seen = set()
+    for j, b, rank in src:                            # one node per (pass, row, rank)
+        assert (j, b, rank) not in seen
+        seen.add((j, b, rank))
+    trunc, _ = P.side_template(D, L, 30)
+    assert trunc == par[:30]
+    c = P.TreeConfig({P.ENV: str(len(par)), "G4_TREE_SIDE": str(L)})
+    assert c.rows_per_req == 1 << L.bit_length() and c.rows_per_req >= L + 1
+    with pytest.raises(ValueError):
+        P.TreeConfig({P.ENV: str(len(par) + 1), "G4_TREE_SIDE": str(L)})
+
+
+class _FakeSpec:
+    """Recurrent fake draft: a row output hidden encodes (parent path + input token); its distribution is a fixed
+    pseudo-random top-8 per path, written to the stats buffers at [row, current step] like DraftHeadQ stats."""
+
+    def __init__(self, rt, hidden=4):
+        self.rt, self.paths, self.ids_of = rt, [()], {(): 0}
+        self.input_buffers = types.SimpleNamespace(
+            input_ids=torch.zeros(64, dtype=torch.int32), positions=torch.zeros(64, dtype=torch.int64),
+            seq_lens=torch.zeros(64, dtype=torch.int32), query_start_loc=torch.zeros(65, dtype=torch.int32))
+        self.hidden_states = torch.zeros(64, hidden)
+        self.idx_mapping = torch.zeros(64, dtype=torch.int64)
+        self.sample_src_positions = torch.zeros(64, dtype=torch.int64)
+        self.draft_tokens = torch.zeros(64, 64, dtype=torch.int64)
+        self.current_draft_step = torch.zeros((), dtype=torch.int64)
+        self.block_tables = types.SimpleNamespace(input_block_tables=[torch.arange(64 * 3).view(64, 3).int()],
+                                                  compute_slot_mappings=lambda *a: None)
+        self.temperature = self.seeds = self.draft_logits = None
+
+    def topk(self, path):
+        r = random.Random(hash(path) & 0xFFFFFF)
+        return r.sample(range(100, 400), 8)
+
+    def pid(self, path):
+        if path not in self.ids_of:
+            self.ids_of[path] = len(self.paths)
+            self.paths.append(path)
+        return self.ids_of[path]
+
+    def root(self, R):  # what the 1-row draft prefill leaves behind (pass 0 at rows 0..R-1)
+        for r in range(R):
+            self.hidden_states[r, 0] = 0
+            top = self.topk(())
+            self.rt.dstats["ids"][r, 0, :] = torch.tensor(top, dtype=torch.int32)
+            self.draft_tokens[r, 0] = top[0]
+
+    def _update_draft_decode_metadata(self, md, n):
+        pass
+
+    def _prepare_eplb_forward(self, n):
+        pass
+
+    def _run_model(self, num_tokens, md, sm, ntad, mode):
+        h = torch.zeros(num_tokens, self.hidden_states.shape[1])
+        for i in range(num_tokens):
+            parent = self.paths[int(self.hidden_states[i, 0])]
+            h[i, 0] = self.pid(parent + (int(self.input_buffers.input_ids[i]),))
+        return h, h
+
+    def sample_draft(self, hs, ssp, idx, temp, seeds, step, logits):
+        j = int(step)
+        for i in range(hs.shape[0]):
+            self.rt.dstats["ids"][i, j, :] = torch.tensor(self.topk(self.paths[int(hs[i, 0])]), dtype=torch.int32)
+
+
+@pytest.mark.parametrize("L,R", [(2, 1), (3, 2), (1, 2)])
+def test_side_chain_draft_rows_build_the_template_tree(L, R):
+    """side_expand -> side_decode -> side_restore on a fake recurrent draft must give exactly the tree whose node i
+    is the rank-r candidate of the draft distribution after its parent path (r from the template)."""
+    D = 12
+    par, src = P.side_template(D, L)
+    N = len(par)
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(N), "G4_TREE_SIDE": str(L)}))
+    rt.bound, rt.propose_tree, rt.propose_n = True, True, N
+    rt.dstats = {"ids": torch.full((64, D, 8), -1, dtype=torch.int32)}
+    rt.side_idx = {}
+    B = rt.cfg.rows_per_req
+    spec = _FakeSpec(rt)
+    spec.root(R)
+    spec.input_buffers.positions[:R] = torch.tensor([50 + r for r in range(R)])
+    spec.input_buffers.seq_lens[:R] = torch.tensor([51 + r for r in range(R)], dtype=torch.int32)
+    spec.idx_mapping[:R] = torch.tensor([7 + r for r in range(R)])
+    ub = torch.tensor([60 + r for r in range(R)], dtype=torch.int32)
+    batch = types.SimpleNamespace(seq_lens_cpu_upper_bound=ub)
+    rows = rt.side_expand(spec, batch, R, N)
+    assert rows == R * B
+    assert spec.idx_mapping[:rows].tolist() == [7 + r for r in range(R) for _ in range(B)]
+    assert spec.input_buffers.seq_lens[:rows].tolist() == [51 + r for r in range(R) for _ in range(B)]
+    assert spec.input_buffers.positions[:rows].tolist() == [50 + r for r in range(R) for _ in range(B)]
+    assert spec.input_buffers.query_start_loc[:rows + 2].tolist() == list(range(rows + 1)) + [rows]
+    if R > 1:
+        assert spec.block_tables.input_block_tables[0][B].tolist() == [3, 4, 5]
+    assert batch.seq_lens_cpu_upper_bound.tolist() == [60 + r for r in range(R) for _ in range(B)]
+    rt.side_decode(spec, rows, rows, None, None, None, None, N)
+    assert rt.side_restore(spec, rows) == R and batch.seq_lens_cpu_upper_bound is ub
+    for r in range(R):
+        toks = spec.draft_tokens[r, :N].tolist()
+        tree = [None] + toks
+        path = {0: ()}
+        for i in range(1, N + 1):
+            p = par[i - 1]
+            path[i] = path[p] + (tree[i],)
+            assert tree[i] == spec.topk(path[p])[src[i - 1][2]], (r, i)
+        KT.Tree([0] + toks, [-1] + par)  # distinct siblings
+    # not a side step: unchanged counts
+    rt.propose_tree = False
+    assert rt.side_expand(spec, batch, R, N) == R and rt.side_restore(spec, R) == R

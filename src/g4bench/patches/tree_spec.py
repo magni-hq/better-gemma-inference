@@ -10,11 +10,21 @@ AR speculator: draft first row from the accepted leaf) and ``tree_draft_graphs``
 D): each patched file loads it by path (``/opt/g4patches/tree_spec.py``) under one module name, only when
 ``G4_TREE_BUDGETS`` is set. Unset: nothing is imported and every patched file behaves byte-for-byte as upstream.
 
+Phase 3a (``G4_TREE_SIDE`` = L >= 1): instead of leaves, the rank-2 sibling of every chain node carries a top-1
+side chain of length L (cut at depth D and at N nodes). Side nodes need draft rows: every draft pass after the first
+runs B = next_pow2(1 + L) rows per request (row 0 the chain, rows 1..L the active side chains, rotating: the side
+chain starting at depth d0 lives in row ((d0 - 1) % L) + 1), as B pseudo-requests sharing the request's block-table
+row, position and sequence length (Gemma 4 MTP rows are independent and read only the target KV). Candidates for
+every row and pass come from the same draft-head stats buffers. Draft decode graphs: per (rows, N), captured by
+vLLM's dynamic-SD capture with the budget kept (``tree_draft_graphs``) and dispatched to ``side_decode``.
+
 Env:
-  G4_TREE_BUDGETS   comma list of draft-node budgets N (each a multiple of D, 2 <= N / D <= 8, N + 1 <= 128). A
+  G4_TREE_BUDGETS   comma list of draft-node budgets N (N + 1 <= 128). Leaf mode: each a multiple of D with
+                    2 <= N / D <= 8 (k = N / D leaves per chain row). Side mode: N <= the side template's size. A
                     step whose scheduled draft count (vLLM's num_speculative_tokens_per_batch_size table) is one of
-                    them proposes a tree with k = N / D leaves per chain row instead of an N-deep chain. Other
-                    counts (the chain entries of the table) run upstream code.
+                    them proposes a tree instead of an N-deep chain. Other counts (the chain entries of the table)
+                    run upstream code.
+  G4_TREE_SIDE      L: side-chain length (Phase 3a); unset/0 = leaf mode.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
@@ -211,15 +221,28 @@ class TreeConfig:
         env = os.environ if environ is None else environ
         raw = env.get(ENV, "").strip()
         self.depth = int(env.get("G4_TREE_DEPTH", "").strip() or 12)
+        self.side = int(env.get("G4_TREE_SIDE", "").strip() or 0)
         self.budgets = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
         if not self.budgets:
             raise ValueError(f"{ENV} must list at least one draft-node budget")
+        if self.side < 0 or self.side > 7:
+            raise ValueError("G4_TREE_SIDE must be 0..7")
         self.k = {}
-        for n in self.budgets:
-            if n % self.depth or not (2 <= n // self.depth <= 8) or n + 1 > MAX_NODES:
-                raise ValueError(f"{ENV}: budget {n} must be D * k with D = {self.depth}, 2 <= k <= 8, N + 1 <= "
-                                 f"{MAX_NODES}")
-            self.k[n] = n // self.depth
+        if self.side:
+            self.rows_per_req = 1 << self.side.bit_length()  # next power of two >= 1 + L
+            full = len(side_template(self.depth, self.side)[0])
+            for n in self.budgets:
+                if not (self.depth < n <= full) or n + 1 > MAX_NODES:
+                    raise ValueError(f"{ENV}: side-chain budget {n} must be in ({self.depth}, {full}] (D = "
+                                     f"{self.depth}, L = {self.side}) and N + 1 <= {MAX_NODES}")
+                self.k[n] = 2
+        else:
+            self.rows_per_req = 1
+            for n in self.budgets:
+                if n % self.depth or not (2 <= n // self.depth <= 8) or n + 1 > MAX_NODES:
+                    raise ValueError(f"{ENV}: budget {n} must be D * k with D = {self.depth}, 2 <= k <= 8, N + 1 "
+                                     f"<= {MAX_NODES}")
+                self.k[n] = n // self.depth
         self.variant = {"global": env.get("G4_TREE_ATTN_GLOBAL", "").strip() or "g_m32_n32_d512",
                         "sliding": env.get("G4_TREE_ATTN_SLIDING", "").strip() or "s_m32_n32_d256"}
         self.splits = {"global": env.get("G4_TREE_SPLITS_GLOBAL", "").strip() or DEFAULT_SPLITS["global"],
@@ -239,6 +262,32 @@ def leaf_template(depth: int, k: int) -> list[int]:
     for d in range(1, depth + 1):
         parent += [d - 1] * (k - 1)
     return parent
+
+
+def side_template(depth: int, side: int, max_draft_nodes: int | None = None):
+    """Phase 3a shape: chain 1..D (top-1), then breadth-first by depth the rank-2 sibling of chain node d0 - 1
+    (depth d0) and its top-1 side chain (d0, s) at depth d0 + s, s = 1..L, cut at depth D and at max_draft_nodes.
+    Returns (parents of the draft nodes 1..N as a list for nodes 1..N, sources): source of draft node i =
+    (draft pass that produces it, row within the request's rows, candidate rank index 0 / 1). Pass 0 is the root
+    row (row 0); in pass j >= 1 row 0 is the chain row and the side chain of origin d0 sits in row
+    ((d0 - 1) % L) + 1 during passes d0 .. d0 + L - 1."""
+    parent = [d - 1 for d in range(1, depth + 1)]
+    src = [(d - 1, 0, 0) for d in range(1, depth + 1)]
+    order = sorted((d0 + s, d0, s) for d0 in range(1, depth + 1) for s in range(side + 1) if d0 + s <= depth)
+    index = {}
+    for _, d0, s in order:
+        if max_draft_nodes is not None and len(parent) >= max_draft_nodes:
+            break
+        if s == 0:
+            parent.append(d0 - 1)
+            src.append((d0 - 1, 0, 1))
+        else:
+            parent.append(index[(d0, s - 1)])
+            src.append((d0 + s - 1, (d0 - 1) % side + 1, 0))
+        index[(d0, s)] = len(parent)  # node index (root = 0)
+    if max_draft_nodes is not None:
+        parent, src = parent[:max_draft_nodes], src[:max_draft_nodes]
+    return parent, src
 
 
 def chain_parents(n: int) -> list[int]:
@@ -745,7 +794,15 @@ class TreeStep:
 class TreeRuntime:
     def __init__(self, cfg: TreeConfig | None = None):
         self.cfg = cfg or TreeConfig()
-        self.templates = {n: Shape(leaf_template(self.cfg.depth, k)) for n, k in self.cfg.k.items()}
+        if self.cfg.side:
+            self.templates, self.sources = {}, {}
+            for n in self.cfg.budgets:
+                par, src = side_template(self.cfg.depth, self.cfg.side, n)
+                self.templates[n] = Shape([-1] + par)
+                self.sources[n] = src
+        else:
+            self.templates = {n: Shape(leaf_template(self.cfg.depth, k)) for n, k in self.cfg.k.items()}
+        self.side_R = None
         self.chain = Shape(chain_parents(MAX_NODES))
         self.budget_set = set(self.cfg.budgets)
         self.step = None            # None: capture / dummy (shape rule) | NOT_TREE | TreeStep
@@ -788,6 +845,13 @@ class TreeRuntime:
         if st is None or st["depth"] < self.cfg.depth or st["topn"] < kmax or st["rows"] < runner.max_num_reqs:
             st = dhq.enable_stats(spec.current_draft_step, int(runner.max_num_reqs), self.cfg.depth, 8)
         self.dstats = st
+        if self.cfg.side:
+            B = self.cfg.rows_per_req
+            if not getattr(spec, "supports_decode_metadata_update", False):
+                raise RuntimeError(f"{NAME}: side chains need the fused draft decode (decode metadata update)")
+            if self.max_tree_reqs * B > min(int(runner.max_num_reqs), st["rows"]):
+                raise RuntimeError(f"{NAME}: {self.max_tree_reqs} requests x {B} draft rows > max_num_reqs")
+            self.side_idx = {}
         dev = runner.device
         mt = int(runner.max_num_tokens)
         self.depth_b = torch.zeros(mt, dtype=torch.int32, device=dev)
@@ -1094,7 +1158,8 @@ class TreeRuntime:
             return None
         self.propose_tree = True
         self.propose_n = int(num_spec)
-        return self.cfg.depth
+        # leaf mode: D draft passes (graphs captured for D); side mode: the budget selects the side-chain graphs
+        return int(num_spec) if self.cfg.side else self.cfg.depth
 
     def proposed(self, runner, input_batch, draft_tokens, num_spec) -> None:
         n = int(input_batch.num_reqs)
@@ -1103,6 +1168,10 @@ class TreeRuntime:
             self.slot_kind[idx] = 0
             return
         D, N = self.cfg.depth, self.propose_n
+        if self.cfg.side:  # side_restore already wrote the N node tokens
+            self.slot_kind[idx] = 1
+            self.slot_n[idx] = N
+            return
         k = N // D
         ids = self.dstats["ids"][:n, :D, 1:k].to(draft_tokens.dtype)
         chain = draft_tokens[:n, :D]
@@ -1135,11 +1204,112 @@ class TreeRuntime:
     def prefill_last_row(self) -> bool:
         return self.verified_tree
 
+    # ---------------------------------------------------------------------------------------------- side chains
+    def is_side_budget(self, k) -> bool:
+        return bool(self.cfg.side) and int(k or 0) in self.budget_set
+
+    def side_expand(self, spec, input_batch, num_reqs, num_spec):
+        """Inside propose, after prepare_decode_inputs: R requests -> R x B draft rows for passes 1..D-1 (row
+        r * B + b); pass-1 inputs: row 0 = chain node 1, row 1 = the root's rank-2 candidate (sibling at depth 1,
+        start of the first side chain), idle rows copy row 0. Every row of a request: its position, seq_len,
+        block-table row, request slot. Returns the row count (or num_reqs when this is not a side-chain step)."""
+        if not (self.propose_tree and self.is_side_budget(num_spec)):
+            return num_reqs
+        R, B = int(num_reqs), self.cfg.rows_per_req
+        rows = R * B
+        self.side_R = R
+        buf = spec.input_buffers
+        rep_ = lambda t: t[:R].repeat_interleave(B, dim=0)  # noqa: E731 - gathers first (no aliasing)
+        spec.idx_mapping[:rows] = rep_(spec.idx_mapping)
+        spec.idx_mapping[rows:] = -1
+        buf.positions[:rows] = rep_(buf.positions)
+        buf.seq_lens[:rows] = rep_(buf.seq_lens)
+        buf.seq_lens[rows:] = 0
+        qsl = buf.query_start_loc
+        qsl.copy_(torch.arange(qsl.shape[0], dtype=qsl.dtype, device=qsl.device).clamp_(max=rows))
+        spec.sample_src_positions[:rows] = rep_(spec.sample_src_positions)
+        chain1 = spec.draft_tokens[:R, 0]
+        top2 = self.dstats["ids"][:R, 0, 1].to(chain1.dtype)
+        tok = chain1[:, None].expand(R, B).clone()
+        tok[:, 1] = torch.where(top2 >= 0, top2, chain1)
+        buf.input_ids[:rows] = tok.reshape(-1).to(buf.input_ids.dtype)
+        spec.hidden_states[:rows] = rep_(spec.hidden_states)
+        for t in spec.block_tables.input_block_tables:
+            t[:rows] = rep_(t)
+        self.side_batch, self.side_ub = input_batch, input_batch.seq_lens_cpu_upper_bound
+        input_batch.seq_lens_cpu_upper_bound = self.side_ub[:R].repeat_interleave(B)
+        return rows
+
+    def side_decode(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                    cg_mode, num_speculative_steps) -> None:
+        """Replaces the fused draft decode loop for side-chain budgets (also what the draft decode graphs capture):
+        passes 1..D-1 over num_rows = R x B rows; after pass j the next inputs are row 0 <- (top-1, own hidden),
+        the row starting a side chain at pass j + 1 (b = j % L + 1) <- (chain row's top-2, chain row's hidden),
+        other rows <- (own top-1, own hidden). Candidates land in the draft-head stats buffers [row, pass, rank]."""
+        D, L, B = self.cfg.depth, self.cfg.side, self.cfg.rows_per_req
+        idx_mapping = spec.idx_mapping[:num_rows]
+        positions = spec.input_buffers.positions[:num_rows]
+        query_start_loc = spec.input_buffers.query_start_loc[: num_rows + 1]
+        R = num_rows // B
+        ids = self.dstats["ids"]
+        for step in range(1, D):
+            if attn_metadata is not None and step == 1:
+                spec.block_tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, num_tokens_padded)
+                spec._update_draft_decode_metadata(attn_metadata, num_rows)
+            spec.current_draft_step.fill_(step)
+            spec._prepare_eplb_forward(num_rows)
+            last_h, h = spec._run_model(num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                                        cg_mode)
+            spec.sample_draft(last_h[:num_rows], spec.sample_src_positions[:num_rows], idx_mapping,
+                              spec.temperature, spec.seeds, spec.current_draft_step, spec.draft_logits)
+            if step == D - 1 or R == 0:
+                continue
+            bs = step % L + 1
+            top = ids[:R * B, step, :2].view(R, B, 2)
+            tok = top[:, :, 0].clone()
+            tok[:, bs] = top[:, 0, 1]
+            tok = torch.where(tok >= 0, tok, top[:, :1, 0].expand(R, B))
+            spec.input_buffers.input_ids[:R * B] = tok.reshape(-1).to(spec.input_buffers.input_ids.dtype)
+            hv = h[:R * B].view(R, B, h.shape[-1])
+            nh = hv.clone()
+            nh[:, bs] = hv[:, 0]
+            spec.hidden_states[:R * B] = nh.reshape(R * B, -1)
+
+    def side_restore(self, spec, num_reqs):
+        """End of propose: assemble the N node tokens per request from the stats buffers (pass 0 at row r, pass
+        j >= 1 at row r * B + b) into draft_tokens[:R, :N]; restore the request count."""
+        R = self.side_R
+        if R is None:
+            return num_reqs
+        self.side_R = None
+        N, B = self.propose_n, self.cfg.rows_per_req
+        dev = spec.draft_tokens.device
+        key = (N, str(dev))
+        tab = self.side_idx.get(key)
+        if tab is None:
+            src = self.sources[N]
+            tab = tuple(torch.tensor(x, dtype=torch.long, device=dev) for x in zip(*src))
+            self.side_idx[key] = tab
+        step, b, rank = tab
+        r = torch.arange(R, device=dev)[:, None]
+        row = torch.where(step[None, :] == 0, r, r * B + b[None, :])
+        ids = self.dstats["ids"]
+        tok = ids[row, step[None, :].expand_as(row), rank[None, :].expand_as(row)].to(spec.draft_tokens.dtype)
+        top1 = ids[row, step[None, :].expand_as(row), 0].to(spec.draft_tokens.dtype)
+        spec.draft_tokens[:R, :N] = torch.where(tok >= 0, tok, top1)  # missing candidate -> inert duplicate
+        self.side_batch.seq_lens_cpu_upper_bound = self.side_ub
+        self.side_batch = self.side_ub = None
+        return R
+
     # ---------------------------------------------------------------------------------------------- dispatch
     def hook(self, event, *args):
         if event == "bind":
             return self.bind(*args)
         if not self.bound:
+            if event == "side_expand":
+                return args[2]  # num_reqs unchanged
+            if event == "side_restore":
+                return args[1]
             return None
         if event == "inputs":
             return self.inputs(*args)
@@ -1153,6 +1323,10 @@ class TreeRuntime:
             return self.proposed(*args)
         if event == "fix_prefill":
             return self.fix_prefill(*args)
+        if event == "side_expand":
+            return self.side_expand(*args)
+        if event == "side_restore":
+            return self.side_restore(*args)
         raise ValueError(f"{NAME}: unknown hook {event!r}")
 
 
@@ -1181,3 +1355,12 @@ def attn_run(plan, impl, query, key_cache, value_cache, output, md) -> None:
 def prefill_last_row() -> bool:
     rt = runtime()
     return rt.bound and rt.prefill_last_row()
+
+
+def is_side_budget(k) -> bool:
+    rt = runtime()
+    return rt.bound and rt.is_side_budget(k)
+
+
+def side_decode(*args) -> None:
+    runtime().side_decode(*args)
