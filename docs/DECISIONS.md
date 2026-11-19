@@ -836,3 +836,16 @@ so steady-state arrivals come two or more per step and their prefills share a st
 making a step that contains one or two new prefills plus c − 1 decodes shorter; the first burst does not matter.
 Server-side (1K × 16, incl. warm-up requests): mean queue 32 ms, mean prefill 186 ms. `v2-c16d8` at 1K × 16: B/A
 1.056 / 1.053, gate clean. `v2-c64d6` (6 drafts above 32 requests) screens next.
+
+**D-085 (2026-11-18) 8K × 16: depth 8 adds only 1 %; 8K TTFT parity is a prefill-speed problem.** Pair `v2-c16d8` vs v1
+(`…-235419Z`, n = 2): B/A 1.010 / 1.013, gate clean. Per-request TTFTs (both configs alike): the first burst again
+fills the top 15 of 160; a lone steady-state arrival takes ≈ 580 ms (one 8K prefill step plus c − 1 decodes), two
+arrivals in the same step put the second at ≈ 1 100–1 700 ms, and p90 is the second-worst of those (1 184 / 1 532 ms;
+v1 1 273 / 1 501). Backboard's 1 040 ms ≈ 2 × their ≈ 500 ms 8K prefill (8K × 1: 501.7), so 8K TTFT parity at
+c = 1/4/16 needs our prefill step ≈ 8–10 % shorter. From D-068 the 8K prefill is 527 ms GPU (GEMMs 409 ms at the
+measured BF16 peak, attention 68, GELU·mul 22 at the memory floor, norms/RoPE 20) plus ≈ 19–29 ms outside the engine.
+Exact levers left: a faster global prefill-attention kernel (≈ 12 ms), host/IPC overhead (≈ 10 ms unattributed),
+fusing GELU·mul or norms into neighbouring kernels (≤ 22 / ≤ 20 ms, needs a custom GEMM at cuBLAS speed). At 8K × 64
+prefill occupies ≈ 70 % of GPU time (64 × ≈ 550 ms per ≈ 49 s request lifetime at Backboard's rate), so TTFT there is
+prefill queueing and falls steeply with any prefill or decode speed-up; scheduling (larger prefill budget,
+prefill-first ordering) is the other lever and needs an 8K × 64 screen.
