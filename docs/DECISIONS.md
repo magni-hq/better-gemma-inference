@@ -849,3 +849,12 @@ fusing GELU·mul or norms into neighbouring kernels (≤ 22 / ≤ 20 ms, needs a
 prefill occupies ≈ 70 % of GPU time (64 × ≈ 550 ms per ≈ 49 s request lifetime at Backboard's rate), so TTFT there is
 prefill queueing and falls steeply with any prefill or decode speed-up; scheduling (larger prefill budget,
 prefill-first ordering) is the other lever and needs an 8K × 64 screen.
+
+**D-086 (2026-11-19) Depth 6 above 32 requests loses; lead config; 1K × 64 TTFT anatomy.** Pair `v2-c64d6` vs v1 at
+1K × 64 (n = 2): B/A 0.992 / 0.992 and p90 TTFT 519 / 612 vs 447 / 431 ms. Rejected: depth stays 4 above 32.
+On this GPU v1's own 1K × 64 p90 TTFT is 431–447 ms (published v1 figure 510), so the gap to Backboard's 367.5 is ≈ 1.2×.
+Steady-state arrivals: median 209 ms, tail ≈ 430 ms = groups of several 1K prompts prefilled in one step; the first
+burst (64 requests, up to ≈ 3.96 s) is again the excluded top 10 %. `vllm-0.33.0-v2-lead` = `v2-c16d8` (INT4 head,
+depth 12 / 8 / 4 at ≤ 4 / 5–32 / > 32 requests, `max3d_qlen` 16, global split-K threshold 160) is the reference for
+the TTFT screens. First screen: `v2-lead-b4k` (step budget 4096 instead of 8192) at 1K × 64, so prompt groups are
+prefilled over several steps and the earlier ones in a group return sooner.
