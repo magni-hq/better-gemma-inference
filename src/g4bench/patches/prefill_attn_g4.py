@@ -102,6 +102,13 @@ against the lab kernel's Triton 3.8 calls; a compile error only disables v2), cp
 gathered rows (needs the compiler to prove 16 B alignment of page * stride_block; else slower, still correct), the
 synchronous block-table load in front of each tile's cp.async, and an asynchronous device fault (not an exception)
 in the check would not be recoverable.
+
+v4 (names ``v4:cs_*``, kernels/prefill_attn_v4.py; its kernel ``_g4_pfa_v4_fwd`` is a verbatim copy, checked by the
+tests): K/V tiles streamed as [BLOCK_N, CD] column chunks through one multi-stage cp.async ring, O as column-chunk
+accumulators, BLOCK_M up to 64 for the global layer; paged rows resolved once per tile. Requires K and V caches with
+identical strides (vLLM's split views). Selected only by ``G4_PREFILL_ATTN_GLOBAL`` / ``_SLIDING`` = ``v4:<name>``;
+same load-time paged check, falling back to the v2 bench winner, then v1. Authored without a GPU: compile on Triton
+3.8 Gluon (static-if accumulator selection, dynamic ring-slot index, shared-memory P store) and speed unverified.
 """
 
 from __future__ import annotations
@@ -401,14 +408,63 @@ V2_EXCLUDED = {
     "gl_m128_n32_w8x1_sk2": "split-KV is not ported to the paged path",
 }
 
+# v4 (names ``v4:cs_*``, kernels/prefill_attn_v4.py): K/V streamed through one shared-memory ring of [BLOCK_N, CD]
+# column chunks (K chunks for QK, then V chunks for PV, copies STAGES - 1 chunks ahead across the K/V boundary and
+# across tiles), O kept as D / CD column-chunk accumulators, so BLOCK_M 64 (4 tokens of the 16-head global group)
+# fits next to whole-row Q in 99 KB. Bench: kernels/prefill_attn_v4_bench.py. Same plan / work table / grid / masks
+# as v2 and the same load-time paged check; a failed v4 variant falls back to the v2 bench winner, then v1.
+V4_PREFIX = "v4:"
+
+
+class V4Variant(NamedTuple):
+    name: str        # "v4:" + the kernel lab name
+    block_m: int     # (token, head) rows per program == 16 * wm
+    block_n: int     # KV tokens per tile
+    chunk: int       # CD: head-dim columns per ring chunk
+    wm: int          # warp grid rows
+    wn: int          # warp grid columns
+    stages: int      # ring slots (copy lookahead stages - 1)
+    kw_qk: int = 8   # DotOperand k_width for Q/K
+    kw_pv: int = 2   # DotOperand k_width for P/V
+
+
+def _cs(name, bm, bn, cd, wm, wn, stages):
+    return V4Variant(V4_PREFIX + name, bm, bn, cd, wm, wn, stages)
+
+
+# Same _cs(...) literals as kernels/prefill_attn_v4.py (keep in sync; tests compare them).
+V4_GLOBAL_VARIANTS = {v.name: v for v in [
+    _cs("cs_m64_n64_c64_w4x2_s2", 64, 64, 64, 4, 2, 2),
+    _cs("cs_m64_n64_c64_w4x2_s3", 64, 64, 64, 4, 2, 3),
+    _cs("cs_m64_n32_c64_w4x2_s4", 64, 32, 64, 4, 2, 4),
+    _cs("cs_m64_n32_c64_w4x2_s6", 64, 32, 64, 4, 2, 6),
+    _cs("cs_m64_n32_c128_w4x2_s3", 64, 32, 128, 4, 2, 3),
+    _cs("cs_m64_n64_c64_w4x4_s2", 64, 64, 64, 4, 4, 2),
+    _cs("cs_m32_n64_c64_w2x2_s4", 32, 64, 64, 2, 2, 4),
+    _cs("cs_m32_n32_c64_w2x2_s2", 32, 32, 64, 2, 2, 2),
+    _cs("cs_m32_n32_c64_w2x2_s4", 32, 32, 64, 2, 2, 4),
+]}
+V4_SLIDING_VARIANTS = {v.name: v for v in [
+    _cs("cs_m64_n64_c64_w4x1_s4", 64, 64, 64, 4, 1, 4),
+    _cs("cs_m64_n64_c64_w4x1_s2", 64, 64, 64, 4, 1, 2),
+    _cs("cs_m64_n32_c64_w4x1_s4", 64, 32, 64, 4, 1, 4),
+    _cs("cs_m128_n32_c64_w8x1_s4", 128, 32, 64, 8, 1, 4),
+    _cs("cs_m128_n64_c64_w8x1_s2", 128, 64, 64, 8, 1, 2),
+]}
+V4_SMEM_MARGIN = 1024  # compiler scratch (cross-warp row max / sum when wn > 1)
+
 
 def is_v2(v) -> bool:
-    """A Gluon variant (v2 or v3: ``V2Variant``, the Gluon launch path, load-time check and fallback)."""
-    return v.name.startswith((V2_PREFIX, V3_PREFIX))
+    """A Gluon variant (v2, v3 or v4: the Gluon launch path, load-time check and fallback)."""
+    return v.name.startswith((V2_PREFIX, V3_PREFIX, V4_PREFIX))
 
 
 def is_v3(v) -> bool:
     return v.name.startswith(V3_PREFIX)
+
+
+def is_v4(v) -> bool:
+    return v.name.startswith(V4_PREFIX)
 
 
 # where a v3 variant falls back to first (the v2 bench winners), before the v1 fallback
@@ -436,12 +492,15 @@ def variant_for(window: int, environ=None):
                              "are not available on vLLM's paged cache; use a v2:gl_* or a v1 variant")
     elif name.startswith(V3_PREFIX):
         table = V3_SLIDING_VARIANTS if sliding else V3_GLOBAL_VARIANTS
+    elif name.startswith(V4_PREFIX):
+        table = V4_SLIDING_VARIANTS if sliding else V4_GLOBAL_VARIANTS
     else:
         table = SLIDING_VARIANTS if sliding else GLOBAL_VARIANTS
     if name not in table:
         known = list(SLIDING_VARIANTS if sliding else GLOBAL_VARIANTS) + list(
             V2_SLIDING_VARIANTS if sliding else V2_GLOBAL_VARIANTS) + list(
-            V3_SLIDING_VARIANTS if sliding else V3_GLOBAL_VARIANTS)
+            V3_SLIDING_VARIANTS if sliding else V3_GLOBAL_VARIANTS) + list(
+            V4_SLIDING_VARIANTS if sliding else V4_GLOBAL_VARIANTS)
         raise ValueError(f"{NAME}: {key}={name!r} is not a variant; known: {', '.join(known)}")
     return table[name]
 
@@ -452,8 +511,8 @@ def fallback_for(window: int) -> Variant:
 
 
 def gluon_fallback_for(v, window: int):
-    """A failed v3 variant falls back to the v2 bench winner (checked in turn), a failed v2 variant to v1."""
-    if is_v3(v):
+    """A failed v3 / v4 variant falls back to the v2 bench winner (checked in turn), a failed v2 variant to v1."""
+    if is_v3(v) or is_v4(v):
         sliding = window > 0
         return (V2_SLIDING_VARIANTS if sliding else V2_GLOBAL_VARIANTS)[V2_FALLBACK["sliding" if sliding else "global"]]
     return fallback_for(window)
@@ -466,7 +525,55 @@ def v2_smem_bytes(v: V2Variant, head_dim: int, elt: int = 2) -> int:
     return v.block_m * head_dim * elt + kv + p_x
 
 
+def v4_smem_bytes(v: V4Variant, head_dim: int, elt: int = 2) -> int:
+    """Explicit shared-memory buffers of a v4 variant: Q tile + ring + the P exchange tile (wn > 1)."""
+    p_x = v.block_m * v.block_n * elt if v.wn > 1 else 0
+    return v.block_m * head_dim * elt + v.stages * v.block_n * v.chunk * elt + p_x
+
+
+def v4_fit_error(v: V4Variant, head_dim: int, group: int) -> str | None:
+    """None if v4 variant ``v`` can run this layer shape, else why not (same rules as kernels/prefill_attn_v4.py
+    ``fit_error``)."""
+    if head_dim <= 0 or head_dim & (head_dim - 1):
+        return f"head_dim {head_dim} not a power of two"
+    if v.chunk <= 0 or head_dim % v.chunk:
+        return f"chunk {v.chunk} does not divide head_dim {head_dim}"
+    nc = head_dim // v.chunk
+    if nc not in (2, 4, 8):
+        return f"{nc} head-dim chunks (supported: 2, 4, 8 accumulators)"
+    if v.block_m != 16 * v.wm:
+        return "block_m must be 16 * wm"
+    if group <= 0 or v.block_m % group:
+        return f"block_m {v.block_m} not a multiple of the group size {group}"
+    if v.block_n % 16 or v.block_n % (8 * v.wn) or v.chunk % (8 * v.wn) or v.chunk % 32:
+        return "block_n / chunk not multiples of the MMA tile for this warp grid"
+    if v.chunk // 8 > 32:
+        return "chunk > 256"
+    rows = (32 // (v.chunk // 8)) * v.wm * v.wn
+    if rows > v.block_n or rows > v.block_m:
+        return f"cp.async layout covers {rows} rows > the tile (block_n {v.block_n}, block_m {v.block_m})"
+    if not 2 <= v.stages <= 2 * nc:
+        return f"stages {v.stages} outside [2, {2 * nc}]"
+    need = v4_smem_bytes(v, head_dim) + V4_SMEM_MARGIN
+    if need > SMEM_LIMIT:
+        return f"needs >= {need} B shared memory > {SMEM_LIMIT}"
+    return None
+
+
+def v4_launch_meta(v: V4Variant, head_dim: int) -> dict:
+    """Constexpr launch parameters of ``_g4_pfa_v4_fwd`` (kernels/prefill_attn_v4.py ``launch_meta``)."""
+    nc = head_dim // v.chunk
+    tpc = min(32, v.chunk // 8)
+    p_row = v.block_n * 2
+    p_pp = 1 if p_row >= 128 else 128 // p_row
+    return dict(BLOCK_M=v.block_m, BLOCK_N=v.block_n, CD=v.chunk, NC=nc, STAGES=v.stages,
+                STATIC_SLOTS=(2 * nc) % v.stages == 0, WM=v.wm, WN=v.wn, NW=v.wm * v.wn, TPR=32 // tpc, TPC=tpc,
+                KW_QK=v.kw_qk, KW_PV=v.kw_pv, P_PP=p_pp, P_MP=8 // p_pp, num_warps=v.wm * v.wn)
+
+
 def variant_fits(v, head_dim: int, group: int) -> bool:
+    if is_v4(v):
+        return v4_fit_error(v, head_dim, group) is None
     if (head_dim & (head_dim - 1)) != 0 or v.block_m % group != 0 or head_dim % v.block_d != 0:
         return False
     if is_v2(v):
@@ -659,7 +766,8 @@ def _v2_fail(key, why: str) -> None:
         return  # already failed and logged
     _V2_STATE[key] = why
     sliding = key[4] > 0
-    to = (V2_FALLBACK if key[0].startswith(V3_PREFIX) else V1_FALLBACK)["sliding" if sliding else "global"]
+    to = (V2_FALLBACK if key[0].startswith((V3_PREFIX, V4_PREFIX)) else V1_FALLBACK)["sliding" if sliding
+                                                                                    else "global"]
     _once(logging.WARNING, ("v2fail",) + tuple(key), "%s: Gluon variant %s disabled for %s (%s); falling back to %s",
           NAME, key[0], key[1:], why, to)
 
@@ -1212,9 +1320,248 @@ if gluon is not None:
         gl.store(o_ptrs, out.to(Out.dtype.element_ty), mask=st_msk)
 
 
+# --- v4 kernel begin (identical in kernels/prefill_attn_v4.py and src/g4bench/patches/prefill_attn_g4.py) ---
+if gluon is not None:
+    @gluon.jit
+    def _g4_v4_rows(bt_row, n0, n_hi, stride_kb, stride_ks,
+                    ROWS: gl.constexpr, BLOCK_SIZE: gl.constexpr, PAGED: gl.constexpr, lay: gl.constexpr):
+        """int64 element offsets (relative to the KV head base) of KV rows [n0, n0 + ROWS) of one request, and their
+        validity (row < n_hi). PAGED: row j at page BT[req, j // BLOCK_SIZE], slot j % BLOCK_SIZE (table entries of
+        invalid rows never read); else contiguous rows starting at BT[req, 0]."""
+        offs_n = n0 + gl.arange(0, ROWS, layout=lay)
+        ok = offs_n < n_hi
+        if PAGED:
+            page = gl.load(bt_row + offs_n // BLOCK_SIZE, mask=ok, other=0).to(gl.int64)
+            row = page * stride_kb + (offs_n % BLOCK_SIZE).to(gl.int64) * stride_ks
+        else:
+            row = (gl.load(bt_row) + offs_n).to(gl.int64) * stride_ks
+        return row, ok
+
+    @gluon.jit
+    def _g4_v4_issue(dst, k_base, v_base, rows, ok, C2: gl.constexpr, NC: gl.constexpr, CD: gl.constexpr,
+                     blk: gl.constexpr):
+        """cp.async chunk C2 of a KV tile into ring slot ``dst`` as one commit group: C2 < NC -> K[:, C2*CD +: CD],
+        else V[:, (C2-NC)*CD +: CD]; invalid rows zero-filled."""
+        offs_d = gl.arange(0, CD, layout=gl.SliceLayout(0, blk))
+        msk = gl.expand_dims(ok, 1) & gl.expand_dims(offs_d < CD, 0)
+        if C2 < NC:
+            ptrs = k_base + gl.expand_dims(rows, 1) + gl.expand_dims(C2 * CD + offs_d, 0)
+        else:
+            ptrs = v_base + gl.expand_dims(rows, 1) + gl.expand_dims((C2 - NC) * CD + offs_d, 0)
+        cp.async_load(dst, ptrs, mask=msk)
+        cp.commit_group()
+
+    @gluon.jit
+    def _g4_v4_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, C2: gl.constexpr,
+                          NC: gl.constexpr, CD: gl.constexpr, STAGES: gl.constexpr, STATIC_SLOTS: gl.constexpr,
+                          blk: gl.constexpr):
+        """Issue stream chunk g0 + C2 (C2 >= 2 * NC: chunk C2 - 2 * NC of the next KV tile) into its ring slot."""
+        if STATIC_SLOTS:
+            dst = ring.index(C2 % STAGES)
+        else:
+            dst = ring.index((g0 + C2) % STAGES)
+        if C2 < 2 * NC:
+            _g4_v4_issue(dst, k_base, v_base, r_cur, ok_cur, C2, NC, CD, blk)
+        else:
+            _g4_v4_issue(dst, k_base, v_base, r_nxt, ok_nxt, C2 - 2 * NC, NC, CD, blk)
+
+    @gluon.jit
+    def _g4_pfa_v4_fwd(
+        Q, KC, VC, Out, BT, CU, SEQ, WORK, qk_scale,
+        stride_qt, stride_qh, stride_kb, stride_ks, stride_kh, stride_ot, stride_oh, stride_bt,
+        G: gl.constexpr, HEAD_DIM: gl.constexpr, WINDOW: gl.constexpr, BLOCK_SIZE: gl.constexpr,
+        PAGED: gl.constexpr, BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, CD: gl.constexpr, NC: gl.constexpr,
+        STAGES: gl.constexpr, STATIC_SLOTS: gl.constexpr, WM: gl.constexpr, WN: gl.constexpr, NW: gl.constexpr,
+        TPR: gl.constexpr, TPC: gl.constexpr, KW_QK: gl.constexpr, KW_PV: gl.constexpr,
+        P_PP: gl.constexpr, P_MP: gl.constexpr,
+    ):
+        """v4 chunk-streamed prefill attention over a varlen batch (see kernels/prefill_attn_v4.py). Program =
+        (work item, KV head); work item = (request, row block) from WORK. K and V share strides (one row-offset
+        vector per tile). Commit-group order: Q, then the chunk stream; before consuming stream chunk g every
+        thread waits until at most STAGES - 2 newer groups are pending, then one barrier; the copy of chunk
+        g + STAGES - 1 then reuses the slot chunk g - 1 occupied."""
+        L: gl.constexpr = STAGES - 1
+        mma: gl.constexpr = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[WM, WN], instr_shape=[16, 8])
+        dot_a_qk: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=KW_QK)
+        dot_b_qk: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=KW_QK)
+        dot_a_pv: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=KW_PV)
+        dot_b_pv: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=KW_PV)
+        blk: gl.constexpr = gl.BlockedLayout(size_per_thread=[1, 8], threads_per_warp=[TPR, TPC],
+                                             warps_per_cta=[NW, 1], order=[1, 0])
+        smem_l: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=8, order=[1, 0])
+        row_l: gl.constexpr = gl.SliceLayout(1, mma)
+        col_l: gl.constexpr = gl.SliceLayout(0, mma)
+        nrow_l: gl.constexpr = gl.SliceLayout(1, blk)
+
+        w = gl.program_id(0)
+        kvh = gl.program_id(1)
+        req = gl.load(WORK + 2 * w)
+        mb = gl.load(WORK + 2 * w + 1)
+        q0 = gl.load(CU + req)
+        T = gl.load(CU + req + 1) - q0
+        start = gl.load(SEQ + req) - T          # context length (tokens before this chunk)
+
+        t_lo = (mb * BLOCK_M) // G
+        t_hi = gl.minimum((mb * BLOCK_M + BLOCK_M - 1) // G, T - 1)
+        q_first = start + t_lo                  # smallest / largest query position of the block
+        q_last = start + t_hi                   # (padded rows duplicate the last token, never stored)
+        j_hi = q_last + 1
+        if WINDOW > 0:
+            j_lo = (gl.maximum(q_first - WINDOW + 1, 0) // BLOCK_N) * BLOCK_N
+        else:
+            j_lo = start * 0
+
+        q_smem = gl.allocate_shared_memory(Q.dtype.element_ty, [BLOCK_M, HEAD_DIM], smem_l)
+        ring = gl.allocate_shared_memory(KC.dtype.element_ty, [STAGES, BLOCK_N, CD], smem_l)
+
+        # Q tile -> smem once (rows past T * G zero-filled, never stored)
+        offs_qr = mb * BLOCK_M + gl.arange(0, BLOCK_M, layout=nrow_l)
+        q_row = (q0 + offs_qr // G) * stride_qt + (kvh * G + offs_qr % G) * stride_qh
+        offs_qd = gl.arange(0, CD, layout=gl.SliceLayout(0, blk))
+        q_msk = gl.expand_dims(offs_qr < T * G, 1) & gl.expand_dims(offs_qd < CD, 0)
+        for i in gl.static_range(NC):
+            cp.async_load(q_smem.slice(i * CD, CD, dim=1),
+                          Q + gl.expand_dims(q_row, 1) + gl.expand_dims(i * CD + offs_qd, 0), mask=q_msk)
+        cp.commit_group()
+
+        bt_row = BT + req.to(gl.int64) * stride_bt
+        k_base = KC + kvh * stride_kh
+        v_base = VC + kvh * stride_kh
+        r_cur, ok_cur = _g4_v4_rows(bt_row, j_lo, j_hi, stride_kb, stride_ks, BLOCK_N, BLOCK_SIZE, PAGED, nrow_l)
+        for c in gl.static_range(L):            # prologue: stream chunks 0 .. L-1 (all in the first tile)
+            _g4_v4_issue(ring.index(c), k_base, v_base, r_cur, ok_cur, c, NC, CD, blk)
+
+        offs_m = mb * BLOCK_M + gl.arange(0, BLOCK_M, layout=row_l)
+        qpos = start + gl.minimum(offs_m // G, T - 1)
+        m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, row_l)
+        l_i = gl.zeros([BLOCK_M], gl.float32, row_l)
+        acc0 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc1 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc2 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc3 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc4 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc5 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc6 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc7 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        if WN > 1:
+            p_l: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=P_PP, max_phase=P_MP, order=[1, 0])
+            p_smem = gl.allocate_shared_memory(VC.dtype.element_ty, [BLOCK_M, BLOCK_N], p_l)
+
+        for n0 in range(j_lo, j_hi, BLOCK_N):
+            g0 = ((n0 - j_lo) // BLOCK_N) * (2 * NC)    # stream index of this tile's first chunk
+            r_nxt, ok_nxt = _g4_v4_rows(bt_row, n0 + BLOCK_N, j_hi, stride_kb, stride_ks, BLOCK_N, BLOCK_SIZE,
+                                        PAGED, nrow_l)
+            # ---- S = Q K^T over NC K chunks
+            s = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mma)
+            for c in gl.static_range(NC):
+                cp.wait_group(L - 1)
+                gl.barrier()
+                _g4_v4_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, c + L, NC, CD, STAGES,
+                                  STATIC_SLOTS, blk)
+                qa = q_smem.slice(c * CD, CD, dim=1).load(dot_a_qk)
+                if STATIC_SLOTS:
+                    k_sl = ring.index(c % STAGES)
+                else:
+                    k_sl = ring.index((g0 + c) % STAGES)
+                kb = k_sl.permute((1, 0)).load(dot_b_qk)
+                s = mma_v2(qa, kb, s)
+
+            # ---- online softmax (masks only where some key is invisible to some row)
+            need_mask = n0 + BLOCK_N - 1 > q_first
+            if WINDOW > 0:
+                need_mask = need_mask | (n0 <= q_last - WINDOW)
+            if need_mask:
+                offs_n = n0 + gl.arange(0, BLOCK_N, layout=col_l)
+                valid = gl.expand_dims(offs_n, 0) <= gl.expand_dims(qpos, 1)
+                if WINDOW > 0:
+                    valid = valid & ((gl.expand_dims(qpos, 1) - gl.expand_dims(offs_n, 0)) < WINDOW)
+                s = gl.where(valid, s, float("-inf"))
+            m_new = gl.maximum(m_i, gl.max(s, axis=1) * qk_scale)
+            m_use = gl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha_r = gl.exp2(m_i - m_use)
+            alpha = gl.expand_dims(alpha_r, 1)
+            p = gl.exp2(s * qk_scale - gl.expand_dims(m_use, 1))
+            l_i = l_i * alpha_r + gl.sum(p, axis=1)
+            m_i = m_new
+            acc0 = acc0 * alpha
+            acc1 = acc1 * alpha
+            if NC > 2:
+                acc2 = acc2 * alpha
+                acc3 = acc3 * alpha
+            if NC > 4:
+                acc4 = acc4 * alpha
+                acc5 = acc5 * alpha
+                acc6 = acc6 * alpha
+                acc7 = acc7 * alpha
+            if WN > 1:   # P rows are needed by all WN warps of a warp row: exchange through shared memory
+                p_smem.store(p.to(VC.dtype.element_ty))
+                gl.barrier()
+                pa = p_smem.load(dot_a_pv)
+            else:        # each warp owns full S rows: P stays in registers
+                pa = gl.convert_layout(p.to(VC.dtype.element_ty), dot_a_pv)
+
+            # ---- O[:, c*CD +: CD] += P V[:, c*CD +: CD] over NC V chunks
+            for c in gl.static_range(NC):
+                cp.wait_group(L - 1)
+                gl.barrier()
+                _g4_v4_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, NC + c + L, NC, CD,
+                                  STAGES, STATIC_SLOTS, blk)
+                if STATIC_SLOTS:
+                    v_sl = ring.index((NC + c) % STAGES)
+                else:
+                    v_sl = ring.index((g0 + NC + c) % STAGES)
+                vb = v_sl.load(dot_b_pv)
+                if c == 0:
+                    acc0 = mma_v2(pa, vb, acc0)
+                if c == 1:
+                    acc1 = mma_v2(pa, vb, acc1)
+                if c == 2:
+                    acc2 = mma_v2(pa, vb, acc2)
+                if c == 3:
+                    acc3 = mma_v2(pa, vb, acc3)
+                if c == 4:
+                    acc4 = mma_v2(pa, vb, acc4)
+                if c == 5:
+                    acc5 = mma_v2(pa, vb, acc5)
+                if c == 6:
+                    acc6 = mma_v2(pa, vb, acc6)
+                if c == 7:
+                    acc7 = mma_v2(pa, vb, acc7)
+            r_cur = r_nxt
+            ok_cur = ok_nxt
+        cp.wait_group(0)
+
+        t = gl.minimum(offs_m // G, T - 1)
+        head = kvh * G + offs_m % G
+        inv = gl.expand_dims(1.0 / gl.where(l_i > 0.0, l_i, 1.0), 1)
+        o_rows = Out + gl.expand_dims((q0 + t) * stride_ot + head * stride_oh, 1)
+        row_ok = gl.expand_dims(offs_m < T * G, 1)
+        for c in gl.static_range(NC):
+            offs_d = c * CD + gl.arange(0, CD, layout=col_l)
+            st_msk = row_ok & gl.expand_dims(offs_d < HEAD_DIM, 0)
+            if c == 0:
+                o = acc0
+            if c == 1:
+                o = acc1
+            if c == 2:
+                o = acc2
+            if c == 3:
+                o = acc3
+            if c == 4:
+                o = acc4
+            if c == 5:
+                o = acc5
+            if c == 6:
+                o = acc6
+            if c == 7:
+                o = acc7
+            gl.store(o_rows + gl.expand_dims(offs_d, 0), (o * inv).to(Out.dtype.element_ty), mask=st_msk)
+# --- v4 kernel end ---
+
+
 def prefill_gluon(p: Plan, query, key_cache, value_cache, output, block_table, query_start_loc, seq_lens, scale,
                   window: int, v: V2Variant) -> None:
-    """Launch the paged v2 (or v3) Gluon kernel for the plan's prefill requests (raises if Gluon is unavailable)."""
+    """Launch the paged v2 / v3 / v4 Gluon kernel for the plan's prefill requests (raises if Gluon is unavailable)."""
     if gluon is None:
         raise RuntimeError(f"gluon unavailable: {GLUON_ERROR}")
     T, H, D = query.shape
@@ -1225,6 +1572,22 @@ def prefill_gluon(p: Plan, query, key_cache, value_cache, output, block_table, q
     assert max(T * query.stride(0), T * output.stride(0)) < 2 ** 31  # 32-bit q/out address math
     work, n_work = p.work(G, v.block_m, query.device)
     if n_work == 0:
+        return
+    if is_v4(v):
+        # one row-offset vector serves K and V: they must share strides (vLLM's split views of one cache tensor do)
+        if key_cache.shape != value_cache.shape or key_cache.stride()[:3] != value_cache.stride()[:3]:
+            raise RuntimeError(f"{v.name}: K/V caches with different strides {key_cache.stride()} / "
+                               f"{value_cache.stride()}")
+        err = v4_fit_error(v, D, G)
+        if err:
+            raise RuntimeError(f"{v.name}: {err}")
+        _g4_pfa_v4_fwd[(n_work, num_kv)](
+            query, key_cache, value_cache, output, block_table, query_start_loc, seq_lens, work,
+            float(scale) * LOG2E, query.stride(0), query.stride(1),
+            key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+            output.stride(0), output.stride(1), block_table.stride(0),
+            G=G, HEAD_DIM=D, WINDOW=int(window), BLOCK_SIZE=int(value_cache.shape[1]), PAGED=True,
+            **v4_launch_meta(v, D))
         return
     tpc = min(32, v.block_d // 8)
     args = (query, key_cache, value_cache, output, block_table, query_start_loc, seq_lens, work,

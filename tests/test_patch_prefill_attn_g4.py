@@ -603,6 +603,9 @@ def test_v2_usable_checks_once_and_caches_the_verdict(monkeypatch):
 def _gpu_fakes(monkeypatch, verdict="pass", launch_error=False):
     """Run the GPU branch of run_prefill on CPU: the v1/v2 launchers become recorders that compute the rows with the
     torch reference."""
+    # the patched text loads its runtime by path as sys.modules["g4patch_runtime_..."] (another module object than
+    # P): make it P, so the fakes below are what the patched forward calls
+    monkeypatch.setitem(sys.modules, "g4patch_runtime_" + P.NAME, P)
     monkeypatch.setattr(P, "_V2_STATE", {})
     monkeypatch.setattr(P, "_gpu_path", lambda q: True)
     log = []
@@ -710,3 +713,139 @@ def test_v2_patched_forward_on_gpu_mixed_batch(monkeypatch, shape):
     ref = _expected(shape, cm, query.float(), kc.float(), vc.float())
     assert all(v is True for v in P._V2_STATE.values()) and P._V2_STATE
     torch.testing.assert_close(out[:T].float(), ref[:T], rtol=2e-2, atol=3e-2)
+
+
+# --- v4 (chunk-streamed Gluon kernel): tables, verbatim kernel copy, selection, fallback ---------------------------
+V4_LAB = REPO / "kernels" / "prefill_attn_v4.py"
+V4_BEGIN, V4_END = "# --- v4 kernel begin", "# --- v4 kernel end ---"
+
+
+def _cs_calls(path, table):
+    """{name: args} of the _cs(...) literals assigned to ``table`` in ``path`` (no import: torch/triton)."""
+    tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign) and any(getattr(t, "id", "") == table for t in node.targets):
+            return {c.args[0].value: tuple(ast.literal_eval(a) for a in c.args[1:]) for c in ast.walk(node.value)
+                    if isinstance(c, ast.Call) and getattr(c.func, "id", "") == "_cs"}
+    raise AssertionError(table)
+
+
+def _v4_block(path):
+    text = pathlib.Path(path).read_text(encoding="utf-8")
+    assert text.count(V4_BEGIN) == 1 and text.count(V4_END) == 1, path
+    return text[text.index(V4_BEGIN):text.index(V4_END)]
+
+
+@pytest.mark.parametrize("lab_table, table", [("GLOBAL_VARIANTS", "V4_GLOBAL_VARIANTS"),
+                                              ("SLIDING_VARIANTS", "V4_SLIDING_VARIANTS")])
+def test_v4_tables_match_the_kernel_lab(lab_table, table):
+    lab, ours = _cs_calls(V4_LAB, lab_table), _cs_calls(PATCH_DIR / "prefill_attn_g4.py", table)
+    assert lab and lab == ours
+    assert set(getattr(P, table)) == {P.V4_PREFIX + n for n in ours}
+
+
+def test_v4_kernel_is_a_verbatim_copy_of_the_lab_kernel():
+    lab, ours = _v4_block(V4_LAB), _v4_block(PATCH_DIR / "prefill_attn_g4.py")
+    assert "def _g4_pfa_v4_fwd(" in lab and lab == ours
+
+
+def test_v4_variant_selection_fit_and_fallback():
+    v = P.variant_for(0, {P.ENV_GLOBAL: "v4:cs_m64_n64_c64_w4x2_s2"})
+    assert v is P.V4_GLOBAL_VARIANTS["v4:cs_m64_n64_c64_w4x2_s2"] and P.is_v4(v) and P.is_v2(v) and not P.is_v3(v)
+    assert P.variant_for(1024, {P.ENV_SLIDING: " v4:cs_m64_n32_c64_w4x1_s4 "}).name == "v4:cs_m64_n32_c64_w4x1_s4"
+    with pytest.raises(ValueError, match="not a variant"):
+        P.variant_for(0, {P.ENV_GLOBAL: "v4:cs_m64_n32_c64_w4x1_s4"})       # a sliding name on a global layer
+    with pytest.raises(ValueError, match="v4:cs_m64_n64_c64_w4x2_s2"):     # v4 names listed as known
+        P.variant_for(0, {P.ENV_GLOBAL: "v4:nope"})
+    for t, D, G in ((P.V4_GLOBAL_VARIANTS, 512, 16), (P.V4_SLIDING_VARIANTS, 256, 2)):
+        for x in t.values():
+            assert P.v4_fit_error(x, D, G) is None and P.variant_fits(x, D, G)
+            assert P.v4_smem_bytes(x, D) + P.V4_SMEM_MARGIN <= P.SMEM_LIMIT
+            fb = P.gluon_fallback_for(x, 0 if D == 512 else 1024)
+            assert fb.name == P.V2_FALLBACK["global" if D == 512 else "sliding"] and P.variant_fits(fb, D, G)
+    m64 = P.V4_GLOBAL_VARIANTS["v4:cs_m64_n64_c64_w4x2_s2"]
+    assert "group size" in P.v4_fit_error(m64, 512, 128)
+    assert "shared memory" in P.v4_fit_error(m64._replace(stages=4), 512, 16)
+    assert "stages" in P.v4_fit_error(m64._replace(stages=1), 512, 16)
+    assert "chunks" in P.v4_fit_error(m64, 1024, 16)                       # 16 accumulators: unsupported
+    assert "power of two" in P.v4_fit_error(m64, 384, 16)
+    assert "rows" in P.v4_fit_error(P.V4_SLIDING_VARIANTS["v4:cs_m128_n32_c64_w8x1_s4"]._replace(block_n=16), 256, 2)
+    assert not P.variant_fits(P.V4_SLIDING_VARIANTS["v4:cs_m128_n32_c64_w8x1_s4"], 512, 2)  # Q tile 128 KB
+    meta = P.v4_launch_meta(m64, 512)
+    assert (meta["NC"], meta["STATIC_SLOTS"], meta["num_warps"], meta["TPR"] * meta["TPC"]) == (8, True, 8, 32)
+    assert not P.v4_launch_meta(P.V4_GLOBAL_VARIANTS["v4:cs_m64_n64_c64_w4x2_s3"], 512)["STATIC_SLOTS"]
+    p32 = P.v4_launch_meta(P.V4_GLOBAL_VARIANTS["v4:cs_m64_n32_c64_w4x2_s4"], 512)
+    assert (p32["P_PP"], p32["P_MP"]) == (2, 4)
+    # defaults and v1/v2/v3 names unchanged
+    assert P.variant_for(0, {}).name == P.DEFAULT_GLOBAL and P.variant_for(1024, {}).name == P.DEFAULT_SLIDING
+    assert P.variant_for(0, {P.ENV_GLOBAL: "v2:gl_m32_n32_w2x2"}) is P.V2_GLOBAL_VARIANTS["v2:gl_m32_n32_w2x2"]
+    assert P.gluon_fallback_for(P.V2_GLOBAL_VARIANTS["v2:gl_m32_n32_w2x2"], 0) is P.fallback_for(0)
+
+
+def test_v4_fit_rules_and_launch_meta_match_the_kernel_lab():
+    _torch()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("g4_lab_prefill_attn_v4", V4_LAB)
+    lab = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lab)
+    assert lab.SMEM_LIMIT == P.SMEM_LIMIT and lab.SMEM_MARGIN == P.V4_SMEM_MARGIN
+    for t in (P.V4_GLOBAL_VARIANTS, P.V4_SLIDING_VARIANTS):
+        for x in t.values():
+            lv = lab.V4Variant(x.name[len(P.V4_PREFIX):], *x[1:])
+            for D in (128, 256, 384, 512, 1024):
+                for G in (1, 2, 16, 32):
+                    for st in (1, 2, 3, 4, 8, 17):
+                        ours, theirs = x._replace(stages=st), lv._replace(stages=st)
+                        assert P.v4_fit_error(ours, D, G) == lab.fit_error(theirs, D, G)
+                if P.v4_fit_error(x, D, 2) is None:
+                    assert P.v4_launch_meta(x, D) == lab.launch_meta(lv, D)
+    # the lab's work order is the serving plan's
+    p = P.plan_from_query_start_loc(_qsl([5, 40, 300]), 3, 345, 300)
+    for G, bm in ((16, 64), (16, 32), (2, 128)):
+        items = lab.work_items([0, 40, 300], G, bm)
+        cpu, n = p.work(G, bm, "cpu")
+        assert n == len(items) and cpu.view(-1, 2).tolist() == [[r, mb] for r, mb in items]
+
+
+def test_v4_dispatch_and_fallback(monkeypatch):
+    torch = _torch()
+    log = _gpu_fakes(monkeypatch)
+    name = "v4:cs_m64_n64_c64_w4x2_s2"
+
+    def check(v, *a, **k):
+        log.append(("check", v.name))
+        return "mismatch vs torch reference" if P.is_v4(v) else None
+
+    monkeypatch.setattr(P, "v2_self_check", check)
+    monkeypatch.setenv(P.ENV, "1")
+    monkeypatch.setenv(P.ENV_GLOBAL, name)
+    cm, query, kc, vc = _batch(GLOBAL, MIXED, block_size=16)
+    ns = _load(PATCHED, [])
+    for _ in range(2):
+        _, out = _run(ns, GLOBAL, cm, query, kc, vc)
+        T = cm.num_actual_tokens
+        torch.testing.assert_close(out[:T], _expected(GLOBAL, cm, query, kc, vc)[:T], rtol=1e-5, atol=1e-5)
+    fb = P.V2_FALLBACK["global"]
+    assert log == [("check", name), ("check", fb), ("v2", fb), ("v2", fb)]   # v4 failed once -> v2 winner, cached
+    assert isinstance(P._V2_STATE[P.v2_key(P.V4_GLOBAL_VARIANTS[name], 512, 16, 1, 0, 16, query)], str)
+
+
+def test_v4_dispatch_when_the_check_passes(monkeypatch):
+    _torch()
+    log = _gpu_fakes(monkeypatch)
+    monkeypatch.setenv(P.ENV, "1")
+    monkeypatch.setenv(P.ENV_SLIDING, "v4:cs_m64_n32_c64_w4x1_s4")
+    cm, query, kc, vc = _batch(SLIDING, MIXED, block_size=16)
+    _run(_load(PATCHED, []), SLIDING, cm, query, kc, vc)
+    assert log == [("check",), ("v2", "v4:cs_m64_n32_c64_w4x1_s4")]
+
+
+@pytest.mark.parametrize("block_size", [16, 64])
+@pytest.mark.parametrize("name", sorted(P.V4_GLOBAL_VARIANTS) + sorted(P.V4_SLIDING_VARIANTS))
+def test_v4_gluon_paged_kernel_matches_reference_gpu(name, block_size):
+    torch = _cuda_gluon()
+    glob = name in P.V4_GLOBAL_VARIANTS
+    v = (P.V4_GLOBAL_VARIANTS if glob else P.V4_SLIDING_VARIANTS)[name]
+    H, KVH, D, window = (16, 1, 512, 0) if glob else (16, 8, 256, 1024)
+    err = P.v2_self_check(v, H, KVH, D, window, block_size, torch.bfloat16, torch.device("cuda"), D ** -0.5)
+    assert err is None, err
