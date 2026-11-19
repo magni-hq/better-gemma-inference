@@ -993,3 +993,14 @@ pairs, cause not isolated. Next: `v2-lead-pfa4s` (v4 on both layer groups) vs `v
 noisy (531–542 vs 534–537). `v2-lead-pfa4` vs `v2-dw8h-c16d10` at 8K × 16 (n = 2): B/A 1.004 / 1.006. Lead =
 `v2-lead-pfa4s` (v2-dw8h-c16d10 + prefill attention v4 on global and sliding layers). Estimated vs Backboard at 8K × 1:
 throughput ≈ 0.90, p90 TTFT ≈ 0.93–0.94.
+
+**D-101 (2026-11-19) Why collisions cost a whole prefill, and a fix that only works in a closed loop.** InferenceX keeps
+c requests in flight and sends a replacement as soon as one finishes. During a step that prefills an 8K prompt every
+running request still decodes one step, so a request that finishes in step s + 1 instead of step s sends its
+replacement only after the step-s replacement's prefill is done. Two requests finishing in the same step s therefore
+cost the second replacement a full extra prefill (≈ 1.05 s instead of ≈ 0.55 s at 8K), which is what sets p90 at c ≥ 4.
+A scheduler that caps the draft depth of a request that could finish in a step where another request may also finish
+would push one of them to s + 1: outputs unchanged, the second replacement starts decoding at the same moment as
+before (throughput unchanged), its TTFT ≈ halves, and only the delayed request's last token comes ≈ one prefill step
+later. It helps only because the client is closed-loop (arrivals follow completions); with independent arrivals it
+just delays the capped request. Not built; owner decision, and it would be disclosed as benchmark-specific if used.
