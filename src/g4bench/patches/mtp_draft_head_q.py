@@ -66,6 +66,13 @@ v1 kernels above run exactly as before):
     row-major copy is kept). Pick values from kernels/draft_head_scan_v2_bench.py.
   Graph safety as v1: shapes depend only on M, outputs/scratch from torch.empty, no host sync, fixed grids.
 
+spec_stats (``G4_SPEC_STATS=1``; image patch spec_stats binds it via ``enable_stats`` before graph capture; with the
+gate unset ``self.stats`` is None and every path above runs exactly as before): one extra launch per draft call,
+``_g4_dhq_stats`` (one program per row, on the rescore's own candidate positions), recomputes the same exact BF16
+logits, ranks the k candidates (ties -> lowest id, so rank 1 is the drafted token) and writes the top 8 ids/logits and
+the rank-1 softmax probability over the k logits to fixed [rows, depth, 8] buffers at the depth held by the
+speculator's device-side ``current_draft_step`` (graph safe: fixed buffers, no host value in the launch).
+
 Lossless for the served output (the target verifies every draft token; only draft choices can change):
   * Nothing the target reads changes. The BF16 head is still the tied tensor (kept: it is needed for rescoring; the
     draft's ``model.embed_tokens`` is replaced by the TARGET's embedding in ``Gemma4Speculator._share_embeddings``,
@@ -134,6 +141,7 @@ SCAN_DEFAULTS = {"tiles": 1, "warps": SCAN_WARPS, "stages": SCAN_STAGES, "tiled"
 SCAN_ALLOWED = {"tiles": (1, 2, 4, 8), "warps": (2, 4, 8), "stages": (1, 2, 3, 4), "tiled": (0, 1),
                 "radix": (1, 2, 4), "mwarps": (4, 8, 16)}
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
+STATS_TOPN = 8    # spec_stats: draft candidates recorded per (row, depth) when G4_SPEC_STATS=1 (spec_stats.py)
 
 # --------------------------------------------------------------------------------------------------- text patch
 HELPER_ANCHOR = """\
@@ -454,6 +462,44 @@ if triton is not None:
         tok = tl.where(tok >= 1073741824, first, tok)
         tl.store(TOK + m, tok)
 
+    # --------------------------------------------------------------------------- spec_stats (G4_SPEC_STATS only)
+    @triton.jit(do_not_specialize=["KC", "stride_pos", "stride_map", "ROWS"])
+    def _g4_dhq_stats(H, W, POS, MAP, STEP, OUT_I, OUT_V, OUT_P, KC, stride_pos, stride_map, ROWS,
+                      K: tl.constexpr, KC_PAD: tl.constexpr, BLOCK_D: tl.constexpr, TOPN: tl.constexpr,
+                      DEPTH: tl.constexpr):
+        # One program per draft row, launched right after the rescore on the same candidate positions: the same
+        # fp32 dot + BF16 rounding (so rank 1 is the drafted token), then the top TOPN (ties -> lowest id) and the
+        # softmax probability of rank 1 over the KC rescored logits, written to [row, depth] of fixed buffers. The
+        # depth comes from the speculator's device-side step counter (CUDA-graph safe: no host value baked in).
+        m = tl.program_id(0)
+        c = tl.arange(0, KC_PAD)
+        cmask = c < KC
+        p = tl.load(POS + m * stride_pos + c, mask=cmask, other=0)
+        idx = tl.load(MAP + m * stride_map + p, mask=cmask, other=0).to(tl.int64)
+        acc = tl.zeros((KC_PAD,), dtype=tl.float32)
+        for d0 in range(0, K, BLOCK_D):
+            ds = d0 + tl.arange(0, BLOCK_D)
+            h = tl.load(H + m * K + ds).to(tl.float32)
+            w = tl.load(W + idx[:, None] * K + ds[None, :], mask=cmask[:, None], other=0.0).to(tl.float32)
+            acc += tl.sum(w * h[None, :], axis=1)
+        r = tl.where(cmask, acc.to(tl.bfloat16).to(tl.float32), float("-inf"))
+        step = tl.load(STEP).to(tl.int32)
+        step = tl.minimum(tl.maximum(step, 0), DEPTH - 1)
+        ok = m < ROWS
+        base = m * DEPTH + step
+        mx = tl.max(r, axis=0)
+        den = tl.sum(tl.where(cmask, tl.exp(r - mx), 0.0), axis=0)
+        tl.store(OUT_P + base, 1.0 / den, mask=ok)
+        alive = cmask           # candidates not yet ranked (ids are distinct: top-2 of distinct vocab blocks)
+        for t in tl.static_range(TOPN):
+            rr = tl.where(alive, r, float("-inf"))
+            mt = tl.max(rr, axis=0)
+            tok = tl.min(tl.where((rr == mt) & alive, idx, 1073741824), axis=0)
+            tok = tl.where(tok >= 1073741824, -1, tok)
+            tl.store(OUT_I + base * TOPN + t, tok.to(tl.int32), mask=ok)
+            tl.store(OUT_V + base * TOPN + t, mt, mask=ok)
+            alive = alive & (idx != tok)
+
 
 def requested_format(environ=None) -> str | None:
     v = (os.environ if environ is None else environ).get(ENV_FORMAT, "").strip().lower()
@@ -683,6 +729,24 @@ def rescore_torch(h, W, cands):
     return torch.where(ex == mx, cands, torch.full_like(cands, _BIG)).min(1).values
 
 
+def stats_torch(h, W, cands, topn: int = 8):
+    """Torch twin of ``_g4_dhq_stats`` on candidate ids [M, k]: exact BF16 rescored logits, the top ``topn`` ids
+    (ties -> lowest id; -1 past k), their logits, and the softmax probability of rank 1 over the k candidates.
+    Rank 1 equals ``rescore_torch``'s token. Returns (ids int64 [M, topn], vals fp32 [M, topn], p1 fp32 [M])."""
+    ex = torch.bmm(W[cands].float(), h.float().unsqueeze(-1)).squeeze(-1).to(torch.bfloat16).float()   # [M, k]
+    p1 = 1.0 / torch.exp(ex - ex.max(1, keepdim=True).values).sum(1)
+    # Sort by (logit desc, id asc): stable sort on id first, then a stable sort on -logit.
+    o1 = torch.argsort(cands, dim=1, stable=True)
+    c1, e1 = torch.gather(cands, 1, o1), torch.gather(ex, 1, o1)
+    o2 = torch.argsort(-e1, dim=1, stable=True)
+    ids, vals = torch.gather(c1, 1, o2), torch.gather(e1, 1, o2)
+    M, k = ids.shape
+    if k < topn:
+        ids = torch.cat([ids, torch.full((M, topn - k), -1, dtype=ids.dtype, device=ids.device)], 1)
+        vals = torch.cat([vals, torch.full((M, topn - k), float("-inf"), device=vals.device)], 1)
+    return ids[:, :topn], vals[:, :topn], p1
+
+
 def reference_argmax(h, W, suppress=(), allowed=None):
     """What upstream does: BF16 logits (fp32 accumulate, BF16 out), suppressed ids -> -inf, first-max argmax.
     ``allowed`` (bool [V]): additionally -inf outside a vocabulary subset (the subset's exact argmax)."""
@@ -727,6 +791,7 @@ class DraftHeadQ:
             self.n_rows = self.n_pad = V
             self.sup = tuple(suppress) + (-1,) * (2 - len(suppress))
         self.v2 = self.fused or self.ids is not None
+        self.stats = None          # spec_stats buffers (``enable_stats``; G4_SPEC_STATS only)
         self.nblk = self.n_pad // BLOCK_N
         self.ncand = self.nblk * TOPT
         self.k = max(1, min(MAX_K, int(k), self.ncand))
@@ -740,6 +805,44 @@ class DraftHeadQ:
             self.tiled = bool(self.v2 and self.use_triton and self.cfg["tiled"])
             if self.tiled:   # the Triton v2 scan reads the tile-major copy; no row-major copy is kept
                 self.w["q"] = tile_layout(self.w["q"], BLOCK_N, self._kstep())
+
+    def enable_stats(self, step, rows: int, depth: int, topn: int = STATS_TOPN) -> dict:
+        """spec_stats (G4_SPEC_STATS=1): after every draft row's rescore, also write its top ``topn`` candidate ids
+        (int32, -1 = none), their rescored logits and the rank-1 softmax probability over the k rescored logits to
+        fixed buffers ``ids`` [rows, depth, topn], ``val`` [rows, depth, topn], ``p1`` [rows, depth] at the depth
+        held by the device scalar ``step`` (the speculator's ``current_draft_step``). Must run before CUDA-graph
+        capture (the buffers and ``step`` are baked into the captured launches); compiles the kernel here."""
+        dev = self.weight.device
+        rows, depth, topn = int(rows), int(depth), int(topn)
+        self.stats = {"step": step, "rows": rows, "depth": depth, "topn": topn,
+                      "ids": torch.full((rows, depth, topn), -1, dtype=torch.int32, device=dev),
+                      "val": torch.full((rows, depth, topn), float("-inf"), dtype=torch.float32, device=dev),
+                      "p1": torch.full((rows, depth), float("nan"), dtype=torch.float32, device=dev)}
+        if self.use_triton:   # warm the stats kernel (one compile per variant) outside capture
+            g = torch.Generator(device=dev).manual_seed(1)
+            H = torch.randn(17, self.D, device=dev, generator=g).to(self.weight.dtype)
+            for m in (1, 17):
+                self.top_tokens(H[:m])
+            self.stats["ids"].fill_(-1)
+            self.stats["val"].fill_(float("-inf"))
+            self.stats["p1"].fill_(float("nan"))
+        return self.stats
+
+    def _stats_launch(self, h, pos, oi, stride_pos: int, kc_pad: int, num_warps: int) -> None:
+        st = self.stats
+        M = h.shape[0]
+        _g4_dhq_stats[(M,)](h, self.weight, pos, oi, st["step"], st["ids"], st["val"], st["p1"], self.k, stride_pos,
+                            oi.stride(0), st["rows"], K=self.D, KC_PAD=kc_pad, BLOCK_D=128, TOPN=st["topn"],
+                            DEPTH=st["depth"], num_warps=num_warps)
+
+    def _stats_torch(self, h, cands) -> None:
+        st = self.stats
+        ids, vals, p1 = stats_torch(h, self.weight, cands, st["topn"])
+        step = min(max(int(st["step"]), 0), st["depth"] - 1)
+        n = min(h.shape[0], st["rows"])
+        st["ids"][:n, step] = ids[:n].to(torch.int32)
+        st["val"][:n, step] = vals[:n]
+        st["p1"][:n, step] = p1[:n]
 
     def _kstep(self) -> int:
         return GROUP // 2 if self.fmt == "int4" else BLOCK_K
@@ -761,7 +864,10 @@ class DraftHeadQ:
         if not self.v2:
             ov, oi = scan_torch(self.fmt, self.w, h, self.V, self.suppress)
             pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
-            return rescore_torch(h, self.weight, torch.gather(oi, 1, pos))
+            cands = torch.gather(oi, 1, pos)
+            if self.stats is not None:
+                self._stats_torch(h, cands)
+            return rescore_torch(h, self.weight, cands)
         w = self.w
         if self.tiled:
             w = dict(w, q=untile_layout(w["q"], BLOCK_N, self._kstep()))
@@ -774,7 +880,10 @@ class DraftHeadQ:
             pos = merge_topk_positions(ov, self.k, radix=self.cfg["radix"])
         else:
             pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
-        return rescore_torch(h, self.weight, torch.gather(oi, 1, pos))
+        cands = torch.gather(oi, 1, pos)
+        if self.stats is not None:
+            self._stats_torch(h, cands)
+        return rescore_torch(h, self.weight, cands)
 
     def _triton_v2(self, h, fused: bool | None = None):
         fused = self.fused if fused is None else fused
@@ -801,10 +910,14 @@ class DraftHeadQ:
             _g4_dhq_merge_rescore[(M,)](h, self.weight, ov, oi, slot, tok, self.ncand, self.k, K=self.D,
                                         NC_PAD=triton.next_power_of_2(self.ncand), KC_PAD=kc_pad, BLOCK_D=128,
                                         RADIX=cfg["radix"], num_warps=cfg["mwarps"])
+            if self.stats is not None:   # slot holds the KC selected positions (rows of the merge's scratch)
+                self._stats_launch(h, slot, oi, slot.stride(0), kc_pad, cfg["mwarps"])
         else:
             pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
             _g4_dhq_rescore[(M,)](h, self.weight, pos, oi, tok, self.k, pos.stride(0), oi.stride(0), K=self.D,
                                   KC_PAD=kc_pad, BLOCK_D=128, num_warps=4)
+            if self.stats is not None:
+                self._stats_launch(h, pos, oi, pos.stride(0), kc_pad, 4)
         return tok
 
     def _triton(self, h):
@@ -825,6 +938,8 @@ class DraftHeadQ:
         tok = torch.empty((M,), device=h.device, dtype=torch.long)
         _g4_dhq_rescore[(M,)](h, self.weight, pos, oi, tok, self.k, pos.stride(0), oi.stride(0), K=self.D,
                               KC_PAD=max(16, triton.next_power_of_2(self.k)), BLOCK_D=128, num_warps=4)
+        if self.stats is not None:
+            self._stats_launch(h, pos, oi, pos.stride(0), max(16, triton.next_power_of_2(self.k)), 4)
         return tok
 
     def _self_check(self, rows: int = 65, min_agree: float = 0.9) -> int:

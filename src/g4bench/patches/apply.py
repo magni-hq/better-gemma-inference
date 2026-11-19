@@ -15,7 +15,7 @@ import sys
 
 HERE = pathlib.Path(__file__).resolve().parent
 KNOWN = ("sm120_attn_tiles", "mtp_draft_prefill_last", "mtp_draft_head_q", "splitk_per_group", "prefill_attn_g4",
-         "hybrid_tokenizer", "max3d_qlen", "mtp_draft_fp8", "prefill_gemm_tune")
+         "hybrid_tokenizer", "max3d_qlen", "mtp_draft_fp8", "prefill_gemm_tune", "spec_stats")
 
 
 def load_patch(name: str):
