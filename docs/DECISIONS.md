@@ -868,3 +868,10 @@ all 18 draft linears with the CUTLASS FP8 backend (294.5 → 147.6 MiB), but the
 vLLM's AOT compile cache on the shared Volume (`/cache/vllm/torch_compile_cache`) replayed a draft graph traced with the
 BF16 weights (`assert_size_stride(... (1024, 7680) ...)`); the cache key does not include the patch. Config
 `v2-lead-dfp8` now sets `VLLM_DISABLE_COMPILE_CACHE=1`; rerunning.
+
+**D-088 (2026-11-19) FP8 draft linears with FP8 activations: 0.991×, not adopted.** Pair `v2-lead-dfp8` vs `v2-lead`
+(1K × 1, n = 2, compile cache off for B): B/A 0.990 / 0.991; acceptance 7.198 vs 7.208 (the draft's FP8 math loses
+nothing); step 25.2 vs 24.9 ms. Gate clean. The 18 extra per-token activation-quant launches per draft pass and
+CUTLASS FP8 at M = 1 cost more than the halved weight read saves. Next form: weight-only FP8 (W8A16) — a Triton GEMV/
+small-M kernel that loads FP8 weights and converts in registers, no activation quant, one launch per linear like BF16;
+ideal saving ≈ 0.15 ms per draft pass (≈ 1.8 ms per depth-12 step, ≈ +7 % at 1K × 1).
