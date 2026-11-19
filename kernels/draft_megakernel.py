@@ -85,8 +85,19 @@ Iteration notes:
      us), the head + post stage 200 us (floor ~96). Diagnosis: one tile in flight per CTA (latency-bound).
   v2 (this): stream GEMV / head with 3-deep register lookahead; counters instead of 12 of the 21 barriers;
      one-thread polling; gate_up as a plain GEMV with GELU*up fused into the down operand load; prefetch off.
-  Next if needed: 2 CTAs/SM at 4 warps (G 376), deeper lookahead, DOT GEMVs (cfg dot=1) at M 1,
-     work-stealing instead of round-robin items.
+  v2 result (aa848fa, runs ...-b54bc3 / ...-c4bd6a, M 1): 443 / 458 us vs composition 391 / 413 (0.88x / 0.90x);
+     barriers_only 15.4 us (fixed); n_regs 230; mk vs same-FP8 reference rel_fro 0.06-0.07 (composition 0.09);
+     stages at 1K: pre 11, q 9-10, att 14-18 (cta0 6-9: imbalance), o 16-20, gu 21-23 (standalone W8A16
+     15.5), down 21, post + head 164 (standalone scan + topk + rescore ~130). FP8 drift vs BF16 doubles per
+     layer on these inputs (2 % -> 41 %) with attention max-prob ~0.4: input sensitivity, not a kernel bug.
+  v3 (this): cfg pipe=k runs the GEMV and head streams through Triton's software pipeliner (cp.async into
+     shared memory, k stages: more bytes in flight than register lookahead, independent of the 230 registers);
+     astages for the attention KV loop; tile_s 16 (sliding segments now fill the grid: v2 rounded 1024 / 23
+     tokens up to 64-token segments, leaving 1/3 of the CTAs idle); ctas_per_sm > 1 (e.g. warps=4,
+     ctas_per_sm=2 -> G 376) behind a compile-only residency check (registers, smem, threads per SM); the
+     head stage is split into scan and rescore + merge in the timing output.
+     Expected if pipe engages (~75 % of floor per stage): pre 7, per sliding layer ~45, full layer ~55,
+     head ~115 + rescore/merge ~3, barriers ~10 -> ~330 us at M 1 (floor 209). If it does not engage, v3 = v2.
 """
 
 from __future__ import annotations
@@ -109,9 +120,10 @@ except Exception as _e:  # noqa: BLE001
     TRITON_ERR = repr(_e)[:300]
 
 BIG = 1 << 30
-NPH = 24                    # timing slots per CTA: 0 start, 1..9 barrier exits, 10..21 sub-stage ends, 23 end
+NPH = 24                    # timing slots: 0 start, 1..9 barrier exits, 10..21 sub-stages, 22 head scan end, 23 end
 N_BARRIERS = 9
-PHASES = ["pre"] + [f"{p}{l}" for l in range(4) for p in ("q", "att", "o", "gu", "down")] + ["post_head"]
+PHASES = (["pre"] + [f"{p}{l}" for l in range(4) for p in ("q", "att", "o", "gu", "down")]
+          + ["post_headscan", "rescore_merge"])
 TBS = 1.46                  # measured copy bandwidth, TB/s (D-104)
 
 
@@ -143,15 +155,18 @@ DIMS = Dims()
 @dataclass
 class MKConfig:
     warps: int = 8
-    stages: int = 1
+    stages: int = 1         # kernel-level num_stages (launched with max(stages, pipe, astages))
+    pipe: int = 0           # GEMV + head streams: 0 = 3-deep register lookahead, k >= 2 = tl.range(num_stages=k)
+    astages: int = 1        # attention KV-tile loop num_stages
     bk: int = 256           # K step of every GEMV (divides 1024, 3840, 4096, 8192)
     dot: bool = False       # GEMVs via tl.dot with rows padded to 16 (M <= 16); else CUDA-core FMAs (M <= 4)
-    tile_s: int = 32        # KV tokens per attention step, sliding layers (hd 256)
+    tile_s: int = 16        # KV tokens per attention step, sliding layers (hd 256; 16: segments fill the grid)
     tile_f: int = 16        # full layer (hd 512)
     dc: int = 64            # combine chunk (head dims per combine item)
     kc: int = 4             # head: candidates kept per CTA, all rescored exactly
     prefetch: int = 0       # KV-page L2 prefetch in the Q stage: 0 off, 1 cp.async.bulk.prefetch.L2, 2 per line
-    ctas: int = 0           # grid size; 0 = number of SMs
+    ctas: int = 0           # grid size; 0 = ctas_per_sm x number of SMs
+    ctas_per_sm: int = 1    # > 1 (e.g. with warps=4): checked against registers / smem / threads before launch
     timing: bool = False    # %globaltimer stamps per CTA at every barrier (TIMES buffer)
     work: bool = True       # False: barriers only (measures pure synchronisation cost)
     max_spin: int = 1 << 22
@@ -337,7 +352,7 @@ def _plan_cached(M: int, G: int, cfg_key: tuple, d: Dims) -> dict:
         NSP_S=next_pow2(nseg_s), NSP_F=next_pow2(nseg_f), DC=cfg.dc,
         KC=cfg.kc, KCP=kcp, GP=next_pow2(G), SUP0=(list(d.suppress) + [-1, -1])[0],
         SUP1=(list(d.suppress) + [-1, -1])[1], PREFETCH=int(cfg.prefetch), CT_LS=M * 8 + 64,
-        TIMING=bool(cfg.timing), WORK=bool(cfg.work), NPH=NPH)
+        TIMING=bool(cfg.timing), WORK=bool(cfg.work), NPH=NPH, PIPE=int(cfg.pipe), ASTAGES=int(cfg.astages))
     ck = ce["KB_D"] * bk
     if ck % ce["BN_GU"] or I % ck or I // ck > 40 or (NQ // d.kvh_s * d.hd_s) % ce["BN_QS"]:
         raise ValueError("gate_up tile / down split / q tile granularity mismatch (dataflow counters)")
@@ -504,7 +519,8 @@ if triton is not None:
     def _stream_gemv(XR1, XR2, KSPLIT, xscale, mrow, W, S, OUT, M, pid, G, CTR, CDIV,
                      LDW: tl.constexpr, NT: tl.constexpr, SPLIT: tl.constexpr, KBPS: tl.constexpr,
                      MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr, XMODE: tl.constexpr,
-                     I: tl.constexpr, OUTMODE: tl.constexpr, LDO: tl.constexpr, CMODE: tl.constexpr):
+                     I: tl.constexpr, OUTMODE: tl.constexpr, LDO: tl.constexpr, CMODE: tl.constexpr,
+                     PIPE: tl.constexpr):
         """All of this CTA's GEMV items (it = pid, pid + G, ...; each KBPS K-blocks) as ONE stream of steps with a
         3-deep register lookahead, also across item boundaries, so ~3 weight tiles are always in flight.
         OUTMODE 0: scaled BF16 OUT[m, n] (row stride LDO); 1: scaled fp32 split-K partial OUT[ks, m, n].
@@ -516,49 +532,85 @@ if triton is not None:
         rk = tl.arange(0, BK)
         rbn = tl.arange(0, BN)
         rows = tl.arange(0, MP)
-        w0, a0, b0 = _gstep(0, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
-                            LDW, NT, KBPS, BN, BK, XMODE, I)
-        w1, a1, b1 = _gstep(1, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
-                            LDW, NT, KBPS, BN, BK, XMODE, I)
         if DOT:
             acc = tl.zeros((MP, BN), dtype=tl.float32)
         else:
             acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
-        for j in range(0, total):
-            w2, a2, b2 = _gstep(j + 2, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
-                                LDW, NT, KBPS, BN, BK, XMODE, I)
-            kx = j * 0
-            if XMODE == 2:
-                _nt, kx = _kof(j, total, pid, G, n_items, NT, KBPS, BK)
-            x = _xuse(a0, b0, kx, KSPLIT, xscale, XMODE)
-            if DOT:
-                acc = tl.dot(x, tl.trans(w0.to(tl.bfloat16)), acc)          # e4m3 -> bf16 exact
-            else:
-                acc3 += x.to(tl.float32)[:, None, :] * w0.to(tl.float32)[None, :, :]
-            if j % KBPS == KBPS - 1:
-                it = pid + (j // KBPS) * G
-                nt = it % NT
-                ks = it // NT
+        if PIPE > 0:
+            # Triton software pipelining (cp.async into shared memory, PIPE stages) instead of register lookahead
+            for j in tl.range(0, total, num_stages=PIPE):
+                w0, a0, b0 = _gstep(j, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                                    LDW, NT, KBPS, BN, BK, XMODE, I)
+                kx = j * 0
+                if XMODE == 2:
+                    _nt, kx = _kof(j, total, pid, G, n_items, NT, KBPS, BK)
+                x = _xuse(a0, b0, kx, KSPLIT, xscale, XMODE)
                 if DOT:
-                    res = acc
-                    acc = tl.zeros((MP, BN), dtype=tl.float32)
+                    acc = tl.dot(x, tl.trans(w0.to(tl.bfloat16)), acc)          # e4m3 -> bf16 exact
                 else:
-                    res = tl.sum(acc3, axis=2)
-                    acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
-                rn = nt * BN + rbn
-                s = tl.load(S + rn)
-                if OUTMODE == 0:
-                    tl.store(OUT + rows[:, None] * LDO + rn[None, :], (res * s[None, :]).to(tl.bfloat16),
-                             mask=mrow[:, None])
+                    acc3 += x.to(tl.float32)[:, None, :] * w0.to(tl.float32)[None, :, :]
+                if j % KBPS == KBPS - 1:
+                    it = pid + (j // KBPS) * G
+                    nt = it % NT
+                    ks = it // NT
+                    if DOT:
+                        res = acc
+                        acc = tl.zeros((MP, BN), dtype=tl.float32)
+                    else:
+                        res = tl.sum(acc3, axis=2)
+                        acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
+                    rn = nt * BN + rbn
+                    s = tl.load(S + rn)
+                    if OUTMODE == 0:
+                        tl.store(OUT + rows[:, None] * LDO + rn[None, :], (res * s[None, :]).to(tl.bfloat16),
+                                 mask=mrow[:, None])
+                    else:
+                        tl.store(OUT + (ks * M + rows[:, None]) * LDO + rn[None, :], res * s[None, :],
+                                 mask=mrow[:, None])
+                    if CMODE == 1:
+                        _signal(CTR + (nt * BN) // CDIV)
+                    if CMODE == 2:
+                        _signal(CTR + ((nt * BN) % I) // CDIV)
+        else:
+            w0, a0, b0 = _gstep(0, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                                LDW, NT, KBPS, BN, BK, XMODE, I)
+            w1, a1, b1 = _gstep(1, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                                LDW, NT, KBPS, BN, BK, XMODE, I)
+            for j in range(0, total):
+                w2, a2, b2 = _gstep(j + 2, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                                    LDW, NT, KBPS, BN, BK, XMODE, I)
+                kx = j * 0
+                if XMODE == 2:
+                    _nt, kx = _kof(j, total, pid, G, n_items, NT, KBPS, BK)
+                x = _xuse(a0, b0, kx, KSPLIT, xscale, XMODE)
+                if DOT:
+                    acc = tl.dot(x, tl.trans(w0.to(tl.bfloat16)), acc)          # e4m3 -> bf16 exact
                 else:
-                    tl.store(OUT + (ks * M + rows[:, None]) * LDO + rn[None, :], res * s[None, :],
-                             mask=mrow[:, None])
-                if CMODE == 1:
-                    _signal(CTR + (nt * BN) // CDIV)
-                if CMODE == 2:
-                    _signal(CTR + ((nt * BN) % I) // CDIV)
-            w0, a0, b0 = w1, a1, b1
-            w1, a1, b1 = w2, a2, b2
+                    acc3 += x.to(tl.float32)[:, None, :] * w0.to(tl.float32)[None, :, :]
+                if j % KBPS == KBPS - 1:
+                    it = pid + (j // KBPS) * G
+                    nt = it % NT
+                    ks = it // NT
+                    if DOT:
+                        res = acc
+                        acc = tl.zeros((MP, BN), dtype=tl.float32)
+                    else:
+                        res = tl.sum(acc3, axis=2)
+                        acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
+                    rn = nt * BN + rbn
+                    s = tl.load(S + rn)
+                    if OUTMODE == 0:
+                        tl.store(OUT + rows[:, None] * LDO + rn[None, :], (res * s[None, :]).to(tl.bfloat16),
+                                 mask=mrow[:, None])
+                    else:
+                        tl.store(OUT + (ks * M + rows[:, None]) * LDO + rn[None, :], res * s[None, :],
+                                 mask=mrow[:, None])
+                    if CMODE == 1:
+                        _signal(CTR + (nt * BN) // CDIV)
+                    if CMODE == 2:
+                        _signal(CTR + ((nt * BN) % I) // CDIV)
+                w0, a0, b0 = w1, a1, b1
+                w1, a1, b1 = w2, a2, b2
 
     @triton.jit
     def _sum_part(PART, nsplit, M, MR: tl.constexpr, N: tl.constexpr):
@@ -594,7 +646,7 @@ if triton is not None:
                  M, NSEG, eps, max_spin, pid, G,
                  NQ: tl.constexpr, HD: tl.constexpr, HALF: tl.constexpr, KVH: tl.constexpr, QPK: tl.constexpr,
                  QP: tl.constexpr, WIN: tl.constexpr, TILE: tl.constexpr, BS: tl.constexpr, NSP: tl.constexpr,
-                 DC: tl.constexpr):
+                 DC: tl.constexpr, ASTAGES: tl.constexpr):
         """Attention items (row, kv head, segment) wait for their q heads (QG), do q_norm + RoPE + split-KV flash
         decoding over the target's paged cache and signal ATTC; combine items (row, q head, DC dims) wait for all
         segments, write OB and signal OH[head] (what the o_proj split reading that head waits for)."""
@@ -635,7 +687,7 @@ if triton is not None:
             l_i = tl.zeros([QP], dtype=tl.float32)
             acc1 = tl.zeros([QP, HALF], dtype=tl.float32)
             acc2 = tl.zeros([QP, HALF], dtype=tl.float32)
-            for t in range(t0, t1, TILE):
+            for t in tl.range(t0, t1, TILE, num_stages=ASTAGES):
                 tok = t + tl.arange(0, TILE)
                 tm = tok < t1
                 blk = tl.load(BT + r * sbt + tok // BS, mask=tm, other=0)
@@ -693,8 +745,9 @@ if triton is not None:
         return p, sc
 
     @triton.jit
-    def _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, H: tl.constexpr, V: tl.constexpr, KC: tl.constexpr,
-                 KCP: tl.constexpr, SUP0: tl.constexpr, SUP1: tl.constexpr):
+    def _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, TIMES, t_stamp, H: tl.constexpr, V: tl.constexpr,
+                 KC: tl.constexpr, KCP: tl.constexpr, SUP0: tl.constexpr, SUP1: tl.constexpr, PIPE: tl.constexpr,
+                 TIMING: tl.constexpr):
         """INT4 scan of vocab tiles pid, pid+G, ... as one stream of (tile, 128-wide K group) steps with a 3-deep
         lookahead -> per-tile top 2 -> running top KC -> exact BF16 rescore -> best (score, id) per row."""
         hrow = tl.arange(0, 16)
@@ -705,39 +758,70 @@ if triton is not None:
         bv = tl.where(kcol[None, :] < KC, float("-inf"), float("inf")) + tl.zeros([16, KCP], dtype=tl.float32)
         bi = tl.zeros([16, KCP], dtype=tl.int32) + 1073741824
         total = tl.cdiv(tl.maximum(V // 128 - pid, 0), G) * (H // 128)
-        p0, c0 = _hstep(0, total, pid, G, HQ, HST, kk, cols, H)
-        p1, c1 = _hstep(1, total, pid, G, HQ, HST, kk, cols, H)
         acc = tl.zeros([16, 128], dtype=tl.float32)
-        for j in range(0, total):
-            p2, c2 = _hstep(j + 2, total, pid, G, HQ, HST, kk, cols, H)
-            k0 = (j % (H // 128)) * 128
-            hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
-            hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
-            hl = tl.minimum(tl.maximum(hl.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
-            hh = tl.minimum(tl.maximum(hh.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
-            pi = p0.to(tl.int32)
-            lo = ((pi & 15) - 8).to(tl.float16)
-            hi = ((pi >> 4) - 8).to(tl.float16)
-            part = tl.dot(hl, lo)
-            part = tl.dot(hh, hi, acc=part)
-            acc += part * c0.to(tl.float32)[None, :]
-            if j % (H // 128) == (H // 128) - 1:
-                t = pid + (j // (H // 128)) * G
-                rows = t * 128 + cols
-                bad = (rows == SUP0) | (rows == SUP1)
-                a2 = tl.where(bad[None, :], float("-inf"), acc)
-                for tt in tl.static_range(2):
-                    v, i = tl.max(a2, axis=1, return_indices=True)
-                    cid = t * 128 + i
-                    a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
-                    mn = tl.min(bv, axis=1)
-                    pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
-                    sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
-                    bv = tl.where(sel, v[:, None], bv)
-                    bi = tl.where(sel, cid[:, None], bi)
-                acc = tl.zeros([16, 128], dtype=tl.float32)
-            p0, c0 = p1, c1
-            p1, c1 = p2, c2
+        if PIPE > 0:
+            for j in tl.range(0, total, num_stages=PIPE):
+                p0, c0 = _hstep(j, total, pid, G, HQ, HST, kk, cols, H)
+                k0 = (j % (H // 128)) * 128
+                hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
+                hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
+                hl = tl.minimum(tl.maximum(hl.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                hh = tl.minimum(tl.maximum(hh.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                pi = p0.to(tl.int32)
+                lo = ((pi & 15) - 8).to(tl.float16)
+                hi = ((pi >> 4) - 8).to(tl.float16)
+                part = tl.dot(hl, lo)
+                part = tl.dot(hh, hi, acc=part)
+                acc += part * c0.to(tl.float32)[None, :]
+                if j % (H // 128) == (H // 128) - 1:
+                    t = pid + (j // (H // 128)) * G
+                    rows = t * 128 + cols
+                    bad = (rows == SUP0) | (rows == SUP1)
+                    a2 = tl.where(bad[None, :], float("-inf"), acc)
+                    for tt in tl.static_range(2):
+                        v, i = tl.max(a2, axis=1, return_indices=True)
+                        cid = t * 128 + i
+                        a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
+                        mn = tl.min(bv, axis=1)
+                        pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
+                        sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
+                        bv = tl.where(sel, v[:, None], bv)
+                        bi = tl.where(sel, cid[:, None], bi)
+                    acc = tl.zeros([16, 128], dtype=tl.float32)
+        else:
+            p0, c0 = _hstep(0, total, pid, G, HQ, HST, kk, cols, H)
+            p1, c1 = _hstep(1, total, pid, G, HQ, HST, kk, cols, H)
+            for j in range(0, total):
+                p2, c2 = _hstep(j + 2, total, pid, G, HQ, HST, kk, cols, H)
+                k0 = (j % (H // 128)) * 128
+                hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
+                hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
+                hl = tl.minimum(tl.maximum(hl.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                hh = tl.minimum(tl.maximum(hh.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                pi = p0.to(tl.int32)
+                lo = ((pi & 15) - 8).to(tl.float16)
+                hi = ((pi >> 4) - 8).to(tl.float16)
+                part = tl.dot(hl, lo)
+                part = tl.dot(hh, hi, acc=part)
+                acc += part * c0.to(tl.float32)[None, :]
+                if j % (H // 128) == (H // 128) - 1:
+                    t = pid + (j // (H // 128)) * G
+                    rows = t * 128 + cols
+                    bad = (rows == SUP0) | (rows == SUP1)
+                    a2 = tl.where(bad[None, :], float("-inf"), acc)
+                    for tt in tl.static_range(2):
+                        v, i = tl.max(a2, axis=1, return_indices=True)
+                        cid = t * 128 + i
+                        a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
+                        mn = tl.min(bv, axis=1)
+                        pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
+                        sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
+                        bv = tl.where(sel, v[:, None], bv)
+                        bi = tl.where(sel, cid[:, None], bi)
+                    acc = tl.zeros([16, 128], dtype=tl.float32)
+                p0, c0 = p1, c1
+                p1, c1 = p2, c2
+        _stamp(TIMES, t_stamp, TIMING)
         for m in range(0, M):
             ids = tl.sum(tl.where(hrow[:, None] == m, bi, 0), axis=0)
             vq = tl.max(tl.where(hrow[:, None] == m, bv, float("-inf")), axis=0)
@@ -778,7 +862,8 @@ if triton is not None:
                DOT: tl.constexpr, BK: tl.constexpr, BN_Q: tl.constexpr, BN_O: tl.constexpr, S_O: tl.constexpr,
                KB_O: tl.constexpr, BN_GU: tl.constexpr, BN_D: tl.constexpr, S_D: tl.constexpr, KB_D: tl.constexpr,
                TILE: tl.constexpr, BS: tl.constexpr, NSP: tl.constexpr, DC: tl.constexpr,
-               PREFETCH: tl.constexpr, TIMING: tl.constexpr, WORK: tl.constexpr):
+               PREFETCH: tl.constexpr, TIMING: tl.constexpr, WORK: tl.constexpr, PIPE: tl.constexpr,
+               ASTAGES: tl.constexpr):
         """One decoder layer: Q -> ATT -> combine -> O chained by dataflow counters, grid barrier, GU -> D chained
         by counters, grid barrier (barriers b0+1, b0+2). Counters CT: [0, M*8) attention segments per (row, kv
         head); QG = CT + M*8 (q heads per kv head ready); OH = QG + 8 (combine done per q head); GUC = QG + 24
@@ -815,13 +900,13 @@ if triton is not None:
             _st_rows(XS_me, _rms(h, NW + n_off, eps, H), M, MR, H)
             tl.debug_barrier()
             _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + wq, WSC + sq, QB, M, pid, G, QG, QPK * HD,
-                         H, (NQ * HD) // BN_Q, 1, H // BK, MP, BN_Q, BK, DOT, 0, I, 0, NQ * HD, 1)
+                         H, (NQ * HD) // BN_Q, 1, H // BK, MP, BN_Q, BK, DOT, 0, I, 0, NQ * HD, 1, PIPE)
         _stamp(TIMES, t_ex + 10 + 3 * l, TIMING)
         # ---- ATT + combine (waits: QG, attention counters; signals OH)
         if WORK:
             _ph_attn(QB, NW + n_off + 4 * H, COS, KC, VC, BT, sb, st, sh, sbt, SEQ, POS, AML, AACC, CT, QG,
                      (QPK * HD) // BN_Q, OH, OB, CNT, M, NSEG, eps, max_spin, pid, G, NQ, HD, HD // 2, KVH, QPK, QP,
-                     WIN, TILE, BS, NSP, DC)
+                     WIN, TILE, BS, NSP, DC, ASTAGES)
         _stamp(TIMES, t_ex + 11 + 3 * l, TIMING)
         # ---- O: o_proj split-K; each item first waits for the q heads its K range covers (OH)
         if WORK:
@@ -831,7 +916,7 @@ if triton is not None:
                     _poll_geq(OH + hq, M * (HD // DC), max_spin, CNT, 4)
             XO = OB + rows_p * (NQ * HD)
             _stream_gemv(XO, XO, 0, 1.0, mrow, W8 + wo, WSC + so, PARTB, M, pid, G, CNT, 1,
-                         NQ * HD, H // BN_O, S_O, KB_O, MP, BN_O, BK, DOT, 1, I, 1, H, 0)
+                         NQ * HD, H // BN_O, S_O, KB_O, MP, BN_O, BK, DOT, 1, I, 1, H, 0, PIPE)
         _grid_sync(CNT, (b0 + 1) * G, max_spin, TIMES, t_arr + b0 + 1, t_ex + b0 + 1, TIMING)
         # ---- GU: post-attn norm + residual, pre-FF norm, gate_up (BF16 rows, signals GUC per down split)
         if WORK:
@@ -844,7 +929,7 @@ if triton is not None:
             _st_rows(XS_me, _rms(h2, NW + n_off + 2 * H, eps, H), M, MR, H)
             tl.debug_barrier()
             _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + wgu, WSC + sgu, GU, M, pid, G, GUC, KB_D * BK,
-                         H, (2 * I) // BN_GU, 1, H // BK, MP, BN_GU, BK, DOT, 0, I, 0, 2 * I, 2)
+                         H, (2 * I) // BN_GU, 1, H // BK, MP, BN_GU, BK, DOT, 0, I, 0, 2 * I, 2, PIPE)
         _stamp(TIMES, t_ex + 12 + 3 * l, TIMING)
         # ---- D: down split-K over GELU(gate) * up; each item waits for its K chunk (GUC)
         if WORK:
@@ -852,7 +937,7 @@ if triton is not None:
                 _poll_geq(GUC + i0 // (H // BN_D), (2 * KB_D * BK) // BN_GU, max_spin, CNT, 5)
             XG = GU + rows_p * (2 * I)
             _stream_gemv(XG, XG, 0, 1.0, mrow, W8 + wd, WSC + sd, PART, M, pid, G, CNT, 1,
-                         I, H // BN_D, S_D, KB_D, MP, BN_D, BK, DOT, 3, I, 1, H, 0)
+                         I, H // BN_D, S_D, KB_D, MP, BN_D, BK, DOT, 3, I, 1, H, 0, PIPE)
         _grid_sync(CNT, (b0 + 2) * G, max_spin, TIMES, t_arr + b0 + 2, t_ex + b0 + 2, TIMING)
 
     @triton.jit
@@ -876,7 +961,8 @@ if triton is not None:
             TILE_F: tl.constexpr, BS_S: tl.constexpr, BS_F: tl.constexpr, NSP_S: tl.constexpr,
             NSP_F: tl.constexpr, DC: tl.constexpr, KC: tl.constexpr, KCP: tl.constexpr, GP: tl.constexpr,
             SUP0: tl.constexpr, SUP1: tl.constexpr, PREFETCH: tl.constexpr, CT_LS: tl.constexpr,
-            TIMING: tl.constexpr, WORK: tl.constexpr, NPH: tl.constexpr):
+            TIMING: tl.constexpr, WORK: tl.constexpr, NPH: tl.constexpr, PIPE: tl.constexpr,
+            ASTAGES: tl.constexpr):
         pid = tl.program_id(0)
         G = tl.num_programs(0)
         t_ex = pid * NPH
@@ -892,7 +978,7 @@ if triton is not None:
             XR1 = EMB + tok.to(tl.int64) * E
             XR2 = HIN + rows_p.to(tl.int64) * E
             _stream_gemv(XR1, XR2, E, normalizer, mrow, W8, WSC, PART, M, pid, G, CNT, 1,
-                         2 * E, H // BN_PRE, S_PRE, KB_PRE, MP, BN_PRE, BK, DOT, 2, I, 1, H, 0)
+                         2 * E, H // BN_PRE, S_PRE, KB_PRE, MP, BN_PRE, BK, DOT, 2, I, 1, H, 0, PIPE)
         _grid_sync(CNT, G, max_spin, TIMES, t_arr + 1, t_ex + 1, TIMING)
         # ---- sliding layers (one compiled body, dynamic layer index)
         for l in range(0, 3):
@@ -903,7 +989,7 @@ if triton is not None:
                    t_arr, t_ex, SEQ, POS, COSS, KS, VS, BTS, sb_s, st_s, sh_s, sbt_s,
                    OFF_L0 + l * LSZ_S, SOFF_L0 + l * SLSZ_S, l * NLSZ_S, (l - 1) * NLSZ_S,
                    H, NQ, I, HD_S, KVH_S, QPK_S, QP, WIN, MP, MR, DOT, BK, BN_QS, BN_OS, S_OS, KB_OS, BN_GU,
-                   BN_D, S_D, KB_D, TILE_S, BS_S, NSP_S, DC, PREFETCH, TIMING, WORK)
+                   BN_D, S_D, KB_D, TILE_S, BS_S, NSP_S, DC, PREFETCH, TIMING, WORK, PIPE, ASTAGES)
         # ---- full-attention layer 3
         _layer(3, 7, pid, G, M, eps, max_spin, NSEG_F, S_D,
                W8, WSC, NW, LSC, PART, PARTB, XS_me, RES_me, QB, OB, GU, AML, AACC, ACNT + 3 * CT_LS, CNT,
@@ -911,7 +997,7 @@ if triton is not None:
                t_arr, t_ex, SEQ, POS, COSF, KF, VF, BTF, sb_f, st_f, sh_f, sbt_f,
                OFF_L3, SOFF_L3, NOFF_L3, 2 * NLSZ_S,
                H, NQ, I, HD_F, KVH_F, QPK_F, QP, 0, MP, MR, DOT, BK, BN_QF, BN_OF, S_OF, KB_OF, BN_GU,
-               BN_D, S_D, KB_D, TILE_F, BS_F, NSP_F, DC, PREFETCH, TIMING, WORK)
+               BN_D, S_D, KB_D, TILE_F, BS_F, NSP_F, DC, PREFETCH, TIMING, WORK, PIPE, ASTAGES)
         # ---- final: residual out, final norm -> dh, post_projection -> bb (in place over h_in), head -> token
         if WORK:
             x = _sum_part(PART, S_D, M, MR, H)
@@ -926,8 +1012,9 @@ if triton is not None:
             tl.debug_barrier()
             XR = XS_me + rows_p * H
             _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + OFF_POST, WSC + SOFF_POST, HIN, M, pid, G, CNT, 1,
-                         H, E // BN_POST, 1, H // BK, MP, BN_POST, BK, DOT, 0, I, 0, E, 0)
-            _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, H, V, KC, KCP, SUP0, SUP1)
+                         H, E // BN_POST, 1, H // BK, MP, BN_POST, BK, DOT, 0, I, 0, E, 0, PIPE)
+            _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, TIMES, t_ex + NPH - 2, H, V, KC, KCP, SUP0, SUP1,
+                     PIPE, TIMING)
         tl.debug_barrier()
         _stamp(TIMES, t_ex + NPH - 1, TIMING)
         prev = tl.atomic_add(CNT + 1, 1, sem="acq_rel", scope="gpu")
@@ -970,9 +1057,9 @@ class DraftMegakernel:
         self.hst = self.packed["HST"]
         self.hb = wq["head"].contiguous()
         sms = torch.cuda.get_device_properties(dev).multi_processor_count if dev.type == "cuda" else 188
-        self.G = self.cfg.ctas or sms
-        if self.G > sms:
-            raise ValueError(f"grid {self.G} > {sms} SMs: CTAs would not all be co-resident (deadlock)")
+        self.sms = sms
+        self.G = self.cfg.ctas or sms * max(1, self.cfg.ctas_per_sm)
+        self.residency = None          # filled by the first launch (compile-only warmup + occupancy check)
         self.plan = None
         self.compiled = None
 
@@ -1019,20 +1106,52 @@ class DraftMegakernel:
         ks, vs, bts, sb_s, st_s, sh_s, sbt_s, bs_s = self.kv["sliding"]
         kf, vf, btf, sb_f, st_f, sh_f, sbt_f, bs_f = self.kv["full"]
         ce = dict(p["constexpr"], BS_S=bs_s, BS_F=bs_f)
-        self.compiled = _draft_mk_kernel[(self.G,)](
-            tok, h_in, pos, seq, self.emb, P["W8"], P["WSC"], P["NW"], P["LSC"], self.hq, self.hst, self.hb,
-            ks, vs, bts, kf, vf, btf, self.rope[0], self.rope[1], dh,
-            ws["PART"], ws["PARTB"], ws["XS"], ws["RESC"], ws["QB"], ws["OB"], ws["GU"], ws["AML"], ws["AACC"], ws["ACNT"],
-            ws["HCV"], ws["HCI"], ws["CNT"], ws["TIMES"],
-            M, self.normalizer, self.d.eps, self.cfg.max_spin, p["nseg_s"], p["nseg_f"],
-            sb_s, st_s, sh_s, sbt_s, sb_f, st_f, sh_f, sbt_f,
-            num_warps=self.cfg.warps, num_stages=self.cfg.stages, **ce)
+        args = (tok, h_in, pos, seq, self.emb, P["W8"], P["WSC"], P["NW"], P["LSC"], self.hq, self.hst, self.hb,
+                ks, vs, bts, kf, vf, btf, self.rope[0], self.rope[1], dh,
+                ws["PART"], ws["PARTB"], ws["XS"], ws["RESC"], ws["QB"], ws["OB"], ws["GU"], ws["AML"], ws["AACC"],
+                ws["ACNT"], ws["HCV"], ws["HCI"], ws["CNT"], ws["TIMES"],
+                M, self.normalizer, self.d.eps, self.cfg.max_spin, p["nseg_s"], p["nseg_f"],
+                sb_s, st_s, sh_s, sbt_s, sb_f, st_f, sh_f, sbt_f)
+        kw = dict(num_warps=self.cfg.warps, num_stages=max(self.cfg.stages, self.cfg.pipe, self.cfg.astages), **ce)
+        key = (M, bs_s, bs_f)
+        if self.residency is None or self.residency.get("key") != key:
+            self.residency = self._check_residency(args, kw, key)
+        self.compiled = _draft_mk_kernel[(self.G,)](*args, **kw)
         return self.compiled
+
+    def _check_residency(self, args, kw, key) -> dict:
+        """Compile without launching and verify every one of the G CTAs can be resident at once (the grid barrier
+        and the counters deadlock otherwise). Raises instead of launching a grid that cannot fit."""
+        res = {"key": key, "G": self.G, "sms": self.sms}
+        try:
+            ck = _draft_mk_kernel.warmup(*args, grid=(self.G,), **kw)
+            if hasattr(ck, "_init_handles"):
+                ck._init_handles()
+            regs, smem = int(getattr(ck, "n_regs", 0) or 0), int(getattr(ck.metadata, "shared", 0) or 0)
+        except Exception as e:  # noqa: BLE001
+            res["warmup_error"] = repr(e)[:300]
+            if self.G > self.sms:
+                raise RuntimeError(f"cannot verify residency of {self.G} CTAs ({e!r})") from e
+            return res
+        props = torch.cuda.get_device_properties(self.device)
+        reg_file = getattr(props, "regs_per_multiprocessor", 65536)
+        max_thr = getattr(props, "max_threads_per_multi_processor", 1536)
+        smem_sm = getattr(props, "shared_memory_per_multiprocessor", 102400)
+        warps = self.cfg.warps
+        regs_cta = -(-max(regs, 1) * 32 // 256) * 256 * warps            # per-warp allocation granularity 256
+        fit = min(reg_file // regs_cta, max_thr // (32 * warps), 32,
+                  (smem_sm // (smem + 1024)) if smem else 32)               # ~1 KB per-CTA system reserve
+        res.update({"n_regs": regs, "shared": smem, "ctas_per_sm_fit": fit, "resident_max": fit * self.sms,
+                    "warps_per_sm": min(fit, -(-self.G // self.sms)) * warps})
+        if fit * self.sms < self.G:
+            raise RuntimeError(f"grid {self.G} cannot be co-resident: {fit} CTA(s)/SM fit (regs {regs}, smem "
+                               f"{smem} B, {warps} warps) x {self.sms} SMs")
+        return res
 
     # ------------------------------------------------------------------------------------------- diagnostics
     def info(self) -> dict:
         c = self.compiled
-        out = {"G": self.G, "plan_gemv": self.plan["gemv"] if self.plan else None,
+        out = {"G": self.G, "residency": self.residency, "plan_gemv": self.plan["gemv"] if self.plan else None,
                "nseg": (self.plan["nseg_s"], self.plan["nseg_f"]) if self.plan else None}
         if c is not None:
             for k in ("n_regs", "n_spills"):
@@ -1060,7 +1179,7 @@ class DraftMegakernel:
         seq = [0, 1]
         for l in range(4):
             seq += [10 + 3 * l, 11 + 3 * l, 2 + 2 * l, 12 + 3 * l, 3 + 2 * l]
-        seq.append(NPH - 1)
+        seq += [NPH - 2, NPH - 1]
         out = {}
         for i, name in enumerate(PHASES):
             a, b = seq[i], seq[i + 1]

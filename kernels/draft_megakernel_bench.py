@@ -5,7 +5,8 @@ composition of ~45 kernels, both in CUDA graphs, plus numerics against the PyTor
 Run on Modal inside the pinned vLLM image:
     g4bench modal script --path kernels/draft_megakernel_bench.py --execute -- --quick
     g4bench modal script --path kernels/draft_megakernel_bench.py --execute [-- --ms 1,2,4 --ctx 1024,8192]
-    ... -- --configs "dot=1;tile_s=16;kc=8;bns=16"     (extra megakernel configs, timed per point)
+    ... -- --configs "pipe=3;pipe=3,dot=1;warps=4,ctas_per_sm=2"   (extra MKConfig strings, timed per point;
+                                                                    add timing=1 to one for its stage breakdown)
 Writes $G4_OUT_DIR/draft_megakernel_bench.jsonl (one JSON line per record, appended as it goes, so a crash or hang
 keeps everything before it) + draft_megakernel_bench.json (all records) and prints the same lines.
 
@@ -539,7 +540,7 @@ def main() -> int:
                     sync(f"variant {name} first launch", args.hang_s)
                     vrec["compile_s"] = round(time.time() - t1, 1)
                     vrec["info"] = vk.info()
-                    if name == "timing":
+                    if cfg.timing:
                         vk.reset()
                         for _ in range(3):
                             vk.launch(vt, vh, pos, seq, vd)

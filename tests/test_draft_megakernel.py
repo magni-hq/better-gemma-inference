@@ -234,7 +234,7 @@ def test_head_scales_tiled_layout():
 
 
 @pytest.mark.parametrize("M", [1, 2, 4])
-@pytest.mark.parametrize("G", [188, 170, 132])
+@pytest.mark.parametrize("G", [188, 170, 132, 376])
 def test_plan_invariants(M, G):
     p = MK.plan_launch(M, G)
     ce = p["constexpr"]
@@ -257,7 +257,7 @@ def test_plan_invariants(M, G):
     assert sz["part"] >= max(ce["S_PRE"], ce["S_OS"], ce["S_OF"], ce["S_D"]) * M * 1024
     assert sz["aacc"] >= M * 16 * max(p["nseg_s"] * 256, p["nseg_f"] * 512)
     assert sz["acnt"] == 4 * ce["CT_LS"] and ce["CT_LS"] == M * 8 + 64
-    assert p["barriers"] == 9 and len(p["phases"]) == 22 and MK.NPH == 24
+    assert p["barriers"] == 9 and len(p["phases"]) == 23 and MK.NPH == 24
     # dataflow counter granularity: gate_up tiles inside one down split chunk, q tiles inside one kv-head group,
     # down chunks fit the 40 GUC slots, q-group / head counter slots fit (8 + 16 + 40 = 64 per layer)
     ck = ce["KB_D"] * ce["BK"]
@@ -297,13 +297,16 @@ def test_byte_floor_values_and_consistency_with_reference():
 def _kernel_ast():
     tree = ast.parse((KDIR / "draft_megakernel.py").read_text(encoding="utf-8"))
     fn = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "_draft_mk_kernel")
-    call = next(n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Subscript)
-                and isinstance(n.func.value, ast.Name) and n.func.value.id == "_draft_mk_kernel")
-    return fn, call
+    launch = next(n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef) and n.name == "launch")
+    args = next(n for n in ast.walk(launch) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+                and n.targets[0].id == "args")
+    kw = next(n for n in ast.walk(launch) if isinstance(n, ast.Assign) and isinstance(n.targets[0], ast.Name)
+              and n.targets[0].id == "kw")
+    return fn, args.value, kw.value
 
 
 def test_kernel_signature_matches_plan_and_launch():
-    fn, call = _kernel_ast()
+    fn, args, kw = _kernel_ast()
 
     def is_ce(a):
         return a.annotation is not None and ast.unparse(a.annotation) == "tl.constexpr"
@@ -312,8 +315,8 @@ def test_kernel_signature_matches_plan_and_launch():
     runtime = [a.arg for a in fn.args.args if not is_ce(a)]
     plan_ce = set(MK.plan_launch(1, 188)["constexpr"]) | {"BS_S", "BS_F"}
     assert ce_names == plan_ce, (ce_names ^ plan_ce)
-    assert len(call.args) == len(runtime)
-    kws = {k.arg for k in call.keywords}
+    assert isinstance(args, ast.Tuple) and len(args.elts) == len(runtime)
+    kws = {k.arg for k in kw.keywords}
     assert {"num_warps", "num_stages"} <= kws and None in kws         # **ce
 
 
