@@ -929,3 +929,7 @@ Not adopted; the switch stays (off). Next at c = 16: depth 10 at exactly 16 requ
 requests, global split-K threshold 192) is the lead. Next: full confirmation against the article recipe `mtp4` on the
 same GPU at all 8 workloads (n = 2 pairs; 8K × 4 on seeds 0, 1, 2 as in the article), replacing the chained
 cross-GPU estimates of D-090.
+
+**D-095 (2026-11-19) Campaign limit raised again.** The owner left a further raise to the agent; the project limit is
+raised by a quarter so the full confirmation (running), 8K prefill work and a final re-confirmation fit. Per-job
+limit unchanged.
