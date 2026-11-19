@@ -1031,3 +1031,12 @@ norm / GELU·mul / residual kernels and input updates. Plan (two independent ker
 the top-k into the scan, and an optional frequency-ordered vocabulary subset (draft-only, acceptance-only effect);
 (2) draft layers — one fused W8A16 MLP kernel (gate_up → GELU·mul → down) per layer and RMSNorm folded into the
 next linear's prologue, cutting launches and their fixed cost. Target ≈ 250 µs per pass (≈ +6–8 % at c ≤ 4).
+
+**D-105 (2026-11-19) Fused draft MLP: no gain; not screened.** `kernels/draft_mlp_fused.py` (subagent, `dd4def1`;
+checked against vLLM v0.33.0: GELU tanh, gate = first half of gate_up, plain `w·x/rms` RMSNorm in the draft). Bench
+(`draft_mlp_fused_bench`, CUDA graphs, cold L2, 4 draft layers per pass): unfused gate_up + GELU·mul + down vs fused
+"two" (gate_up with GELU·mul epilogue, then down) vs "single" (one launch, block-order spin) µs per pass — M 1: 103.7 /
+107.2 / 131.6; M 4: 106.6 / 113.7 / 129.2; M 16: 108.6 / 122.6 / 136.6; M 32: 132.5 / 140.0 / 163.0. The best swept
+config saves only 4–8 µs per pass (16.6 at M 32), ≈ 0.4 % of a depth-12 step. The removed launches were not where the
+time is: the W8A16 GEMVs are already near their tile floors at these sizes. Norm fold skipped (every draft norm shares
+an Inductor kernel with a residual add whose output is still needed). Switch stays (off).
