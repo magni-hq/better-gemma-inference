@@ -901,3 +901,16 @@ three first-burst values of 1.06–2.05 s) is set by how many steady-state colli
 second ≈ 1.03 s) a run happens to contain: 0 → ≈ 600 ms, 1 → ≈ 680 ms (`v2-lead`: 679 / 681), 2 → 1 027 / 1 096 ms
 (dw8h). Backboard's 565.8 ms implies a collision-free run. The article averages 8K × 4 over seeds 0, 1, 2 for every
 engine; the final confirmation will do the same, and TTFT verdicts need ≥ 3 runs per point.
+
+**D-092 (2026-11-19) Profiles at 1K × 16 / 1K × 64: high concurrency sits on the BF16 floors.** Torch profiles of
+`v2-lead-dw8h` (3 s windows, profiler overhead included):
+- 1K × 16 (78 steps, 31.0 ms mean GPU per step; decode-only 25.2 ms): GEMMs 63 %, **attention 24 %** (114 µs mean per
+  call; the sliding layers read each request's whole 1K window of KV, 16 × 8 MB ≈ 134 MB per layer ≈ 92 µs at
+  1.46 TB/s, i.e. at the floor), W8A16 draft linears 3.5 %, INT4 head scan 2.4 %. The draft's 4 layers re-read the
+  target KV on every one of its 8 passes (≈ 2.4 ms per step).
+- 1K × 64 (28 steps): 20 contain a prefill (122 ms GPU vs 38.6 ms decode-only); prefill is ≈ 30 % of GPU time and runs
+  at the GEMM peak; in decode steps the sliding-layer KV reads alone are ≈ 15 ms (64 × 8 MB × 40 layers).
+With BF16 weights, activations and KV, the remaining 6–13 % at c = 16/64 is mostly bytes of KV read per step and
+prefill FLOPs, both at hardware limits. The one large lever left is an FP8 KV cache (≈ half the attention bytes;
+estimated +8–12 % at c = 16/64 and more at 8K), which changes the target's numerics (KV quantization) and would need
+an owner decision because v1 claims "same model, same precision"; it also needs `prefill_attn_g4` to read FP8 KV.
