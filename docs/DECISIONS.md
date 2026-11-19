@@ -1064,3 +1064,13 @@ prefetch off 513 µs (L2 prefetch costs ≈ 60 µs); GEMV phases at 2–3× thei
 220 registers, no spills, 33 KB shared. The bench's BF16-reference check disagrees equally with the composition and
 the megakernel (synthetic target embedding × normalizer 62), so it is being fixed. Iterating on barrier count and
 cost, GEMV bytes in flight, and prefetch.
+
+**D-108 (2026-11-19) Draft megakernel v2: barriers fixed, 0.88–0.90× the composition.** `aa848fa`: 9 grid barriers
+(21 before) plus per-chunk ready counters, one polling thread per CTA, 3-deep load lookahead, weight prefetch removed.
+Bench (`…-b54bc3`, `…-c4bd6a`), M = 1: composition 391 / 413 µs (1K / 8K) vs megakernel 443 / 458 µs; barriers alone
+15 µs (was 104); tensor-core GEMVs (`dot=1`) 453 µs, 16-row tiles 466 µs. Per stage (1K): head 164 µs (standalone INT4
+scan + rescore ≈ 130 µs; floor ≈ 95 µs), each layer ≈ 70 µs vs a ≈ 31 µs byte floor (in-kernel gate_up 21 µs vs the
+standalone W8A16 kernel's 15.5 µs), attention 2–3× imbalanced across CTAs. 230 registers allow only 8 warps per SM,
+too few loads in flight for memory-bound GEMVs. Numerics with chained inputs: megakernel vs the FP8 reference rel 0.06–0.07,
+closer than the composition (0.09). v3 targets head efficiency, occupancy (fewer registers / more CTAs per SM) and
+attention balance; if it cannot beat ≈ 390 µs, fall back to per-layer persistent kernels or stop.
