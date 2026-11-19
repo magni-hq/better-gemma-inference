@@ -90,6 +90,8 @@ def _ns(src: str) -> dict:
 def _clean(monkeypatch):
     monkeypatch.delenv(P.ENV_FORMAT, raising=False)
     monkeypatch.delenv(P.ENV_K, raising=False)
+    for env in (P.ENV_FUSED, P.ENV_VOCAB, P.ENV_SCAN):
+        monkeypatch.delenv(env, raising=False)
     monkeypatch.delitem(sys.modules, RUNTIME_MOD, raising=False)
 
 
@@ -406,3 +408,212 @@ def test_build_for_on_cpu_model(monkeypatch):
                       (dict(_suppress_token_ids=[1, 2, 3]), "at most 2")):
         with pytest.raises((RuntimeError, ValueError), match=msg):
             P.build_for(_fake_model(W, **over))
+
+
+# ------------------------------------------------------------------------- v2: fused merge, subset, scan config
+def test_v2_env_parsing():
+    assert P.requested_fused({}) is False
+    for v in ("0", "", "off", "false", " No "):
+        assert P.requested_fused({P.ENV_FUSED: v}) is False
+    for v in ("1", "true", "ON", "yes"):
+        assert P.requested_fused({P.ENV_FUSED: v}) is True
+    with pytest.raises(ValueError, match=P.ENV_FUSED):
+        P.requested_fused({P.ENV_FUSED: "maybe"})
+    assert P.requested_vocab({}) is None and P.requested_vocab({P.ENV_VOCAB: "  "}) is None
+    assert P.requested_vocab({P.ENV_VOCAB: " /x/ids.npy "}) == "/x/ids.npy"
+    assert P.requested_scan_cfg({}) == P.SCAN_DEFAULTS
+    # Defaults are the v1 scan config: the v2 scan computes the same block maxima unless overridden.
+    assert (P.SCAN_DEFAULTS["warps"], P.SCAN_DEFAULTS["stages"], P.SCAN_DEFAULTS["tiles"]) == (
+        P.SCAN_WARPS, P.SCAN_STAGES, 1)
+    cfg = P.requested_scan_cfg({P.ENV_SCAN: "tiles=2, TILED=1,radix=4"})
+    assert cfg == dict(P.SCAN_DEFAULTS, tiles=2, tiled=1, radix=4)
+    for bad in ("tiles=3", "tiles", "blocks=2", "radix=x", "mwarps=32"):
+        with pytest.raises(ValueError, match=P.ENV_SCAN):
+            P.requested_scan_cfg({P.ENV_SCAN: bad})
+
+
+def test_float_keys_are_order_preserving():
+    t = _torch()
+    vals = t.tensor([-float("inf"), -3e38, -1.0, -1e-30, -0.0, 0.0, 1e-30, 1.0, 3e38, float("inf"), float("nan")])
+    k = P.float_keys(vals)
+    assert (k.diff() > 0).all() and int(k.min()) >= 0 and int(k.max()) < 2 ** 32
+    x = t.randn(1000, generator=t.Generator().manual_seed(0))
+    assert t.equal(t.argsort(P.float_keys(x), stable=True), t.argsort(x, stable=True))
+
+
+@pytest.mark.parametrize("radix", [1, 2, 4])
+@pytest.mark.parametrize("k", [1, 7, 32, 64])
+def test_merge_topk_equals_torch_topk(radix, k):
+    t = _torch()
+    g = t.Generator().manual_seed(k * 10 + radix)
+    vals = t.randn(6, 4096, generator=g) * t.rand(6, 1, generator=g) * 50
+    vals[0] = -vals[0].abs() - 1.0                         # an all-negative row
+    pos = P.merge_topk_positions(vals, k, radix=radix)
+    assert pos.shape == (6, k) and bool((pos.diff(1) > 0).all())  # ascending positions
+    assert t.equal(pos, t.topk(vals, k, dim=1).indices.sort(1).values)
+    # Fewer valid columns (padding at the tail) never selects the padding.
+    pos2 = P.merge_topk_positions(vals, k, n_valid=1000, radix=radix)
+    assert t.equal(pos2, t.topk(vals[:, :1000], k, dim=1).indices.sort(1).values)
+
+
+def test_merge_ties_and_nonfinite():
+    t = _torch()
+    v = t.tensor([[1.0, 5.0, 3.0, 5.0, 3.0, 3.0, -float("inf"), 3.0]])
+    assert P.merge_topk_positions(v, 3).tolist() == [[1, 2, 3]]          # 5, 5, then the first 3
+    assert P.merge_topk_positions(v, 5).tolist() == [[1, 2, 3, 4, 5]]
+    assert P.merge_topk_positions(v, 8).tolist() == [list(range(8))]
+    inf = t.full((1, 8), -float("inf"))
+    assert P.merge_topk_positions(inf, 2).tolist() == [[0, 1]]           # all -inf: still k valid positions
+    nan = t.full((1, 8), float("nan"))
+    assert P.merge_topk_positions(nan, 3).tolist() == [[0, 1, 2]]        # all NaN (capture dummies): valid
+    v2 = t.tensor([[0.5, float("nan"), 2.0, -1.0]])
+    assert P.merge_topk_positions(v2, 2).tolist() == [[1, 2]]            # NaN ranks largest, as in torch.topk
+    with pytest.raises(ValueError):
+        P.merge_topk_positions(v, 9)
+
+
+def test_build_subset_ids():
+    t = _torch()
+    ids, n = P.build_subset_ids([9, 3, 3, 700, 1000, 999, 5], 2048, suppress=(1000, 999), align=4)
+    assert n == 4 and ids.dtype == t.int32 and ids.tolist() == [3, 5, 9, 700]
+    ids, n = P.build_subset_ids(t.tensor([9, 3, 5]), 2048, align=8)
+    assert n == 3 and ids.tolist() == [3, 5, 9, 3, 3, 3, 3, 3]           # padded with the first id
+    with pytest.raises(ValueError, match="lie in"):
+        P.build_subset_ids([0, 2048], 2048)
+    with pytest.raises(ValueError, match="lie in"):
+        P.build_subset_ids([-1, 5], 2048)
+    with pytest.raises(ValueError, match="empty"):
+        P.build_subset_ids([], 2048)
+    with pytest.raises(ValueError, match="usable"):
+        P.build_subset_ids([1, 2, 3], 2048, min_rows=128)
+
+
+def test_load_vocab_ids(tmp_path):
+    t = _torch()
+    np = pytest.importorskip("numpy")
+    np.save(tmp_path / "a.npy", np.array([5, 1, 7], dtype=np.int32))
+    assert P.load_vocab_ids(str(tmp_path / "a.npy")).tolist() == [5, 1, 7]
+    t.save(t.tensor([[2, 4]], dtype=t.int32), tmp_path / "b.pt")
+    assert P.load_vocab_ids(str(tmp_path / "b.pt")).tolist() == [2, 4]
+    np.save(tmp_path / "f.npy", np.array([1.5]))
+    t.save(t.tensor([1.5]), tmp_path / "f.pt")
+    (tmp_path / "x.txt").write_text("1 2")
+    for name, err in (("f.npy", ValueError), ("f.pt", ValueError), ("x.txt", ValueError),
+                      ("none.npy", FileNotFoundError)):
+        with pytest.raises(err):
+            P.load_vocab_ids(str(tmp_path / name))
+
+
+@pytest.mark.parametrize("fmt", P.FORMATS)
+def test_tile_layout_roundtrip_and_addressing(fmt):
+    t = _torch()
+    W, _ = _head(V=512, D=256)
+    q = P.quantize(fmt, W)["q"].view(t.uint8)
+    ks = P.GROUP // 2 if fmt == "int4" else P.BLOCK_K
+    tq = P.tile_layout(q, P.BLOCK_N, ks)
+    assert tq.shape == q.shape and t.equal(P.untile_layout(tq, P.BLOCK_N, ks), q)
+    flat, B = tq.reshape(-1), q.shape[1]
+    # What the TILED kernels read: element (tile pid_n, step j, kk, col) at ((pid_n*B/ks + j)*ks + kk)*BLOCK_N + col.
+    for pid_n, j, kk, col in ((0, 0, 0, 0), (1, 1, 5, 77), (3, B // ks - 1, ks - 1, 127)):
+        assert flat[((pid_n * (B // ks) + j) * ks + kk) * P.BLOCK_N + col] == q[pid_n * P.BLOCK_N + col, j * ks + kk]
+
+
+@pytest.mark.parametrize("fmt", P.FORMATS)
+def test_fused_torch_path_equals_unfused(fmt):
+    t = _torch()
+    W, g = _head(V=4096, D=256, seed=5)
+    h = t.randn(64, 256, generator=g).to(t.bfloat16)
+    sup = (4095, 4094)
+    old = P.DraftHeadQ(W, fmt, k=32, suppress=sup)
+    new = P.DraftHeadQ(W, fmt, k=32, suppress=sup, fused=True)
+    assert not old.v2 and new.v2 and new.n_pad == 4096 and new.ncand == old.ncand
+    assert t.equal(new.top_tokens(h), old.top_tokens(h))
+
+
+@pytest.mark.parametrize("fmt", P.FORMATS)
+@pytest.mark.parametrize("fused", [False, True])
+def test_subset_drafts_only_subset_ids(fmt, fused):
+    t = _torch()
+    W, g = _head(V=4096, D=256, seed=7)
+    sup = (4095, 4094)
+    subset = t.cat([t.arange(0, 4096, 3), t.tensor([4095, 4094])])     # suppressed ids are dropped at build
+    dhq = P.DraftHeadQ(W, fmt, k=16, suppress=sup, fused=fused, subset=subset)
+    allowed = t.zeros(4096, dtype=t.bool)
+    allowed[t.arange(0, 4096, 3)] = True
+    allowed[list(sup)] = False
+    assert dhq.n_rows == int(allowed.sum()) and dhq.n_pad % P.SUBSET_ALIGN == 0 and dhq.sup == (-1, -1)
+    assert dhq.w["q"].shape[0] == dhq.n_pad and dhq.ncand == dhq.n_pad // P.BLOCK_N * P.TOPT
+    toks = t.arange(0, 4092, 3)[t.randint(0, 1364, (48,), generator=g)]
+    h = _easy_h(W, toks, g)
+    got = dhq.top_tokens(h)
+    assert allowed[got].all()                                           # real token ids, inside the subset
+    assert t.equal(got, P.reference_argmax(h, W, sup, allowed))         # = exact BF16 argmax over the subset
+    assert t.equal(got, toks)
+    # A row pointing outside the subset still drafts a subset token (draft-only approximation).
+    out = dhq.top_tokens(_easy_h(W, t.tensor([1, 2, 4]), g, noise=0.05))
+    assert allowed[out].all()
+
+
+def test_tiled_torch_fallback_and_tile_divisibility():
+    t = _torch()
+    W, g = _head(V=2048, D=256)
+    h = t.randn(8, 256, generator=g).to(t.bfloat16)
+    ref = P.DraftHeadQ(W, "int4", k=16).top_tokens(h)
+    d = P.DraftHeadQ(W, "int4", k=16, fused=True, scan_cfg={"tiled": 1}, use_triton=True)  # tiled as for Triton
+    assert d.tiled and not t.equal(d.w["q"], P.quantize("int4", W)["q"])
+    assert t.equal(d._torch(h), ref)
+    assert P.DraftHeadQ(W, "int4", fused=True, scan_cfg={"tiles": 8}, subset=t.arange(0, 1000)).nblk == 8
+    with pytest.raises(ValueError, match="tiles"):
+        P.DraftHeadQ(_head(V=384, D=256)[0], "int4", fused=True, scan_cfg={"tiles": 2})     # 3 tiles: refused
+
+
+def test_build_for_v2_env(monkeypatch, tmp_path):
+    t = _torch()
+    W, g = _head(V=4096, D=256, seed=9)
+    path = tmp_path / "ids.pt"
+    t.save(t.arange(0, 2048, dtype=t.int32), path)
+    monkeypatch.setenv(P.ENV_FORMAT, "int4")
+    monkeypatch.setenv(P.ENV_FUSED, "1")
+    monkeypatch.setenv(P.ENV_VOCAB, str(path))
+    monkeypatch.setenv(P.ENV_SCAN, "tiles=2")
+    dhq = P.build_for(_fake_model(W, _suppress_token_ids=[4095, 4094]))
+    assert dhq.fused and dhq.n_rows == 2048 and dhq.cfg["tiles"] == 2 and dhq.k == 32
+    h = _easy_h(W, t.randint(0, 2048, (8,), generator=g), g)
+    allowed = t.zeros(4096, dtype=t.bool)
+    allowed[:2048] = True
+    assert t.equal(dhq.top_tokens(h), P.reference_argmax(h, W, (4095, 4094), allowed))
+    monkeypatch.setenv(P.ENV_FUSED, "2")
+    with pytest.raises(ValueError, match=P.ENV_FUSED):
+        P.build_for(_fake_model(W))
+    monkeypatch.setenv(P.ENV_FUSED, "0")
+    monkeypatch.setenv(P.ENV_VOCAB, str(tmp_path / "missing.npy"))
+    with pytest.raises(FileNotFoundError):
+        P.build_for(_fake_model(W))
+    monkeypatch.delenv(P.ENV_VOCAB)
+    monkeypatch.delenv(P.ENV_SCAN)
+    assert not P.build_for(_fake_model(W)).v2                           # fused off, no subset: v1 path
+
+
+def test_dhf_config_is_pfa4s_plus_fused():
+    e, base = EngineConfig.load("vllm-0.33.0-v2-lead-dhf"), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
+    assert e.raw["image_patches"] == base.raw["image_patches"] and e.args == base.args
+    env = dict(e.env)
+    assert env.pop(P.ENV_FUSED) == "1" and P.requested_fused(e.env) and env == dict(base.env)
+    assert e.raw["admissibility"] == base.raw["admissibility"] and e.raw["role"] == "variant"
+
+
+def test_vocab_helper_select():
+    import collections
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("g4_vocab_helper", REPO / "kernels" / "draft_vocab_from_texts.py")
+    H = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(H)
+    counts = collections.Counter({10: 50, 11: 30, 12: 15, 13: 4, 14: 1})
+    ids, cov = H.select(counts, 0.9, min_ids=0, max_ids=None, align=1, always={1}, vocab=100)
+    assert ids == [1, 10, 11, 12] and cov == pytest.approx(0.95)
+    ids, _ = H.select(counts, 0.5, min_ids=0, max_ids=None, align=4, always={1}, vocab=100)
+    assert len(ids) == 4 and {1, 10, 11} <= set(ids)                    # rounded up with the next most frequent
+    ids, _ = H.select(counts, 1.0, min_ids=8, max_ids=None, align=1, always=set(), vocab=100)
+    assert len(ids) == 8 and set(counts) <= set(ids)
+    assert list(H._from_obj({"output": "a"}, "text")) == ["a"] and list(H._from_obj("b", "text")) == ["b"]

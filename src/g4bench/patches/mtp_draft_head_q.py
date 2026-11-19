@@ -47,6 +47,25 @@ same pipeline runs in torch (``scan_torch``/``rescore_torch``; vocab-chunked; sl
 exercise, and the Triton path is checked against the BF16 argmax at load (``_self_check``, raises on a mismatch rate
 that only a packing/decode bug produces).
 
+v2 pipeline (D-104 plan; off unless ``G4_DRAFT_HEAD_FUSED=1`` or ``G4_DRAFT_HEAD_VOCAB`` is set; with both unset the
+v1 kernels above run exactly as before):
+  * ``G4_DRAFT_HEAD_FUSED=1``: the ``torch.topk`` launch (``sbtopk::gatherTopK``, 15 us at batch 1 in serving) goes
+    away. ``_g4_dhq_merge_rescore`` (one program per row) selects the exact top-k of the row's scan candidates itself:
+    fp32 -> order-preserving uint32 key, k-th largest key by a fixed 32/RADIX-step multi-way search (2**RADIX counts
+    per step, block reductions), keys above it plus the lowest positions among keys equal to it, compacted through a
+    [M, KC_PAD] int32 scratch (same CTA, barrier), then the unchanged exact BF16 rescore and NaN fallback. Same
+    candidate set as torch.topk over the same scan output (ties at the k-th fp32 value aside), so the same draft
+    token on the full vocabulary.
+  * ``G4_DRAFT_HEAD_VOCAB=<.npy|.pt int ids>``: the quantized copy holds only those rows (sorted, deduplicated, the
+    suppressed ids removed, padded to a multiple of 1024 rows; padding masked to -inf); the scan stores real token
+    ids, the BF16 rescore reads the full head. Draft-only approximation (a token outside the subset is never drafted):
+    acceptance can only drop, the target's output is unchanged. kernels/draft_vocab_from_texts.py builds such a file.
+  * ``G4_DRAFT_HEAD_SCAN="tiles=..,warps=..,stages=..,tiled=..,radix=..,mwarps=.."``: v2 scan/merge config; the
+    defaults equal the v1 scan config (bit-identical block maxima). tiles = 128-row vocab tiles per program, tiled=1
+    stores the packed head tile-major so each scan iteration reads one contiguous chunk (Triton path only; no
+    row-major copy is kept). Pick values from kernels/draft_head_scan_v2_bench.py.
+  Graph safety as v1: shapes depend only on M, outputs/scratch from torch.empty, no host sync, fixed grids.
+
 Lossless for the served output (the target verifies every draft token; only draft choices can change):
   * Nothing the target reads changes. The BF16 head is still the tied tensor (kept: it is needed for rescoring; the
     draft's ``model.embed_tokens`` is replaced by the TARGET's embedding in ``Gemma4Speculator._share_embeddings``,
@@ -105,6 +124,15 @@ BLOCK_N = 128     # vocab rows per scan program
 BLOCK_K = 128     # FP8 K step
 GROUP = 128       # INT4 group size along K
 SCAN_WARPS, SCAN_STAGES = 4, 2   # fastest fused config on sm_120 at M=28 for FP8 and INT4 (draft_head_scan run)
+# v2 pipeline (``G4_DRAFT_HEAD_FUSED=1`` and/or ``G4_DRAFT_HEAD_VOCAB``; see "v2" in the module docstring).
+ENV_FUSED = "G4_DRAFT_HEAD_FUSED"
+ENV_VOCAB = "G4_DRAFT_HEAD_VOCAB"
+ENV_SCAN = "G4_DRAFT_HEAD_SCAN"
+SUBSET_ALIGN = 1024     # subset rows padded to a multiple of this (8 vocab tiles: any TILES in 1/2/4/8 divides)
+# v2 scan / merge config; the defaults equal the v1 scan config, so the v2 scan computes bit-identical block maxima.
+SCAN_DEFAULTS = {"tiles": 1, "warps": SCAN_WARPS, "stages": SCAN_STAGES, "tiled": 0, "radix": 2, "mwarps": 8}
+SCAN_ALLOWED = {"tiles": (1, 2, 4, 8), "warps": (2, 4, 8), "stages": (1, 2, 3, 4), "tiled": (0, 1),
+                "radix": (1, 2, 4), "mwarps": (4, 8, 16)}
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
 
 # --------------------------------------------------------------------------------------------------- text patch
@@ -295,6 +323,137 @@ if triton is not None:
         tok = tl.where(tok >= 1073741824, first, tok)
         tl.store(TOK + m, tok)
 
+    # ------------------------------------------------------------------------------------------ v2 kernels
+    # Same per-tile math as the v1 scans (so with the default config the block maxima are bit-identical); adds
+    # TILES vocab tiles per program, an optional tile-major packed layout (TILED) and an optional vocabulary subset
+    # (HAS_IDS: local row -> real token id at store time; rows >= N are padding at -inf). SN = scale row stride.
+    @triton.jit
+    def _g4_dhq_epilogue_v2(acc, rows, offs_m, M, N, IDS, OUT_V, OUT_I, pid_n, NCAND, SUP0: tl.constexpr,
+                            SUP1: tl.constexpr, TOPT_: tl.constexpr, BLOCK_N_: tl.constexpr, HAS_IDS: tl.constexpr):
+        bad = (rows == SUP0) | (rows == SUP1) | (rows >= N)
+        acc = tl.where(bad[None, :], float("-inf"), acc)
+        m_mask = offs_m < M
+        cols = tl.arange(0, BLOCK_N_)
+        for t in tl.static_range(TOPT_):
+            v, i = tl.max(acc, axis=1, return_indices=True)
+            base = offs_m * NCAND + pid_n * TOPT_ + t
+            tok = pid_n * BLOCK_N_ + tl.minimum(tl.maximum(i, 0), BLOCK_N_ - 1)
+            if HAS_IDS:
+                tok = tl.load(IDS + tok, mask=m_mask, other=0)
+            tl.store(OUT_V + base, v, mask=m_mask)
+            tl.store(OUT_I + base, tok, mask=m_mask)
+            acc = tl.where(cols[None, :] == i[:, None], float("-inf"), acc)
+
+    @triton.jit(do_not_specialize=["M", "NCAND"])
+    def _g4_dhq_fp8_scan_v2(H, Q, S, IDS, OUT_V, OUT_I, M, N, NCAND, K: tl.constexpr, SUP0: tl.constexpr,
+                            SUP1: tl.constexpr, TOPT_: tl.constexpr, BLOCK_M: tl.constexpr, BLOCK_N_: tl.constexpr,
+                            BLOCK_K_: tl.constexpr, TILES: tl.constexpr, TILED: tl.constexpr,
+                            HAS_IDS: tl.constexpr):
+        pid = tl.program_id(0)
+        offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < M
+        cols = tl.arange(0, BLOCK_N_)
+        kl = tl.arange(0, BLOCK_K_)
+        for t in tl.static_range(TILES):
+            pid_n = pid * TILES + t
+            rows = pid_n * BLOCK_N_ + cols
+            acc = tl.zeros((BLOCK_M, BLOCK_N_), dtype=tl.float32)
+            for k0 in range(0, K, BLOCK_K_):
+                ks = k0 + kl
+                h = tl.load(H + offs_m[:, None] * K + ks[None, :], mask=m_mask[:, None], other=0.0).to(tl.float32)
+                h = tl.minimum(tl.maximum(h, -65504.0), 65504.0).to(tl.float16)
+                if TILED:
+                    tile = (pid_n * (K // BLOCK_K_) + k0 // BLOCK_K_) * (BLOCK_K_ * BLOCK_N_)
+                    q = tl.load(Q + tile + kl[:, None] * BLOCK_N_ + cols[None, :])
+                else:
+                    q = tl.load(Q + rows[None, :] * K + ks[:, None])
+                acc += tl.dot(h, q.to(tl.float16))
+            s = tl.load(S + rows)
+            acc = acc * s[None, :]
+            _g4_dhq_epilogue_v2(acc, rows, offs_m, M, N, IDS, OUT_V, OUT_I, pid_n, NCAND, SUP0, SUP1, TOPT_,
+                                BLOCK_N_, HAS_IDS)
+
+    @triton.jit(do_not_specialize=["M", "NCAND"])
+    def _g4_dhq_int4_scan_v2(H, P, S, IDS, OUT_V, OUT_I, M, N, SN, NCAND, K: tl.constexpr, SUP0: tl.constexpr,
+                             SUP1: tl.constexpr, TOPT_: tl.constexpr, GROUP_: tl.constexpr, HALF: tl.constexpr,
+                             BLOCK_M: tl.constexpr, BLOCK_N_: tl.constexpr, TILES: tl.constexpr,
+                             TILED: tl.constexpr, HAS_IDS: tl.constexpr):
+        pid = tl.program_id(0)
+        offs_m = tl.program_id(1) * BLOCK_M + tl.arange(0, BLOCK_M)
+        m_mask = offs_m < M
+        kk = tl.arange(0, HALF)
+        cols = tl.arange(0, BLOCK_N_)
+        for t in tl.static_range(TILES):
+            pid_n = pid * TILES + t
+            rows = pid_n * BLOCK_N_ + cols
+            acc = tl.zeros((BLOCK_M, BLOCK_N_), dtype=tl.float32)
+            for g in range(0, K // GROUP_):
+                k0 = g * GROUP_
+                h_lo = tl.load(H + offs_m[:, None] * K + (k0 + kk)[None, :], mask=m_mask[:, None], other=0.0)
+                h_hi = tl.load(H + offs_m[:, None] * K + (k0 + HALF + kk)[None, :], mask=m_mask[:, None], other=0.0)
+                h_lo = tl.minimum(tl.maximum(h_lo.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                h_hi = tl.minimum(tl.maximum(h_hi.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+                if TILED:   # tile (pid_n, g) is one contiguous [HALF, BLOCK_N] chunk
+                    tile = (pid_n * (K // GROUP_) + g) * (HALF * BLOCK_N_)
+                    p = tl.load(P + tile + kk[:, None] * BLOCK_N_ + cols[None, :]).to(tl.int32)
+                else:
+                    p = tl.load(P + rows[None, :] * (K // 2) + (g * HALF + kk)[:, None]).to(tl.int32)
+                lo = ((p & 15) - 8).to(tl.float16)
+                hi = ((p >> 4) - 8).to(tl.float16)
+                part = tl.dot(h_lo, lo)
+                part = tl.dot(h_hi, hi, acc=part)
+                sc = tl.load(S + g * SN + rows).to(tl.float32)
+                acc += part * sc[None, :]
+            _g4_dhq_epilogue_v2(acc, rows, offs_m, M, N, IDS, OUT_V, OUT_I, pid_n, NCAND, SUP0, SUP1, TOPT_,
+                                BLOCK_N_, HAS_IDS)
+
+    @triton.jit(do_not_specialize=["NCAND", "KC"])
+    def _g4_dhq_merge_rescore(H, W, OV, OI, SLOT, TOK, NCAND, KC, K: tl.constexpr, NC_PAD: tl.constexpr,
+                              KC_PAD: tl.constexpr, BLOCK_D: tl.constexpr, RADIX: tl.constexpr):
+        # One program per row: exact top-KC of the row's NCAND scan candidates (replaces torch.topk), then the
+        # _g4_dhq_rescore body. Selection: fp32 -> order-preserving uint32 key; the KC-th largest key T by a fixed
+        # 32/RADIX-step multi-way search (2**RADIX thresholds counted per step); keep keys > T plus the lowest
+        # positions among keys == T; compact the KC positions through SLOT (global scratch, same CTA, barrier).
+        m = tl.program_id(0)
+        offs = tl.arange(0, NC_PAD)
+        valid = offs < NCAND
+        v = tl.load(OV + m * NCAND + offs, mask=valid, other=0.0)
+        b = v.to(tl.int32, bitcast=True)
+        u = tl.where(b < 0, ~b, b | -2147483648).to(tl.uint32, bitcast=True)
+        j = tl.arange(0, 1 << RADIX).to(tl.uint32)
+        lo = tl.max(tl.zeros_like(j), axis=0)                                  # uint32 scalar 0
+        for it in tl.static_range(32 // RADIX):
+            step = (tl.full((1 << RADIX,), 1, tl.uint32) << (32 - (it + 1) * RADIX)).to(tl.uint32)
+            thr = lo + j * step
+            cnt = tl.sum(((u[None, :] >= thr[:, None]) & valid[None, :]).to(tl.int32), axis=1)
+            lo = tl.max(tl.where(cnt >= KC, thr, lo), axis=0)
+        gt = valid & (u > lo)
+        eq = valid & (u == lo)
+        need = KC - tl.sum(gt.to(tl.int32), axis=0)
+        eq_rank = tl.cumsum(eq.to(tl.int32), axis=0) - 1
+        sel = gt | (eq & (eq_rank < need))
+        slot = tl.cumsum(sel.to(tl.int32), axis=0) - 1
+        tl.store(SLOT + m * KC_PAD + slot, offs, mask=sel)
+        tl.debug_barrier()
+        c = tl.arange(0, KC_PAD)
+        cmask = c < KC
+        p = tl.load(SLOT + m * KC_PAD + c, mask=cmask, other=0, volatile=True)
+        idx = tl.load(OI + m * NCAND + p, mask=cmask, other=0).to(tl.int64)
+        acc = tl.zeros((KC_PAD,), dtype=tl.float32)
+        for d0 in range(0, K, BLOCK_D):
+            ds = d0 + tl.arange(0, BLOCK_D)
+            h = tl.load(H + m * K + ds).to(tl.float32)
+            w = tl.load(W + idx[:, None] * K + ds[None, :], mask=cmask[:, None], other=0.0).to(tl.float32)
+            acc += tl.sum(w * h[None, :], axis=1)
+        r = tl.where(cmask, acc.to(tl.bfloat16).to(tl.float32), float("-inf"))
+        mx = tl.max(r, axis=0)
+        tok = tl.min(tl.where((r == mx) & cmask, idx, 1073741824), axis=0)
+        # NaN safety exactly as _g4_dhq_rescore (D-054: all-NaN scores during CUDA-graph capture): the sentinel
+        # never escapes; fall back to the first selected candidate (always a valid token id).
+        first = tl.sum(tl.where(c == 0, idx, 0), axis=0)
+        tok = tl.where(tok >= 1073741824, first, tok)
+        tl.store(TOK + m, tok)
+
 
 def requested_format(environ=None) -> str | None:
     v = (os.environ if environ is None else environ).get(ENV_FORMAT, "").strip().lower()
@@ -316,16 +475,153 @@ def block_m(m: int) -> int:
     return 16 if m <= 16 else 32 if m <= 32 else 64
 
 
+def requested_fused(environ=None) -> bool:
+    raw = (os.environ if environ is None else environ).get(ENV_FUSED, "").strip().lower()
+    if raw in ("", "0", "false", "off", "no"):
+        return False
+    if raw in ("1", "true", "on", "yes"):
+        return True
+    raise ValueError(f"{ENV_FUSED}={raw!r}: expected 0/1")
+
+
+def requested_vocab(environ=None) -> str | None:
+    raw = (os.environ if environ is None else environ).get(ENV_VOCAB, "").strip()
+    return raw or None
+
+
+def requested_scan_cfg(environ=None) -> dict:
+    """``G4_DRAFT_HEAD_SCAN="tiles=2,warps=4,stages=2,tiled=1,radix=2,mwarps=8"`` (any subset; rest default)."""
+    raw = (os.environ if environ is None else environ).get(ENV_SCAN, "").strip()
+    cfg = dict(SCAN_DEFAULTS)
+    for item in filter(None, (x.strip() for x in raw.split(","))):
+        key, sep, val = item.partition("=")
+        key = key.strip().lower()
+        if not sep or key not in SCAN_ALLOWED:
+            raise ValueError(f"{ENV_SCAN}: bad item {item!r} (keys {sorted(SCAN_ALLOWED)})")
+        try:
+            v = int(val)
+        except ValueError:
+            raise ValueError(f"{ENV_SCAN}: {key}={val!r} is not an integer") from None
+        if v not in SCAN_ALLOWED[key]:
+            raise ValueError(f"{ENV_SCAN}: {key}={v} not in {SCAN_ALLOWED[key]}")
+        cfg[key] = v
+    return cfg
+
+
+# ---------------------------------------------------------------------------------------------- vocab subset
+def load_vocab_ids(path: str):
+    """int64 1-D tensor of token ids from a .npy or .pt file (any integer dtype)."""
+    p = pathlib.Path(path)
+    if not p.is_file():
+        raise FileNotFoundError(f"{NAME}: {ENV_VOCAB}={path!r} does not exist")
+    if p.suffix == ".npy":
+        import numpy as np
+
+        arr = np.load(str(p), allow_pickle=False)
+        if arr.dtype.kind not in "iu":
+            raise ValueError(f"{NAME}: {path} holds {arr.dtype}, expected integer token ids")
+        t = torch.from_numpy(arr.astype("int64").reshape(-1))
+    elif p.suffix in (".pt", ".pth"):
+        t = torch.load(str(p), map_location="cpu", weights_only=True)
+        if not torch.is_tensor(t) or t.is_floating_point() or t.is_complex():
+            raise ValueError(f"{NAME}: {path} must hold one integer tensor")
+        t = t.reshape(-1).long()
+    else:
+        raise ValueError(f"{NAME}: {path}: expected a .npy or .pt file")
+    return t
+
+
+def build_subset_ids(ids, vocab: int, suppress=(), align: int = SUBSET_ALIGN, min_rows: int = 1):
+    """Sorted unique in-range ids minus the suppressed ones, padded to a multiple of ``align`` with the first id.
+    Returns (padded int32 tensor [n_pad], n) where rows >= n are padding (the scan masks them to -inf)."""
+    ids = torch.as_tensor(ids).reshape(-1).long().cpu()
+    if ids.numel() == 0:
+        raise ValueError(f"{NAME}: empty vocabulary subset")
+    if int(ids.min()) < 0 or int(ids.max()) >= vocab:
+        raise ValueError(f"{NAME}: subset ids must lie in [0, {vocab}), got [{int(ids.min())}, {int(ids.max())}]")
+    ids = torch.unique(ids)                                                       # sorted ascending
+    if suppress:
+        ids = ids[~torch.isin(ids, torch.tensor([int(s) for s in suppress], dtype=torch.long))]
+    n = int(ids.numel())
+    if n < min_rows:
+        raise ValueError(f"{NAME}: subset has {n} usable ids, need >= {min_rows}")
+    n_pad = -(-n // align) * align
+    out = torch.cat([ids, ids[:1].expand(n_pad - n)]).to(torch.int32)
+    return out, n
+
+
+# ------------------------------------------------------------------------------------------- top-k merge math
+def float_keys(v):
+    """Order-preserving map fp32 -> [0, 2**32) (int64): u = ~bits if negative else bits | 2**31. NaN with the sign
+    bit clear ranks above +inf (like torch.topk, which treats NaN as largest)."""
+    b = v.float().contiguous().view(torch.int32)
+    u = torch.where(b < 0, ~b, b | torch.tensor(-(2 ** 31), dtype=torch.int32))
+    return u.long() & 0xFFFFFFFF
+
+
+def kth_key(keys, valid, k: int, radix: int = 2):
+    """Largest key T per row with #{valid keys >= T} >= k (= the k-th largest valid key), by a fixed 32/radix-step
+    multi-way search over [0, 2**32): the merge kernel's algorithm, vectorised over rows. keys/valid [M, C]."""
+    M = keys.shape[0]
+    lo = torch.zeros((M,), dtype=torch.long, device=keys.device)
+    nt = 1 << radix
+    j = torch.arange(nt, device=keys.device, dtype=torch.long)
+    for it in range(32 // radix):
+        step = 1 << (32 - (it + 1) * radix)
+        t = lo[:, None] + j[None, :] * step                                      # [M, nt]
+        cnt = ((keys[:, None, :] >= t[:, :, None]) & valid[:, None, :]).sum(-1)  # [M, nt]
+        lo = torch.where(cnt >= k, t, lo[:, None]).max(1).values
+    return lo
+
+
+def merge_topk_positions(vals, k: int, n_valid: int | None = None, radix: int = 2):
+    """Exact top-k positions of each row of ``vals`` [M, C] (fp32), ascending position order; among values equal to
+    the k-th largest the lowest positions win. Same selection as the merge kernel (torch twin; CPU tests)."""
+    M, C = vals.shape
+    n_valid = C if n_valid is None else n_valid
+    if not 1 <= k <= n_valid:
+        raise ValueError(f"k={k} must be in [1, {n_valid}]")
+    keys = float_keys(vals)
+    valid = (torch.arange(C, device=vals.device) < n_valid)[None, :].expand(M, C)
+    T = kth_key(keys, valid, k, radix)[:, None]
+    gt = valid & (keys > T)
+    eq = valid & (keys == T)
+    need = k - gt.sum(1, keepdim=True)
+    sel = gt | (eq & ((eq.long().cumsum(1) - 1) < need))
+    pos = torch.arange(C, device=vals.device).expand(M, C)
+    return pos[sel].view(M, k)                                    # boolean indexing is row-major: ascending per row
+
+
+def tile_layout(q, block_n: int, kstep: int):
+    """[R, B] row-major quantized head -> tile-major [R/block_n, B/kstep, kstep, block_n] (flattened to [R, B]): the
+    [kstep, block_n] tile one scan iteration loads becomes one contiguous chunk. Same values, other addresses."""
+    R, B = q.shape
+    return q.view(R // block_n, block_n, B // kstep, kstep).permute(0, 2, 3, 1).contiguous().view(R, B)
+
+
+def untile_layout(q, block_n: int, kstep: int):
+    R, B = q.shape
+    return q.view(R // block_n, B // kstep, kstep, block_n).permute(0, 3, 1, 2).contiguous().view(R, B)
+
+
 # ----------------------------------------------------------------------------------------------- quantization
-def quantize(fmt: str, W, chunk: int = 32768) -> dict:
+def quantize(fmt: str, W, chunk: int = 32768, rows=None) -> dict:
     """Quantize a [V, D] head row-chunked (bounded fp32 transient). FP8: q [V, D] e4m3fn, s [V] fp32.
-    INT4: q [V, D/2] uint8 (see module docstring for the nibble layout), s [D/GROUP, V] fp16."""
-    V, D = W.shape
+    INT4: q [V, D/2] uint8 (see module docstring for the nibble layout), s [D/GROUP, V] fp16.
+    ``rows`` (int tensor [R]): quantize W[rows] instead (gathered per chunk; output has R rows)."""
+    if rows is not None:
+        rows = rows.to(W.device).long()
+    V = W.shape[0] if rows is None else int(rows.numel())
+    D = W.shape[1]
+
+    def take(r0):
+        return W[r0:r0 + chunk] if rows is None else W[rows[r0:r0 + chunk]]
+
     if fmt == "fp8":
         q = torch.empty((V, D), dtype=torch.float8_e4m3fn, device=W.device)
         s = torch.empty((V,), dtype=torch.float32, device=W.device)
         for r0 in range(0, V, chunk):
-            wf = W[r0:r0 + chunk].float()
+            wf = take(r0).float()
             sc = (wf.abs().amax(1) / 448.0).clamp_min(1e-12)
             q[r0:r0 + chunk] = (wf / sc[:, None]).clamp(-448.0, 448.0).to(torch.float8_e4m3fn)
             s[r0:r0 + chunk] = sc
@@ -335,7 +631,7 @@ def quantize(fmt: str, W, chunk: int = 32768) -> dict:
         q = torch.empty((V, D // 2), dtype=torch.uint8, device=W.device)
         s = torch.empty((G, V), dtype=torch.float16, device=W.device)
         for r0 in range(0, V, chunk):
-            wf = W[r0:r0 + chunk].float().view(-1, G, GROUP)
+            wf = take(r0).float().view(-1, G, GROUP)
             sc = (wf.abs().amax(-1) / 7.0).clamp_min(2.0 ** -14).half()                 # [r, G]
             qi = torch.round(wf / sc.float()[..., None]).clamp(-8, 7).to(torch.int16) + 8
             u = qi.to(torch.uint8).view(-1, G, 2, half)
@@ -387,11 +683,14 @@ def rescore_torch(h, W, cands):
     return torch.where(ex == mx, cands, torch.full_like(cands, _BIG)).min(1).values
 
 
-def reference_argmax(h, W, suppress=()):
-    """What upstream does: BF16 logits (fp32 accumulate, BF16 out), suppressed ids -> -inf, first-max argmax."""
+def reference_argmax(h, W, suppress=(), allowed=None):
+    """What upstream does: BF16 logits (fp32 accumulate, BF16 out), suppressed ids -> -inf, first-max argmax.
+    ``allowed`` (bool [V]): additionally -inf outside a vocabulary subset (the subset's exact argmax)."""
     lg = torch.nn.functional.linear(h.to(W.dtype), W)
     if suppress:
         lg[:, list(suppress)] = float("-inf")
+    if allowed is not None:
+        lg.masked_fill_(~allowed[None, :], float("-inf"))
     return lg.argmax(-1)
 
 
@@ -399,7 +698,8 @@ def reference_argmax(h, W, suppress=()):
 class DraftHeadQ:
     """Quantized copy of a [V, D] BF16 head; ``top_tokens(h)`` -> greedy draft ids (int64 [M])."""
 
-    def __init__(self, weight, fmt: str, k: int = DEFAULT_K, suppress=(), use_triton: bool | None = None):
+    def __init__(self, weight, fmt: str, k: int = DEFAULT_K, suppress=(), use_triton: bool | None = None,
+                 fused: bool = False, subset=None, scan_cfg: dict | None = None):
         if torch is None:
             raise RuntimeError(f"{NAME}: torch is not importable")
         if fmt not in FORMATS:
@@ -413,17 +713,36 @@ class DraftHeadQ:
         if len(suppress) > 2:
             raise ValueError(f"{NAME}: at most 2 suppressed token ids supported, got {suppress}")
         self.fmt, self.V, self.D = fmt, V, D
-        self.k = max(1, min(MAX_K, int(k), (V // BLOCK_N) * TOPT))
         self.suppress = suppress
-        self.sup = tuple(suppress) + (-1,) * (2 - len(suppress))
         self.weight = weight
-        self.nblk = V // BLOCK_N
+        # v2 (fused merge and/or vocabulary subset); v1 = the original kernels, untouched.
+        self.fused = bool(fused)
+        self.cfg = dict(SCAN_DEFAULTS, **(scan_cfg or {}))
+        self.ids = None
+        if subset is not None:
+            ids, n = build_subset_ids(subset, V, suppress, min_rows=BLOCK_N)
+            self.ids, self.n_rows, self.n_pad = ids.to(weight.device), n, int(ids.numel())
+            self.sup = (-1, -1)                    # suppressed ids are not in the subset
+        else:
+            self.n_rows = self.n_pad = V
+            self.sup = tuple(suppress) + (-1,) * (2 - len(suppress))
+        self.v2 = self.fused or self.ids is not None
+        self.nblk = self.n_pad // BLOCK_N
         self.ncand = self.nblk * TOPT
+        self.k = max(1, min(MAX_K, int(k), self.ncand))
+        if self.v2 and self.nblk % self.cfg["tiles"]:
+            raise ValueError(f"{NAME}: {self.nblk} vocab tiles not divisible by tiles={self.cfg['tiles']}")
         if use_triton is None:
             use_triton = triton is not None and weight.is_cuda
         self.use_triton = bool(use_triton)
         with torch.no_grad():
-            self.w = quantize(fmt, weight)
+            self.w = quantize(fmt, weight, rows=None if self.ids is None else self.ids)
+            self.tiled = bool(self.v2 and self.use_triton and self.cfg["tiled"])
+            if self.tiled:   # the Triton v2 scan reads the tile-major copy; no row-major copy is kept
+                self.w["q"] = tile_layout(self.w["q"], BLOCK_N, self._kstep())
+
+    def _kstep(self) -> int:
+        return GROUP // 2 if self.fmt == "int4" else BLOCK_K
 
     def nbytes(self) -> int:
         return sum(t.numel() * t.element_size() for t in self.w.values())
@@ -434,12 +753,59 @@ class DraftHeadQ:
             return torch.empty(0, dtype=torch.long, device=h.device)
         h = h.contiguous()
         with torch.no_grad():
-            return self._triton(h) if self.use_triton else self._torch(h)
+            if not self.use_triton:
+                return self._torch(h)
+            return self._triton_v2(h) if self.v2 else self._triton(h)
 
     def _torch(self, h):
-        ov, oi = scan_torch(self.fmt, self.w, h, self.V, self.suppress)
-        pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
+        if not self.v2:
+            ov, oi = scan_torch(self.fmt, self.w, h, self.V, self.suppress)
+            pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
+            return rescore_torch(h, self.weight, torch.gather(oi, 1, pos))
+        w = self.w
+        if self.tiled:
+            w = dict(w, q=untile_layout(w["q"], BLOCK_N, self._kstep()))
+        if self.ids is None:
+            ov, oi = scan_torch(self.fmt, w, h, self.V, self.suppress)
+        else:
+            ov, oi = scan_torch(self.fmt, w, h, self.n_pad, tuple(range(self.n_rows, self.n_pad)))
+            oi = self.ids.long()[oi]
+        if self.fused:
+            pos = merge_topk_positions(ov, self.k, radix=self.cfg["radix"])
+        else:
+            pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
         return rescore_torch(h, self.weight, torch.gather(oi, 1, pos))
+
+    def _triton_v2(self, h, fused: bool | None = None):
+        fused = self.fused if fused is None else fused
+        M = h.shape[0]
+        bm = block_m(M)
+        cfg = self.cfg
+        ov = torch.empty((M, self.ncand), device=h.device, dtype=torch.float32)
+        oi = torch.empty((M, self.ncand), device=h.device, dtype=torch.int32)
+        ids = self.ids if self.ids is not None else oi       # never read when HAS_IDS is False
+        grid = (self.nblk // cfg["tiles"], triton.cdiv(M, bm))
+        common = dict(K=self.D, SUP0=self.sup[0], SUP1=self.sup[1], TOPT_=TOPT, BLOCK_M=bm, BLOCK_N_=BLOCK_N,
+                      TILES=cfg["tiles"], TILED=self.tiled, HAS_IDS=self.ids is not None,
+                      num_warps=cfg["warps"], num_stages=cfg["stages"])
+        if self.fmt == "fp8":
+            _g4_dhq_fp8_scan_v2[grid](h, self.w["q"], self.w["s"], ids, ov, oi, M, self.n_rows, self.ncand,
+                                      BLOCK_K_=BLOCK_K, **common)
+        else:
+            _g4_dhq_int4_scan_v2[grid](h, self.w["q"], self.w["s"], ids, ov, oi, M, self.n_rows, self.n_pad,
+                                       self.ncand, GROUP_=GROUP, HALF=GROUP // 2, **common)
+        tok = torch.empty((M,), device=h.device, dtype=torch.long)
+        kc_pad = max(16, triton.next_power_of_2(self.k))
+        if fused:
+            slot = torch.empty((M, kc_pad), device=h.device, dtype=torch.int32)
+            _g4_dhq_merge_rescore[(M,)](h, self.weight, ov, oi, slot, tok, self.ncand, self.k, K=self.D,
+                                        NC_PAD=triton.next_power_of_2(self.ncand), KC_PAD=kc_pad, BLOCK_D=128,
+                                        RADIX=cfg["radix"], num_warps=cfg["mwarps"])
+        else:
+            pos = torch.topk(ov, self.k, dim=1, sorted=False).indices
+            _g4_dhq_rescore[(M,)](h, self.weight, pos, oi, tok, self.k, pos.stride(0), oi.stride(0), K=self.D,
+                                  KC_PAD=kc_pad, BLOCK_D=128, num_warps=4)
+        return tok
 
     def _triton(self, h):
         M = h.shape[0]
@@ -469,10 +835,22 @@ class DraftHeadQ:
         for m in (1, 17, 33):
             self.top_tokens(H[:m])
         got = self.top_tokens(H)
-        ref = torch.cat([reference_argmax(H[i:i + 16], self.weight, self.suppress) for i in range(0, rows, 16)])
+        allowed = None
+        if self.ids is not None:      # a subset: the reference is the exact BF16 argmax over the subset
+            allowed = torch.zeros(self.V, dtype=torch.bool, device=self.weight.device)
+            allowed[self.ids[:self.n_rows].long()] = True
+        ref = torch.cat([reference_argmax(H[i:i + 16], self.weight, self.suppress, allowed)
+                         for i in range(0, rows, 16)])
         agree = int((got == ref).sum())
         if agree < min_agree * rows:
             raise RuntimeError(f"{NAME}: {self.fmt} self-check failed: {agree}/{rows} rows match the BF16 argmax")
+        if self.fused and self.use_triton:
+            # The merge must pick the same candidates as torch.topk over the same scan output (ties aside).
+            for m in (1, 17, 33):
+                self._triton_v2(H[:m], fused=False)
+            diff = int((self._triton_v2(H, fused=False) != got).sum())
+            if diff:
+                logger.warning("%s: fused merge differs from torch.topk on %d/%d self-check rows", NAME, diff, rows)
         return agree
 
 
@@ -498,7 +876,13 @@ def build_for(model) -> DraftHeadQ | None:
     if W.dtype != torch.bfloat16 or W.dim() != 2 or not W.is_contiguous():
         raise RuntimeError(f"{NAME}: expected a contiguous 2-D BF16 head, got {W.dtype} {tuple(W.shape)}")
     k = requested_k()
-    dhq = DraftHeadQ(W, fmt, k=k, suppress=getattr(model, "_suppress_token_ids", None) or ())
+    fused, vocab_path, scan_cfg = requested_fused(), requested_vocab(), requested_scan_cfg()
+    subset = load_vocab_ids(vocab_path) if vocab_path else None
+    dhq = DraftHeadQ(W, fmt, k=k, suppress=getattr(model, "_suppress_token_ids", None) or (), fused=fused,
+                     subset=subset, scan_cfg=scan_cfg)
+    if subset is not None:
+        logger.info("%s: %s=%s: vocabulary subset %d of %d ids (%d in file, padded to %d rows); draft-only", NAME,
+                    ENV_VOCAB, vocab_path, dhq.n_rows, vocab, int(subset.numel()), dhq.n_pad)
     agree = None
     if dhq.use_triton:
         agree = dhq._self_check()
@@ -507,4 +891,7 @@ def build_for(model) -> DraftHeadQ | None:
     logger.info("%s: Gemma4MTP greedy drafting via %s head scan (k=%d, top-%d per %d-row block, %.1f MiB, "
                 "suppress=%s, self-check %s/65) + exact BF16 rescore", NAME, fmt, dhq.k, TOPT, BLOCK_N,
                 dhq.nbytes() / 2 ** 20, list(dhq.suppress), agree)
+    if dhq.v2:
+        logger.info("%s: v2 pipeline: fused merge %s, scan cfg %s, rows scanned %d", NAME,
+                    "on" if dhq.fused else "off (torch.topk)", dhq.cfg, dhq.n_pad)
     return dhq
