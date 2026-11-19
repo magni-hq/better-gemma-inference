@@ -1074,3 +1074,12 @@ standalone W8A16 kernel's 15.5 µs), attention 2–3× imbalanced across CTAs. 2
 too few loads in flight for memory-bound GEMVs. Numerics with chained inputs: megakernel vs the FP8 reference rel 0.06–0.07,
 closer than the composition (0.09). v3 targets head efficiency, occupancy (fewer registers / more CTAs per SM) and
 attention balance; if it cannot beat ≈ 390 µs, fall back to per-layer persistent kernels or stop.
+
+**D-109 (2026-11-19) Draft megakernel v3: first win, 1.06× (1K) / 1.16× (8K) the composition per pass.** `3bbbd63`
+(software-pipelined GEMV/head loops `pipe`, attention segments rebalanced, `ctas_per_sm`). Sweep (`…-d5d1b1`, M = 1):
+composition 387 / 437 µs (1K / 8K); megakernel default 443 / 457; `pipe=3,stages=3` 402 / 410 (head scan 157 → 123 µs);
+`pipe=3,stages=3,dot=1` 610 (255 regs, spills); `pipe=4,stages=4` 402 / 413; `warps=4,ctas_per_sm=2` 398 / 412
+(spills); **`warps=4,ctas_per_sm=2,pipe=3,stages=3` 366 / 377 µs** (254 regs, no spills, 2 CTAs/SM). Over 12 draft passes
+per step that is ≈ 0.25 ms (1K) / ≈ 0.7 ms (8K) per step, ≈ 1–3 % at c = 1. Still 1.75× the byte floor; head scan
+(≈ 123 µs vs ≈ 95 µs) and the layers (≈ 60–70 µs vs ≈ 31 µs) remain the excess. Next: v4 tuning on that config, M = 2/4
+correctness and speed, then serving integration if the margin holds at c ≤ 4.
