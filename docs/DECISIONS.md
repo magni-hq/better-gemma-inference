@@ -1021,3 +1021,13 @@ aborted by Modal queue delay. Consequence for every screen that changes numerics
 D-096: 1.553); 8K × 1 1.397 / 1.476 (seed 0 ≈ 1.437 × 1.036 ≈ 1.49). Three-seed means: 1K × 1 ≈ 1.53 → ≈ 286 tok/s
 (0.91 of Backboard's 314.1); 8K × 1 ≈ 1.45 → ≈ 232 tok/s (0.88 of 264.4). Seed-to-seed spread ≈ ±3 %; the final
 report averages seeds wherever available.
+
+**D-104 (2026-11-19) One draft pass, kernel by kernel (8K × 1 trace), and the custom-kernel plan.** From the torch
+trace of D-098 (`…-1644`), one depth-12 draft pass spans 406 µs with no idle gaps: INT4 head scan over all 262 144
+vocab rows 110 µs (27 %; 134 MB of INT4 at 1.46 TB/s = 92 µs floor); `gatherTopK` 15 µs + exact rescore 6 µs; 18 W8A16
+linear launches ≈ 176 µs (floor for 154 MB of FP8 ≈ 106 µs; the small o_proj / pre-projection launches take 6–9 µs for
+2–8 MB, i.e. launch- and tail-bound); 4 attention calls ≈ 53 µs + 4 split-K reductions ≈ 15 µs; ≈ 25 µs of Inductor-fused
+norm / GELU·mul / residual kernels and input updates. Plan (two independent kernel efforts): (1) draft head — fuse
+the top-k into the scan, and an optional frequency-ordered vocabulary subset (draft-only, acceptance-only effect);
+(2) draft layers — one fused W8A16 MLP kernel (gate_up → GELU·mul → down) per layer and RMSNorm folded into the
+next linear's prologue, cutting launches and their fixed cost. Target ≈ 250 µs per pass (≈ +6–8 % at c ≤ 4).
