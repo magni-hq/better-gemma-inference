@@ -933,3 +933,24 @@ cross-GPU estimates of D-090.
 **D-095 (2026-11-19) Campaign limit raised again.** The owner left a further raise to the agent; the project limit is
 raised by a quarter so the full confirmation (running), 8K prefill work and a final re-confirmation fit. Per-job
 limit unchanged.
+
+**D-096 (2026-11-19) Full confirmation of `v2-dw8h-c16d10` vs the article recipe, all 8 workloads.** Same-GPU pairs
+(`mtp4` A vs lead B, ABBA, n = 2 per workload; 8K × 4 on seeds 0, 1, 2 = 6 pairs), every gate clean (near-ties only).
+Throughput = B/A (geometric mean) × the article's vLLM figure; p90 TTFT measured directly (mean of B segments).
+
+| workload | B/A | ours tok/s | Backboard | ratio | ours p90 TTFT ms | Backboard | ratio (BB / ours) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1K × 1  | 1.553 | 290.1  | 314.1  | 0.924 | 78 (77–79)       | 70.6   | 0.906 |
+| 1K × 4  | 1.480 | 960.6  | 968.7  | 0.992 | 151 (151–151)    | 80.4   | 0.533 |
+| 1K × 16 | 1.284 | 2389   | 2636.7 | 0.906 | 213 (193–233)    | 169.3  | 0.793 |
+| 1K × 64 | 1.066 | 3873   | 4246.7 | 0.912 | 454 (426–482)    | 367.5  | 0.809 |
+| 8K × 1  | 1.437 | 229.4  | 264.4  | 0.867 | 546 (543–549)    | 501.7  | 0.919 |
+| 8K × 4  | 1.430 | 565.9  | 616.0  | 0.919 | 856 (659–1 092)  | 565.8  | 0.661 |
+| 8K × 16 | 1.278 | 1016   | 1138.5 | 0.892 | 1 424 (1 199–1 648) | 1 040 | 0.730 |
+| 8K × 64 | 1.165 | 1257   | 1333.8 | 0.943 | 3 495 (3 356–3 634) | 2 040.3 | 0.584 |
+
+Geometric-mean throughput 0.919 of Backboard's revised engine (v1: ≈ 0.85 of it); 1K × 4 within 1 %. Against
+Backboard's 2026-11-09 numbers the lead is ahead on throughput at all 8 workloads (1.04–1.42×). p90 TTFT trails at all 8;
+at c ≥ 4 it is dominated by same-step collisions (D-080, D-084, D-091), and at 8K × 4 our runs alternate between one and
+two collisions (≈ 665 / ≈ 1 040 ms) where the article recipe has zero or one (725–822 ms) despite a slower single
+prefill (≈ 720 vs ≈ 600 ms). Total spend ≈ $160.
