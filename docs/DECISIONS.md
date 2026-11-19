@@ -922,3 +922,10 @@ First run failed: windowing the head_dim-512 full-attention draft layer compiled
 `v2-lead-dw8h` (n = 2, gates clean): 1K × 16 0.944 / 0.959, 8K × 16 0.962 / 0.970; acceptance 5.95 → 5.36 (1K × 16),
 5.77 → 5.29 (8K × 16). The draft uses context beyond 256 tokens; the KV bytes saved do not pay for the lost acceptance.
 Not adopted; the switch stays (off). Next at c = 16: depth 10 at exactly 16 requests.
+
+**D-094 (2026-11-19) Depth 10 at exactly 16 requests: +2.2 % at 1K × 16, neutral at 8K × 16; adopted.** Pairs
+`v2-dw8h-c16d10` vs `v2-lead-dw8h` (n = 2, gates clean): 1K × 16 1.030 / 1.015 (2 459 / 2 441 tok/s, acceptance 6.40 /
+6.35 vs ≈ 5.95); 8K × 16 0.990 / 1.010. `v2-dw8h-c16d10` (depth 12 / 8 / 10 / 8 / 4 at ≤ 4 / 5–15 / 16 / 17–32 / > 32
+requests, global split-K threshold 192) is the lead. Next: full confirmation against the article recipe `mtp4` on the
+same GPU at all 8 workloads (n = 2 pairs; 8K × 4 on seeds 0, 1, 2 as in the article), replacing the chained
+cross-GPU estimates of D-090.
