@@ -885,3 +885,10 @@ tok/s), acceptance 7.232 vs 7.208, gate clean; adopted for ≤ 32 draft rows. Be
 `G4_DRAFT_W8A16_MAX_M` keeps a BF16 copy (+ 295 MiB) and the new opaque op `g4w8a16::linear_hybrid` runs cuBLAS above
 that many rows (decided inside the op, so torch.compile does not branch on batch size and each captured graph keeps
 its kernel). Config `v2-lead-dw8h` (max 32). Article-normalized 1K × 1 now ≈ 231 × 1.153 × 1.027 ≈ 274 (Backboard 314.1).
+
+**D-090 (2026-11-19) `v2-lead-dw8h` is the new lead: +4.0 % at 1K × 4, neutral at 1K × 64.** Pairs vs `v2-lead`
+(n = 2, gates clean): 1K × 4 **1.046 / 1.033** (977 / 964 tok/s, acceptance 6.98 / 6.92); 1K × 64 1.001 / 1.013 (the
+> 32-row cuBLAS fallback works; acceptance 4.21 = lead). Article-normalized estimates vs Backboard 2026-11-18
+(v1 × product of same-GPU ratios): 1K × 1 ≈ 274 / 314.1, 1K × 4 ≈ 962 / 968.7, 1K × 16 ≈ 2 334 / 2 636.7 (dw8h untested),
+1K × 64 ≈ 3 910 / 4 246.7, 8K × 1 ≈ 235 / 264.4 (depth 10; dw8h untested), 8K × 4 ≈ 549 / 616.0, 8K × 16 ≈ 1 010 /
+1 138.5, 8K × 64 ≈ 1 256 / 1 333.8. Screens next: dw8h at 8K × 1 and 8K × 4.
