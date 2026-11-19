@@ -23,7 +23,9 @@ from g4bench.patches import mtp_draft_head_q as DHQ
 PATCH_DIR = REPO / "src" / "g4bench" / "patches"
 CONFIG, BASE = "vllm-0.33.0-v2-lead-dfp8", "vllm-0.33.0-v2-lead"
 CONFIG_W8 = "vllm-0.33.0-v2-lead-dw8"
+CONFIG_DMLP, BASE_DMLP = "vllm-0.33.0-v2-lead-dmlp", "vllm-0.33.0-v2-lead-pfa4s"
 KERNEL_PATH = (REPO / "kernels" / "w8a16_gemv.py").resolve()
+FUSED_PATH = (REPO / "kernels" / "draft_mlp_fused.py").resolve()
 RUNTIME_MOD = f"g4patch_runtime_{P.NAME}"
 
 # Runnable reduction of vLLM v0.33.0 vllm/model_executor/models/gemma4_mtp.py. Verbatim: line 58 (``logger = ...``),
@@ -107,6 +109,7 @@ def _ns(src: str) -> dict:
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv(P.ENV, raising=False)
+    monkeypatch.delenv(P.ENV_FUSED_MLP, raising=False)
     monkeypatch.delenv(DHQ.ENV_FORMAT, raising=False)
     monkeypatch.delitem(sys.modules, RUNTIME_MOD, raising=False)
 
@@ -178,7 +181,7 @@ def test_apply_script_patches_a_package_tree(tmp_path):
 def test_registered():
     assert P.NAME in A.KNOWN
     assert P.NAME in VLLM_PATCHES_EXP and P.NAME not in VLLM_PATCHES
-    assert P.ENV in ENV_ALLOWLIST
+    assert P.ENV in ENV_ALLOWLIST and P.ENV_FUSED_MLP in ENV_ALLOWLIST
 
 
 # ------------------------------------------------------------------------------------------- guard and wiring
@@ -569,3 +572,270 @@ def test_broken_backend_is_rejected_and_no_backend_raises():
     with pytest.raises(RuntimeError, match="no FP8 backend"):
         P.convert(_fake_draft(), backends=["bogus"])
     assert P.candidate_backends(t.device("cpu")) == ["reference"]
+
+
+# --------------------------------------------------------------------------------- fused MLP (G4_DRAFT_FUSED_MLP)
+def _kmod_registered():
+    """The fused module finds w8a16_gemv as sys.modules['g4_w8a16_gemv'] (or loads it next to itself)."""
+    if P.KERNEL_MODULE not in sys.modules:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(P.KERNEL_MODULE, KERNEL_PATH)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[P.KERNEL_MODULE] = mod
+        spec.loader.exec_module(mod)
+    return sys.modules[P.KERNEL_MODULE]
+
+
+def _fmod():
+    import importlib.util
+
+    _kmod_registered()
+    spec = importlib.util.spec_from_file_location("draft_mlp_fused_cpu_test", FUSED_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def test_fused_env_parsing_and_max_m():
+    assert P.fused_mlp_mode({}) is None and P.fused_mlp_mode({P.ENV_FUSED_MLP: "0"}) is None
+    assert P.fused_mlp_mode({P.ENV_FUSED_MLP: "two"}) is None and P.fused_mlp_mode({P.ENV_FUSED_MLP: "singles"}) is None
+    assert P.fused_mlp_mode({P.ENV_FUSED_MLP: "1"}) == "two" and P.fused_mlp_mode({P.ENV_FUSED_MLP: " On "}) == "two"
+    assert P.fused_mlp_mode({P.ENV_FUSED_MLP: " SINGLE "}) == "single"
+    assert P.fused_max_m(0) == 32 and P.fused_max_m(32) == 32 and P.fused_max_m(16) == 16 and P.fused_max_m(64) == 32
+    assert P.ENV_FUSED_MLP == "G4_DRAFT_FUSED_MLP" and set(P.CHECK_ROWS) <= set(P.FUSED_CHECK_ROWS)
+    assert max(P.FUSED_CHECK_ROWS) > P.FUSED_MAX_ROWS  # the fallback route is checked too
+
+
+def test_fused_kernel_paths():
+    paths = P.kernel_paths(fname=P.FUSED_FILE)
+    assert str(FUSED_PATH) in paths and paths[-1] == "/repo/kernels/draft_mlp_fused.py" and FUSED_PATH.is_file()
+    assert P.kernel_paths() == P.kernel_paths(fname=P.KERNEL_FILE) and P.KERNEL_REMOTE in P.kernel_paths()
+
+
+def test_fused_plan_covers_the_draft_mlp():
+    FM = _fmod()
+    K8 = _kmod_registered()
+    assert [FM.config_for(m) for m in (1, 2, 16, 17, 32, 33)] == \
+        ["gemv_m1", "dot_m16", "dot_m16", "dot_m32", "dot_m32", "dot_m64"]
+    for m in (1, 2, 4, 7, 8, 16, 32, 33, 64):
+        for mode in FM.MODES:
+            p = FM.plan(m, 8192, 1024, 1024, 188, mode)
+            g, d = p["gate_up"], p["down"]
+            assert d == K8.plan(m, 1024, 8192, 188)  # the down phase is exactly the unfused down launch
+            n_tiles, split, m_tiles = g["grid"]
+            assert n_tiles * g["BLOCK_N"] >= 8192 and m_tiles * g["BLOCK_M"] >= m and 1024 % g["BLOCK_K"] == 0
+            assert (split - 1) * g["kb_per_split"] < 1024 // g["BLOCK_K"] <= split * g["kb_per_split"]
+            if mode == "single":
+                assert split == 1 and p["P1"] == n_tiles and p["P2"] == d["grid"][0] * d["split"]
+                assert p["grid"] == (p["P1"] + p["P2"],) and p["tiles"] >= FM.N_SYNC + d["tiles"]
+            if m == 1:
+                assert n_tiles * split >= 188  # M = 1 still occupies every SM
+    # Same weight rows per program as the unfused gate_up config (2 tiles of half its width), same grid.
+    assert 2 * FM.FUSED_CONFIGS["gemv_m1"][2] == K8.CONFIGS["gemv_m1"][2]
+    assert 2 * FM.FUSED_CONFIGS["dot_m16"][2] == K8.CONFIGS["dot_m16"][2]
+    assert FM.plan(5, 8192, 1024, 1024, 188) == FM.plan(5, 8192, 1024, 1024, 188)
+    ws, cnt = FM.workspace_need(8192, 1024, 1024, 188)
+    assert 0 <= ws * 4 <= 32 * 2 ** 20 and cnt >= FM.N_SYNC
+    with pytest.raises(ValueError):
+        FM.plan(1, 8192, 1024, 1024, 188, "three")
+
+
+def test_gelu_tanh_kernel_formula_matches_torch():
+    t = _torch()
+    g = t.linspace(-12, 12, 4001, dtype=t.float64)
+    u = t.linspace(3, -2, 4001, dtype=t.float64)
+    inner = 0.7978845608028654 * (g + 0.044715 * g ** 3)
+    kern = g * u / (1.0 + t.exp(-2.0 * inner))  # the formula in draft_mlp_fused._gelu_tanh_mul
+    ref = t.nn.functional.gelu(g, approximate="tanh") * u
+    assert t.allclose(kern, ref, rtol=1e-12, atol=1e-12) and t.isfinite(kern).all()
+    gu = t.cat([g, u]).reshape(1, -1).float()
+    assert t.allclose(P.gelu_tanh_mul_ref(gu), ref.float().reshape(1, -1), rtol=1e-5, atol=1e-6)
+
+
+def _mlp_weights(I=128, K=64, N=64, seed=5):
+    t = _torch()
+    g = t.Generator().manual_seed(seed)
+    w_gu = (t.randn(2 * I, K, generator=g) * 0.05).to(t.bfloat16)
+    w_d = (t.randn(N, I, generator=g) * 0.05).to(t.bfloat16)
+    w_gu[:, :3] *= 10
+    return w_gu, w_d, g
+
+
+def test_fused_reference_math():
+    t = _torch()
+    FM = _fmod()
+    w_gu, w_d, g = _mlp_weights()
+    qgu, sgu = P.quantize_weight(w_gu)
+    qd, sd = P.quantize_weight(w_d)
+    x = t.randn(7, 64, generator=g).to(t.bfloat16)
+    a = FM.reference(x, qgu, sgu, qd, sd, round_h=True)
+    b = P.mlp_ref(x, qgu.t(), sgu, qd.t(), sd, t.float32)
+    assert a.shape == (7, 64) and t.allclose(a, b, rtol=1e-5, atol=1e-6)
+    ref = P.bf16_mlp_ref(x, w_gu, w_d)
+    rel = float((b - ref).norm() / ref.norm())
+    assert rel < 0.06, rel
+    # Unfused CPU emulation (gate_up rounded to bf16, GELU*up rounded, then down): within the load-time tolerance.
+    gu = P.w8a16_ref(x, qgu.t(), sgu, t.bfloat16)
+    h = FM.gelu_tanh_and_mul(gu)
+    unf = P.w8a16_ref(h, qd.t(), sd, t.float32)
+    assert h.dtype == t.bfloat16 and float((b - unf).norm() / unf.norm()) < P.TOL_FUSED_VS_UNFUSED
+    full = FM.reference(x, qgu, sgu, qd, sd)  # unrounded: the fused rounding of h moves it by far less
+    assert float((a - full).norm() / full.norm()) < 0.005
+
+
+def test_fused_custom_op_fake_impl_shape():
+    t = _torch()
+    FM = _fmod()
+    meta = dict(device="meta")
+    args = (t.empty(7, 1024, dtype=t.bfloat16, **meta), t.empty(16384, 1024, dtype=t.float8_e4m3fn, **meta),
+            t.empty(16384, 1, dtype=t.float32, **meta), t.empty(1024, 8192, dtype=t.float8_e4m3fn, **meta),
+            t.empty(1024, 1, dtype=t.float32, **meta), t.empty(0, dtype=t.bfloat16, **meta),
+            t.empty(0, dtype=t.bfloat16, **meta))
+    y = FM.fake_mlp(*args, 32, 32, 0)
+    assert y.shape == (7, 1024) and y.dtype == t.bfloat16 and y.device.type == "meta"
+    op = FM.get_op()
+    assert FM.get_op() is op
+    y2 = op(*args, 32, 32, 0)
+    assert y2.shape == (7, 1024) and y2.dtype == t.bfloat16
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        fy = op(t.empty(33, 1024, dtype=t.bfloat16), t.empty(16384, 1024, dtype=t.float8_e4m3fn),
+                t.empty(16384, 1, dtype=t.float32), t.empty(1024, 8192, dtype=t.float8_e4m3fn),
+                t.empty(1024, 1, dtype=t.float32), t.empty(16384, 1024, dtype=t.bfloat16),
+                t.empty(1024, 8192, dtype=t.bfloat16), 32, 32, 1)
+        assert fy.shape == (33, 1024) and fy.dtype == t.bfloat16
+    assert _fmod().get_op() is not None  # a second load reuses the registration
+
+
+def test_fused_dispatch_routes(monkeypatch):
+    t = _torch()
+    FM = _fmod()
+    seen = []
+    monkeypatch.setattr(FM, "launch_mlp", lambda x, *a: seen.append(("fused", a[-1])) or x)
+    monkeypatch.setattr(FM, "unfused", lambda x, *a: seen.append(("bf16" if len(a) == 6 else "w8a16",)) or x)
+    w, e = t.ones(4, 4), t.empty(0)
+    FM.mlp_dispatch(t.zeros(1, 4), w, w, w, w, w, w, 32, 32, 0)
+    FM.mlp_dispatch(t.zeros(32, 4), w, w, w, w, w, w, 32, 32, 1)
+    FM.mlp_dispatch(t.zeros(33, 4), w, w, w, w, w, w, 32, 32, 0)   # above max: cuBLAS on the kept copy
+    FM.mlp_dispatch(t.zeros(33, 4), w, w, w, w, e, e, 32, 0, 0)    # nothing kept: unfused W8A16
+    FM.mlp_dispatch(t.zeros(40, 4), w, w, w, w, w, w, 32, 48, 0)   # 32 < M <= W8A16_MAX_M: unfused W8A16
+    FM.mlp_dispatch(t.zeros(16, 4), w, w, w, w, e, e, 16, 0, 0)    # the fused limit follows the argument
+    assert seen == [("fused", "two"), ("fused", "single"), ("bf16",), ("w8a16",), ("w8a16",), ("fused", "two")]
+
+
+def test_fused_launch_without_triton_or_workspace_fails_loud():
+    t = _torch()
+    FM = _fmod()
+    x = t.zeros(2, 64, dtype=t.bfloat16)
+    q = t.zeros(256, 64, dtype=t.float8_e4m3fn)
+    qd = t.zeros(64, 128, dtype=t.float8_e4m3fn)
+    with pytest.raises((RuntimeError, ValueError)):
+        FM.launch_mlp(x, q, t.ones(256), qd, t.ones(64))
+    with pytest.raises((RuntimeError, ValueError)):
+        FM.launch_single(x, q, t.ones(256), qd, t.ones(64))
+
+
+class GeluAndMul:  # name-matched stand-in for vLLM's activation (fp32 math, input dtype out)
+    def __init__(self, approximate="tanh"):
+        self.approximate = approximate
+
+    def __call__(self, x):
+        import torch
+
+        d = x.shape[-1] // 2
+        return (torch.nn.functional.gelu(x[..., :d].float(), approximate=self.approximate)
+                * x[..., d:].float()).to(x.dtype)
+
+
+def _fake_draft_mlp(approximate="tanh"):
+    """_fake_draft whose layers carry vLLM-shaped ``Gemma4MLP`` modules (gate_up [2I, H], GeluAndMul, down)."""
+    t = _torch()
+    model = _fake_draft()
+
+    class Gemma4MLP(t.nn.Module):
+        def __init__(self, old):
+            super().__init__()
+            self.gate_up_proj, self.down_proj = old.gate_up_proj, old.down_proj
+            self.act_fn = GeluAndMul(approximate)
+
+        def forward(self, x):  # gemma4.py 282-286 (the fake linears return a tensor, not (out, bias))
+            return self.down_proj(self.act_fn(self.gate_up_proj(x)))
+
+    for layer in model.model.layers:
+        layer.mlp = Gemma4MLP(layer.mlp)
+    return model
+
+
+def test_fused_mlp_install_on_fake_draft(monkeypatch):
+    t = _torch()
+    model = _fake_draft_mlp()
+    mlps = [m for _, m in P.target_mlps(model)]
+    assert len(mlps) == 3
+    g = t.Generator().manual_seed(9)
+    xs = t.randn(2, 5, 64, generator=g).to(t.bfloat16)
+    with t.no_grad():
+        before = [m(xs).float() for m in mlps]
+    monkeypatch.setenv(P.ENV, "w8a16")
+    monkeypatch.setenv(P.ENV_FUSED_MLP, "1")
+    summary = P.build_for(model)
+    fused = summary["fused_mlp"]
+    assert fused["mode"] == "two" and len(fused["mlps"]) == 3 and fused["fused_max_m"] == P.fused_max_m()
+    assert len(summary["converted"]) == 13
+    with t.no_grad():
+        for m, ref in zip(mlps, before):
+            assert type(m).__name__ == "G4FusedW8A16Gemma4MLP" and type(m).g4_unfused_cls.__name__ == "Gemma4MLP"
+            assert m.g4_fused_backend == "w8a16_reference" and m.g4_fused_single == 0
+            assert "g4_empty" in dict(m.named_buffers()) and "g4_empty" not in m.state_dict()
+            y = m(xs)
+            assert y.shape == (2, 5, 64) and y.dtype == t.bfloat16
+            assert float((y.float() - ref).norm() / ref.norm()) < 0.06
+            unf = type(m).g4_unfused_cls.forward(m, xs)
+            assert float((y.float() - unf.float()).norm() / unf.float().norm()) < P.TOL_FUSED_VS_UNFUSED
+    assert P.target_mlps(model) == []  # swapped classes are not picked up twice
+
+
+def test_fused_mlp_single_mode_flag(monkeypatch):
+    model = _fake_draft_mlp()
+    monkeypatch.setenv(P.ENV, "w8a16")
+    monkeypatch.setenv(P.ENV_FUSED_MLP, "single")
+    assert P.build_for(model)["fused_mlp"]["mode"] == "single"
+    assert all(layer.mlp.g4_fused_single == 1 for layer in model.model.layers)
+
+
+def test_fused_mlp_unset_is_unchanged(monkeypatch):
+    model = _fake_draft_mlp()
+    monkeypatch.setenv(P.ENV, "w8a16")
+    summary = P.build_for(model)
+    assert "fused_mlp" not in summary
+    assert all(type(layer.mlp).__name__ == "Gemma4MLP" for layer in model.model.layers)
+
+
+def test_fused_mlp_fails_loud(monkeypatch):
+    _torch()
+    monkeypatch.setenv(P.ENV, "1")  # FP8xFP8 mode: the fused MLP is W8A16-only
+    monkeypatch.setenv(P.ENV_FUSED_MLP, "1")
+    with pytest.raises(RuntimeError, match="needs G4_DRAFT_FP8=w8a16"):
+        P.build_for(_fake_draft_mlp())
+    monkeypatch.setenv(P.ENV, "w8a16")
+    with pytest.raises(RuntimeError, match="GELU tanh"):
+        P.build_for(_fake_draft_mlp(approximate="none"))
+    with pytest.raises(RuntimeError, match="no Gemma4MLP"):
+        P.build_for(_fake_draft())  # plain modules, no Gemma4MLP
+    # A numerics failure (here: a corrupted reference) raises instead of serving a wrong MLP.
+    model = _fake_draft_mlp()
+    real = P.snapshot_mlp_refs
+    monkeypatch.setattr(P, "snapshot_mlp_refs", lambda m: {k: [(x, r * 2) for x, r in v] for k, v in real(m).items()})
+    with pytest.raises(RuntimeError, match="fused MLP check failed"):
+        P.build_for(model)
+    assert type(model.model.layers[0].mlp).__name__ == "Gemma4MLP"  # class restored on failure
+
+
+def test_engine_config_dmlp_is_pfa4s_plus_fused_mlp():
+    e, d = EngineConfig.load(CONFIG_DMLP), EngineConfig.load(BASE_DMLP)
+    assert e.raw["image_patches"] == d.raw["image_patches"] and e.args == d.args
+    assert e.env == {**d.env, P.ENV_FUSED_MLP: "1"}
+    assert P.mode(e.env) == "w8a16" and P.fused_mlp_mode(e.env) == "two"
+    assert e.raw["name"] == CONFIG_DMLP and e.raw["role"] == "variant" and e.raw["admissibility"] == "b"
+    assert e.raw["experiment"] != d.raw["experiment"]

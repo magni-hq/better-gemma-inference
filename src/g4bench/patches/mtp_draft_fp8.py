@@ -64,6 +64,22 @@ self-resetting counters are allocated at load. Draft linears have no bias in v0.
 projection ``bias=False``, q/o ``bias=config.attention_bias`` = false for the assistant; gemma4.py Gemma4MLP
 ``bias=False``); a bias, if present, is one extra add.
 
+``G4_DRAFT_FUSED_MLP`` (D-104 plan, needs ``G4_DRAFT_FP8=w8a16``; unset = everything above, byte for byte): after the
+conversion every draft ``Gemma4MLP`` (gemma4.py 256-286: gate_up -> ``GeluAndMul(approximate="tanh")`` -> down) gets
+a forward that calls ONE opaque custom op, ``torch.ops.g4w8a16.mlp`` (``kernels/draft_mlp_fused.py``, loaded by path
+like the W8A16 kernel). For M <= ``fused_max_m()`` rows (32, or G4_DRAFT_W8A16_MAX_M if smaller) it runs the fused
+kernels: 1/true/on/yes = mode "two" (gate_up with the GELU_tanh*up epilogue writing only the [M, 8192] activated
+intermediate, then the W8A16 down launch: 3 launches -> 2); ``single`` = mode "single" (one launch; down programs
+wait on a done-counter, relying on in-order block dispatch: see that file). Above, inside the same op, the unfused
+sequence: cuBLAS BF16 above G4_DRAFT_W8A16_MAX_M when the BF16 copy is kept (as linear_hybrid), else W8A16. The
+module's class is swapped for a subclass overriding only ``forward``; nothing else in the layer changes. Before the
+conversion frees the BF16 weights, fp32 reference outputs of each MLP are computed on fixed random inputs at
+M = 1, 4, 7, 16, 32, 33 (every fused bucket, so every kernel variant compiles before graph capture, plus the
+fallback); after it, the fused forward must match the module's original (unfused W8A16) forward to 1e-2 relative
+and the BF16 reference to TOL_VS_BF16, or ``build_for`` raises (no silent fallback). RMSNorm is NOT folded into the
+GEMV prologue: every draft norm already sits in an Inductor kernel that also does a residual add (or the previous
+layer's post-norm + add + layer_scalar) whose output is still needed, so folding the norm would remove no launch.
+
 Lossless for the served output: the draft only proposes tokens; the target verifies each one (greedy: accepted iff
 equal to the target argmax; sampled: rejection sampling restores the target distribution for any proposal). Only
 acceptance length (speed) can change. Admissibility class (b), like ``mtp_draft_head_q``.
@@ -115,6 +131,14 @@ RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
 KERNEL_FILE = "w8a16_gemv.py"
 KERNEL_MODULE = "g4_w8a16_gemv"
 KERNEL_REMOTE = "/repo/kernels/" + KERNEL_FILE   # modal_app.REPO_REMOTE: the repo is mounted in every container
+ENV_FUSED_MLP = "G4_DRAFT_FUSED_MLP"
+FUSED_SINGLE_VALUES = ("single",)
+FUSED_FILE = "draft_mlp_fused.py"
+FUSED_MODULE = "g4_draft_mlp_fused"
+FUSED_MAX_ROWS = 32                   # fused kernels serve M <= 32 (the bench's range); above: unfused, inside the op
+FUSED_CHECK_ROWS = (1, 4, 7, 16, 32, 33)
+TOL_FUSED_VS_UNFUSED = 0.01           # fused vs the module's original W8A16 forward (rounding of gate_up/h differs)
+MLP_CLASS = "Gemma4MLP"
 
 # --------------------------------------------------------------------------------------------------- text patch
 HELPER_ANCHOR = "logger = init_logger(__name__)\n"
@@ -203,14 +227,30 @@ def requested(environ=None) -> bool:
     return mode(environ) is not None
 
 
-def kernel_paths(runtime_path: str = RUNTIME_PATH) -> list[str]:
-    """Where the W8A16 kernel file may live: next to this file (if ever copied), <repo>/kernels when this file runs
-    from the repo (src/g4bench/patches), then the Modal repo mount."""
+def fused_mlp_mode(environ=None) -> str | None:
+    """G4_DRAFT_FUSED_MLP: None (unset/other: unfused), "two" (1/true/on/yes) or "single"."""
+    v = (os.environ if environ is None else environ).get(ENV_FUSED_MLP, "").strip().lower()
+    if v in ON_VALUES:
+        return "two"
+    if v in FUSED_SINGLE_VALUES:
+        return "single"
+    return None
+
+
+def fused_max_m(w8a16_max_m: int | None = None) -> int:
+    """Rows up to which the fused kernels run: FUSED_MAX_ROWS, or G4_DRAFT_W8A16_MAX_M when that is smaller."""
+    mm = W8A16_MAX_M if w8a16_max_m is None else w8a16_max_m
+    return min(FUSED_MAX_ROWS, mm) if mm > 0 else FUSED_MAX_ROWS
+
+
+def kernel_paths(runtime_path: str = RUNTIME_PATH, fname: str = KERNEL_FILE) -> list[str]:
+    """Where a kernel file (default the W8A16 one) may live: next to this file (if ever copied), <repo>/kernels when
+    this file runs from the repo (src/g4bench/patches), then the Modal repo mount."""
     here = pathlib.Path(runtime_path).parent
-    cands = [str(here / KERNEL_FILE)]
+    cands = [str(here / fname)]
     if here.name == "patches" and here.parent.name == "g4bench" and len(here.parents) >= 3:
-        cands.append(str(here.parents[2] / "kernels" / KERNEL_FILE))   # <repo>/src/g4bench/patches -> <repo>
-    cands.append(KERNEL_REMOTE)
+        cands.append(str(here.parents[2] / "kernels" / fname))   # <repo>/src/g4bench/patches -> <repo>
+    cands.append("/repo/kernels/" + fname)
     out: list[str] = []
     for c in cands:
         if c not in out:
@@ -225,32 +265,55 @@ _W8A16_HYB = None   # torch.ops.g4w8a16.linear_hybrid (set by load_kernel when W
 W8A16_MAX_M = int(os.environ.get("G4_DRAFT_W8A16_MAX_M") or 0)
 
 
+def _import_by_path(modname: str, tried: list[str], what: str):
+    """sys.modules[modname], else the first existing file of ``tried`` imported under that name. Raises if none."""
+    import importlib.util
+    import sys
+
+    mod = sys.modules.get(modname)
+    if mod is not None:
+        return mod
+    path = next((p for p in tried if os.path.isfile(p)), None)
+    if path is None:
+        raise RuntimeError(f"{NAME}: {what} kernel file not found (tried {tried})")
+    spec = importlib.util.spec_from_file_location(modname, path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[modname] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        sys.modules.pop(modname, None)
+        raise
+    return mod
+
+
 def load_kernel(paths=None):
     """Import kernels/w8a16_gemv.py by path (once per process) and register its custom op. Raises if not found."""
     global _W8A16, _W8A16_OP, _W8A16_HYB
     if _W8A16 is not None:
         return _W8A16
-    import importlib.util
-    import sys
-
-    mod = sys.modules.get(KERNEL_MODULE)
-    if mod is None:
-        tried = list(paths or kernel_paths())
-        path = next((p for p in tried if os.path.isfile(p)), None)
-        if path is None:
-            raise RuntimeError(f"{NAME}: W8A16 kernel file not found (tried {tried})")
-        spec = importlib.util.spec_from_file_location(KERNEL_MODULE, path)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules[KERNEL_MODULE] = mod
-        try:
-            spec.loader.exec_module(mod)
-        except BaseException:
-            sys.modules.pop(KERNEL_MODULE, None)
-            raise
+    mod = _import_by_path(KERNEL_MODULE, list(paths or kernel_paths()), "W8A16")
     _W8A16_OP = mod.get_op()
     if W8A16_MAX_M > 0:
         _W8A16_HYB = mod.get_hybrid_op()
     _W8A16 = mod
+    return mod
+
+
+_FUSED = None       # the loaded fused-MLP kernel module
+_FUSED_OP = None    # torch.ops.g4w8a16.mlp
+
+
+def load_fused_kernel(paths=None):
+    """Import kernels/draft_mlp_fused.py by path (after w8a16_gemv, which it builds on) and register
+    ``torch.ops.g4w8a16.mlp``. Raises if not found."""
+    global _FUSED, _FUSED_OP
+    if _FUSED is not None:
+        return _FUSED
+    load_kernel()
+    mod = _import_by_path(FUSED_MODULE, list(paths or kernel_paths(fname=FUSED_FILE)), "fused MLP")
+    _FUSED_OP = mod.get_op()
+    _FUSED = mod
     return mod
 
 
@@ -482,6 +545,135 @@ def convert(model, backends: list[str] | None = None, ops=None, mode: str = "fp8
     return summary
 
 
+# ------------------------------------------------------------------------------------- fused MLP (G4_DRAFT_FUSED_MLP)
+def gelu_tanh_mul_ref(gu):
+    """fp32 [M, 2I] -> GELU_tanh(gu[:, :I]) * gu[:, I:] (vLLM GeluAndMul(approximate="tanh"))."""
+    i = gu.shape[-1] // 2
+    return torch.nn.functional.gelu(gu[..., :i], approximate="tanh") * gu[..., i:]
+
+
+def mlp_ref(x2, gu_t, gu_s, d_t, d_s, out_dtype, round_h: bool = True):
+    """fp32 reference of the fused W8A16 MLP on the patch's operands (FP8 [K, N] column-major views + [N, 1] scales).
+    round_h: the activated intermediate is rounded to x2.dtype, as in the kernel (the down GEMV's BF16 operand)."""
+    gu = x2.float() @ (gu_t.float() * gu_s.reshape(1, -1).float())
+    h = gelu_tanh_mul_ref(gu)
+    if round_h:
+        h = h.to(x2.dtype).float()
+    return (h @ (d_t.float() * d_s.reshape(1, -1).float())).to(out_dtype)
+
+
+def bf16_mlp_ref(x2, w_gu, w_d):
+    """fp32 output of the original BF16 MLP (weights [N, K]); no intermediate rounding."""
+    gu = torch.nn.functional.linear(x2.float(), w_gu.float())
+    return torch.nn.functional.linear(gelu_tanh_mul_ref(gu), w_d.float())
+
+
+def target_mlps(model) -> list[tuple[str, object]]:
+    """(name, module) of every vLLM ``Gemma4MLP`` under ``model.model`` (one per draft layer)."""
+    root = getattr(model, "model", None)
+    if root is None:
+        return []
+    return [(f"model.{n}", m) for n, m in root.named_modules()
+            if type(m).__name__ == MLP_CLASS and hasattr(m, "gate_up_proj") and hasattr(m, "down_proj")]
+
+
+def snapshot_mlp_refs(model, rows=FUSED_CHECK_ROWS, seed: int = 11) -> dict:
+    """Before conversion (BF16 weights still present): {mlp name: [(x, fp32 reference output)]} on random inputs."""
+    refs = {}
+    with torch.no_grad():
+        for name, mlp in target_mlps(model):
+            w_gu, w_d = mlp.gate_up_proj.weight.data, mlp.down_proj.weight.data
+            g = torch.Generator(device=w_gu.device).manual_seed(seed)
+            refs[name] = []
+            for m in rows:
+                x = torch.randn(m, w_gu.shape[1], device=w_gu.device, generator=g).to(w_gu.dtype)
+                refs[name].append((x, bf16_mlp_ref(x, w_gu, w_d)))
+    return refs
+
+
+def _fused_mlp_forward(self, x):
+    """Replacement ``Gemma4MLP.forward``: one opaque op (CUDA) or the fp32 reference (CPU tests)."""
+    shape = x.shape
+    x2 = x.reshape(-1, shape[-1])
+    gu, dn = self.gate_up_proj, self.down_proj
+    if self.g4_fused_backend == "w8a16":
+        wgu, wd = getattr(gu, "g4_weight_bf16", None), getattr(dn, "g4_weight_bf16", None)
+        if wgu is None or wd is None:
+            wgu = wd = self.g4_empty
+        y = _FUSED_OP(x2, gu.weight.t(), gu.g4_weight_scale, dn.weight.t(), dn.g4_weight_scale, wgu, wd,
+                      self.g4_fused_max_m, self.g4_w8a16_max_m, self.g4_fused_single)
+    else:
+        y = mlp_ref(x2, gu.weight, gu.g4_weight_scale, dn.weight, dn.g4_weight_scale, x.dtype)
+    return y.view(*shape[:-1], y.shape[-1])
+
+
+_FUSED_CLASSES: dict = {}
+
+
+def _fused_class(base):
+    """Subclass of the vLLM MLP class overriding only ``forward`` (one per base class)."""
+    cls = _FUSED_CLASSES.get(base)
+    if cls is None:
+        cls = type("G4FusedW8A16" + base.__name__, (base,), {"forward": _fused_mlp_forward, "g4_unfused_cls": base})
+        _FUSED_CLASSES[base] = cls
+    return cls
+
+
+def install_fused_mlp(model, refs: dict, fmode: str, backend: str) -> dict:
+    """Swap every converted draft MLP to the fused forward and check it (raises on any failure)."""
+    mlps = target_mlps(model)
+    if not mlps:
+        raise RuntimeError(f"{NAME}: {ENV_FUSED_MLP} set but no {MLP_CLASS} found under the draft model")
+    if backend not in W8A16_BACKENDS:
+        raise RuntimeError(f"{NAME}: {ENV_FUSED_MLP} needs the w8a16 backend, got {backend!r}")
+    out = {"mode": fmode, "fused_max_m": fused_max_m(), "mlps": [], "workspace": None}
+    for name, mlp in mlps:
+        for lin in (mlp.gate_up_proj, mlp.down_proj):
+            qm = getattr(lin, "quant_method", None)
+            if not isinstance(qm, G4Fp8LinearMethod) or qm.backend != backend:
+                raise RuntimeError(f"{NAME}: {name}: {type(qm).__name__} linear was not converted to {backend}")
+            if getattr(lin, "bias", None) is not None:
+                raise RuntimeError(f"{NAME}: {name}: fused MLP does not support a bias")
+        approx = getattr(getattr(mlp, "act_fn", None), "approximate", None)
+        if approx != "tanh":
+            raise RuntimeError(f"{NAME}: {name}: activation {type(getattr(mlp, 'act_fn', None)).__name__} "
+                               f"approximate={approx!r}; the fused kernel implements GELU tanh * up only")
+        if name not in refs:
+            raise RuntimeError(f"{NAME}: {name}: no pre-conversion reference")
+    if backend == "w8a16":
+        kern = load_fused_kernel()
+        shapes = sorted({(m.gate_up_proj.weight.shape[1] // 2, m.gate_up_proj.weight.shape[0],
+                          m.down_proj.weight.shape[1]) for _, m in mlps})   # (I, K, N) from the [K, N] views
+        out["workspace"] = [kern.ensure_workspace(mlps[0][1].gate_up_proj.weight.device, i, k, n)
+                            for i, k, n in shapes]   # before any graph capture
+    with torch.no_grad():
+        for name, mlp in mlps:
+            gu = mlp.gate_up_proj
+            mlp.register_buffer("g4_empty", torch.empty(0, dtype=gu.quant_method.out_dtype,
+                                                        device=gu.weight.device), persistent=False)
+            mlp.g4_fused_backend = backend
+            mlp.g4_fused_max_m = fused_max_m()
+            mlp.g4_w8a16_max_m = W8A16_MAX_M
+            mlp.g4_fused_single = int(fmode == "single")
+            base = type(mlp)
+            mlp.__class__ = _fused_class(base)
+            worst = (0.0, 0.0)
+            for x, ref in refs[name]:
+                got = mlp(x)
+                unf = base.forward(mlp, x)      # the module's original forward on the converted W8A16 linears
+                ok = got.shape == ref.shape and got.dtype == x.dtype and bool(torch.isfinite(got).all())
+                r1, r2 = (_rel(got, unf), _rel(got, ref)) if ok else (float("inf"), float("inf"))
+                worst = (max(worst[0], r1), max(worst[1], r2))
+                if not ok or r1 > TOL_FUSED_VS_UNFUSED or r2 > TOL_VS_BF16:
+                    mlp.__class__ = base
+                    raise RuntimeError(f"{NAME}: fused MLP check failed on {name} at M={x.shape[0]}: "
+                                       f"{tuple(got.shape)} {got.dtype}, rel err {r1:.4f} vs unfused, {r2:.4f} vs bf16")
+            out["mlps"].append((name, f"rel err <= {worst[0]:.4f} vs unfused, {worst[1]:.4f} vs bf16"))
+    logger.info("%s: %s=%s -> %d draft MLPs fused (M <= %d; backend %s): %s", NAME, ENV_FUSED_MLP, fmode,
+                len(out["mlps"]), out["fused_max_m"], backend, out["mlps"])
+    return out
+
+
 def build_for(model) -> dict | None:
     """Called from the patched ``Gemma4MTP.load_weights``. None = inactive (upstream behaviour)."""
     if not requested():
@@ -491,6 +683,10 @@ def build_for(model) -> dict | None:
     if type(model).__name__ != "Gemma4MTP":
         logger.warning("%s: %s set but model is %s, not Gemma4MTP; inactive", NAME, ENV, type(model).__name__)
         return None
+    fmode = fused_mlp_mode()
+    if fmode is not None and mode() != "w8a16":
+        raise RuntimeError(f"{NAME}: {ENV_FUSED_MLP}={fmode} needs {ENV}=w8a16 (got {mode()!r})")
+    refs = snapshot_mlp_refs(model) if fmode is not None else None   # before convert() frees the BF16 weights
     summary = convert(model, mode=mode())
     if not summary["converted"]:
         raise RuntimeError(f"{NAME}: {ENV} set but no draft linear could be converted ({summary['kept']})")
@@ -501,6 +697,8 @@ def build_for(model) -> dict | None:
                 summary["kept"] or "none")
     if summary["backend"] == "reference":
         logger.warning("%s: no CUDA device; using the slow fp32 dequant reference path", NAME)
+    if fmode is not None:
+        summary["fused_mlp"] = install_fused_mlp(model, refs, fmode, summary["backend"])
     summary["draft_attn_window"] = limit_draft_attention(model)
     return summary
 
