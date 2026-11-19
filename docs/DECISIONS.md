@@ -986,3 +986,10 @@ sliding 8K `v4:cs_m64_n32_c64_w4x1_s4` 548 µs vs v2 `gl_m64_n32_w4x1` 762 µs (
 clean): B/A 1.034 / 1.037 / 1.037 (245 vs 236 tok/s); p90 TTFT 538–540 vs 551–556 ms, mean 515–516 vs 527–529 ms.
 The throughput gain exceeds what ≈ 16 ms of prefill per ≈ 4.2 s request explains (≈ 0.4 %); consistent across three
 pairs, cause not isolated. Next: `v2-lead-pfa4s` (v4 on both layer groups) vs `v2-lead-pfa4`.
+
+**D-100 (2026-11-19) v4 on both attention groups: small extra TTFT gain; `v2-lead-pfa4s` is the lead.** Pair
+`v2-lead-pfa4s` vs `v2-lead-pfa4` at 8K × 1 (n = 3, gates clean, a GPU ≈ 9 % slower than D-099's): B/A 1.001 / 1.000 /
+1.000; mean TTFT 508.7 / 509.7 / 507.6 vs 513.2 / 512.2 / 511.4 ms (≈ −3.5 ms; the bench predicted ≈ −8.6 ms); p90
+noisy (531–542 vs 534–537). `v2-lead-pfa4` vs `v2-dw8h-c16d10` at 8K × 16 (n = 2): B/A 1.004 / 1.006. Lead =
+`v2-lead-pfa4s` (v2-dw8h-c16d10 + prefill attention v4 on global and sliding layers). Estimated vs Backboard at 8K × 1:
+throughput ≈ 0.90, p90 TTFT ≈ 0.93–0.94.
