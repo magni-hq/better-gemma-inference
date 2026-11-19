@@ -11,34 +11,33 @@ across the whole pass and lets the weight stream run ahead of the math (L2 prefe
 
 -------------------------------------------------------------------------------------------------- design (v1)
 Grid = G co-resident CTAs (default: one per SM, 188 on the RTX PRO 6000; 8 warps). Phases are separated by a
-software grid barrier (one int32 counter, release-add on arrival, volatile spin + acquire on exit, target = phase
-index x G; the LAST CTA to finish the pass resets every counter, so the next launch / CUDA-graph replay starts at
-zero). 22 phases, 21 grid barriers per pass:
+software grid barrier only where a stage needs the WHOLE previous output (norms over the [M, 1024] residual);
+everything else is chained by dataflow counters (producer: bar.sync + one release add; consumer: one thread
+polls, CTA-reduction broadcast, one acquire). The LAST CTA to finish the pass resets every counter, so the next
+launch / CUDA-graph replay starts at zero. 22 stages, 9 grid barriers per pass (v1: 21):
 
-  0  pre      x = [embed_target(tok) * 62.0 | h_in] built inside the K loop (no concat buffer);
-              pre_projection [1024, 7680] split-K -> fp32 partials PART[s, m, n] (scale applied)        | barrier 1
+  pre   x = [embed_target(tok) * 62.0 | h_in] built inside the K loop; pre_projection split-K -> PART | barrier
   per layer l (0-2 sliding hd 256 / 8 KV heads / window 1024; 3 full hd 512 / 1 KV head):
-  Q   every CTA redundantly sums the previous partials for the whole [M, 1024] vector (deterministic fixed
-      order -> bitwise identical copies), applies post-FF norm + residual + layer_scalar (l > 0), keeps the
-      residual in a per-CTA scratch row, input_layernorm -> per-CTA BF16 activation scratch XS;
-      q_proj tiles (FP8 weights, BF16 x, fp32 acc, per-channel scale) -> QB BF16                        | barrier
-  ATT attention items (row, kv head, KV segment): q_norm + RoPE recomputed per item from QB (cheap),
-      flash-decoding over the segment's tokens of the TARGET's paged KV (per-token block-table gather),
-      partial (m, l, acc) -> AML/AACC, release-increment a per-(layer, row, kv head) counter. Then combine
-      items (row, q head, 64-dim chunk), handed out from the top CTA down, spin (acquire) until all segments
-      of their KV head arrived and write the normalised output to OB. No grid barrier between the two:
-      every CTA finishes its attention items before it waits, so all producers always run.             | barrier
-  O   o_proj split-K -> partials                                                                         | barrier
-  GU  sum partials, post-attn norm + residual, pre-FF norm -> XS; gate_up tiles: gate rows j and up rows
-      I + j of the same tile, BF16-rounded, GELU_tanh(gate) * up -> AB BF16 [M, 8192]                   | barrier
-  D   down split-K -> partials                                                                           | barrier
-  21  final: sum partials, post-FF norm + residual + scalar, final norm -> dh (output DH, and XS for the
-      head); post_projection tiles -> bb (written IN PLACE over h_in: it is the next pass's input, and h_in
-      was last read in phase 0); head: every CTA scans INT4 vocab tiles t = pid, pid + G, ... (same math as
-      mtp_draft_head_q's scan: fp16 h, dot per 64-row nibble half, per-group fp16 scale), keeps the top 2
-      per tile and its running top KC (default 4) over its tiles, rescores its KC candidates EXACTLY (BF16
-      head rows, fp32 dot, BF16 round) and writes its best (score, id) per row; the last CTA to arrive
-      (acq_rel done-counter) reduces the G winners -> token (ties -> lowest id), written IN PLACE over tok.
+  Q     every CTA redundantly sums the previous partials for the whole [M, 1024] vector (fixed order ->
+        bitwise identical copies), post-FF norm + residual + layer_scalar (l > 0), residual kept per CTA,
+        input_layernorm -> per-CTA BF16 scratch XS; q_proj tiles -> QB; each tile signals QG[kv head]
+  ATT   attention items (row, kv head, KV segment) wait QG, q_norm + RoPE, flash-decoding over the TARGET's
+        paged KV, partials -> AML/AACC, signal per (row, kv head); combine items (row, q head, 64 dims) wait
+        for all segments, write OB, signal OH[q head]
+  O     o_proj split-K items wait OH for the heads their K range covers -> PARTB                  | barrier
+  GU    sum PARTB, post-attn norm + residual, pre-FF norm -> XS; gate_up as one GEMV over its 16384 rows
+        -> GU BF16 [M, 16384]; each tile signals GUC[the down split that reads its columns]
+  D     down split-K items wait GUC; x = GELU_tanh(gate) * up computed while loading GU -> PART  | barrier
+  final sum partials, post-FF norm + residual + scalar, final norm -> dh (output DH, and XS for the head);
+        post_projection -> bb IN PLACE over h_in (next pass's input; h_in was last read in pre); head: every CTA
+        scans INT4 vocab tiles t = pid, pid + G, ... (mtp_draft_head_q's scan math), keeps the top 2 per tile
+        and its running top KC (default 4), rescores those EXACTLY in BF16 and writes its best (score, id);
+        the last CTA to arrive (acq_rel done-counter) reduces the G winners -> token IN PLACE over tok.
+
+  Every GEMV (and the head scan) is ONE stream per CTA over all its items x K blocks with a 3-deep register
+  lookahead (loads of steps j+1, j+2 in flight while step j computes, also across item boundaries): v1 issued one
+  4 KB tile per CTA and waited, i.e. latency-bound at 2-3x the byte floor. Split-K plans use splits that divide
+  the K blocks exactly (uniform steps per item).
 
   The head differs from the patch's (top 32 of all tile candidates by INT4 score, then rescore 32): here the
   union of every CTA's top KC (G * KC = 752 rows per request at KC 4) is rescored. The BF16 argmax is missed
@@ -46,18 +45,14 @@ zero). 22 phases, 21 grid barriers per pass:
   patch). Rescoring 752 rows reads 1.5 MB per request (1 us). ``draft_megakernel_ref.head_megakernel`` is the
   exact torch twin (same tile -> CTA assignment).
 
-Prefetch (cfg.prefetch, default 1 = ``cp.async.bulk.prefetch.L2``; 2 = per-line ``prefetch.global.L2``; 0 off):
-weights and KV do not depend on activations, so at the START of each phase every CTA issues L2 prefetches for
-its 1/G share of the NEXT phase's weight block (contiguous in the packed buffer) - and in the Q phase for the
-KV pages its row's attention will read - so the DRAM stream keeps running through barriers, norms and attention
-math, and phase loads hit L2 (128 MB on GB202; a phase is <= 16 MB of weights). The head prefetches HEAD_PF
-tiles ahead of its scan; PF_NEXT prefetches the NEXT pass's pre_projection + layer-0 q_proj after the scan (the
-12-pass loop re-reads them first).
+Prefetch (cfg.prefetch, default 0): v1's L2 prefetch of the next stage's weights cost ~60 us; only an optional
+KV-page prefetch in the Q stage is left (1 = ``cp.async.bulk.prefetch.L2``, 2 = per-line ``prefetch.global.L2``).
 
-Memory ordering: cross-CTA data (partials, QB, OB, AB, attention partials, head winners) is always read with
+Memory ordering: cross-CTA data (partials, QB, OB, GU, attention partials, head winners) is always read with
 ``.cg`` (L2) loads after an acquire; writers do ``debug_barrier`` (bar.sync) + one release atomic, as
 w8a16_gemv's split-K fix-up and draft_mlp_fused's "single" mode (both ran on sm_120). Per-CTA scratch (XS,
-residual) is only read by the CTA that wrote it.
+residual) is only read by the CTA that wrote it. Deadlock freedom with counters: every CTA runs its stages in
+order and only waits on items of EARLIER stages, which never wait on later ones (and all CTAs are resident).
 
 -------------------------------------------------------------------------------------------- byte floor / pass
 FP8 linear weights 154,402,816 B (+ 396,288 B scales, 36 KB norms); INT4 head 134,217,728 + 4,194,304 B scales;
@@ -69,10 +64,9 @@ counted once; L2 likely serves the 2nd/3rd read), full ctx x 2048 B (1 K: 2,097,
     M 4, ctx 1024: 341.5 MB -> 234 us        M 4, ctx 8192: 400.2 MB -> 274 us
     (the composition's own floor is 1-4 us lower: it rescores 32 rows per request instead of G * KC)
 (``byte_floor`` computes these; with all three sliding reads missing L2: +16.8 MB x M.)
-Expected: floor + ~1 us of barrier/skew per barrier that prefetch does not hide (21 x ~1-2 us) + phase
-imbalance -> ~250-280 us at M 1 if the prefetch overlap works, ~300+ if it does not (first measurement decides).
+Expected (v2): GEMV/head stages at >= 75 % of their byte floor + 9 barriers x ~1-2 us -> ~260-300 us at M 1.
 
-Risks (CPU-only authoring; nothing here has run on a GPU yet):
+Risks:
   * Deadlock if not all G CTAs are co-resident (G > SMs, a concurrent kernel on another stream, MPS). Every spin
     is bounded by ``max_spin`` iterations and then sets CNT[2] (the bench checks it) instead of hanging forever.
   * One kernel = one register allocation: the max over all phases (attention [16, 256] tiles, CUDA-core GEMV
@@ -83,12 +77,16 @@ Risks (CPU-only authoring; nothing here has run on a GPU yet):
   * Numerics: same rounding points as the reference; accumulation order differs from cuBLAS/W8A16 split-K, so
     hidden states differ at BF16-ulp level and rare near-tie draft tokens can flip.
 
-Iteration notes (fill in as GPU results arrive):
-  v1 (this): see bench JSON ``mk_info`` (regs/spills/smem) and ``phase_us`` (cfg timing=1) for where time goes;
-  ``barriers_only`` (work=0) is the pure sync cost; ``no_prefetch`` shows what the L2 run-ahead buys. Knobs
-  (MKConfig, bench --configs): prefetch 0/1/2, head_pf, tile_s/tile_f, kc, bns, max_split, nseg_s/nseg_f,
-  dot, warps, stages. Fallbacks if v1 cannot be made fast: fine-grained dataflow counters instead of grid
-  barriers (Q->ATT, ATT->O), or a few persistent kernels (one per layer + head) - still ~10x fewer launches.
+Iteration notes:
+  v1 (f0e09da, run 20261119T193959Z-...-4240e7, M 1 --quick): compiled (4 s), no hang, deterministic, token ==
+     torch twin on every set; 572 / 581 us per pass at ctx 1K / 8K vs composition 412 / 414 (floor 209 / 219).
+     n_regs 220, 0 spills, 33 KB smem. barriers_only 103.7 us (21 x ~5 us: 256 threads x 188 CTAs polling one
+     line); prefetch=1 cost ~60 us (no_prefetch 513 us); every GEMV stage at 2-3x its floor (gate_up 30 vs 11.5
+     us), the head + post stage 200 us (floor ~96). Diagnosis: one tile in flight per CTA (latency-bound).
+  v2 (this): stream GEMV / head with 3-deep register lookahead; counters instead of 12 of the 21 barriers;
+     one-thread polling; gate_up as a plain GEMV with GELU*up fused into the down operand load; prefetch off.
+  Next if needed: 2 CTAs/SM at 4 warps (G 376), deeper lookahead, DOT GEMVs (cfg dot=1) at M 1,
+     work-stealing instead of round-robin items.
 """
 
 from __future__ import annotations
@@ -111,8 +109,8 @@ except Exception as _e:  # noqa: BLE001
     TRITON_ERR = repr(_e)[:300]
 
 BIG = 1 << 30
-NPH = 24                    # timing slots per CTA: 0 start, 1..21 barrier exits, 23 end
-N_BARRIERS = 21
+NPH = 24                    # timing slots per CTA: 0 start, 1..9 barrier exits, 10..21 sub-stage ends, 23 end
+N_BARRIERS = 9
 PHASES = ["pre"] + [f"{p}{l}" for l in range(4) for p in ("q", "att", "o", "gu", "down")] + ["post_head"]
 TBS = 1.46                  # measured copy bandwidth, TB/s (D-104)
 
@@ -152,9 +150,7 @@ class MKConfig:
     tile_f: int = 16        # full layer (hd 512)
     dc: int = 64            # combine chunk (head dims per combine item)
     kc: int = 4             # head: candidates kept per CTA, all rescored exactly
-    prefetch: int = 1       # 0 off, 1 cp.async.bulk.prefetch.L2, 2 prefetch.global.L2 per 128 B line
-    head_pf: int = 1        # head scan: prefetch distance in tiles (x G)
-    pf_next: bool = True    # after the head scan: prefetch the next pass's pre_projection + layer-0 q_proj
+    prefetch: int = 0       # KV-page L2 prefetch in the Q stage: 0 off, 1 cp.async.bulk.prefetch.L2, 2 per line
     ctas: int = 0           # grid size; 0 = number of SMs
     timing: bool = False    # %globaltimer stamps per CTA at every barrier (TIMES buffer)
     work: bool = True       # False: barriers only (measures pure synchronisation cost)
@@ -281,8 +277,10 @@ def gemv_plan(n: int, k: int, G: int, bk: int, bns=(16, 32), max_split: int = 8,
             continue
         nt = n // bn
         for s in ([1] if direct else range(1, max_split + 1)):
-            kbps = -(-nkb // s)
-            se = -(-nkb // kbps)
+            if nkb % s:
+                continue                       # every item must have exactly kbps K blocks (uniform stream)
+            kbps = nkb // s
+            se = s
             items = nt * se
             rounds = -(-items // G)
             cost = rounds * bn * kbps * bk * (2 if pair else 1)
@@ -312,7 +310,7 @@ def _plan_cached(M: int, G: int, cfg_key: tuple, d: Dims) -> dict:
     gp = dict(G=G, bk=bk, bns=bns, max_split=cfg.max_split, m=M)
     g = {"pre": gemv_plan(H, 2 * E, **gp), "q_s": gemv_plan(NQ * d.hd_s, H, direct=True, **gp),
          "q_f": gemv_plan(NQ * d.hd_f, H, direct=True, **gp), "o_s": gemv_plan(H, NQ * d.hd_s, **gp),
-         "o_f": gemv_plan(H, NQ * d.hd_f, **gp), "gu": gemv_plan(I, H, pair=True, direct=True, **gp),
+         "o_f": gemv_plan(H, NQ * d.hd_f, **gp), "gu": gemv_plan(2 * I, H, direct=True, **gp),
          "d": gemv_plan(H, I, **gp), "post": gemv_plan(E, H, direct=True, **gp)}
     if E % bk or (2 * E) % bk:
         raise ValueError("BK must divide the backbone width (pre_projection source switch)")
@@ -338,14 +336,16 @@ def _plan_cached(M: int, G: int, cfg_key: tuple, d: Dims) -> dict:
         QP=16, QPK_S=NQ // d.kvh_s, QPK_F=NQ // d.kvh_f, TILE_S=cfg.tile_s, TILE_F=cfg.tile_f,
         NSP_S=next_pow2(nseg_s), NSP_F=next_pow2(nseg_f), DC=cfg.dc,
         KC=cfg.kc, KCP=kcp, GP=next_pow2(G), SUP0=(list(d.suppress) + [-1, -1])[0],
-        SUP1=(list(d.suppress) + [-1, -1])[1], PREFETCH=int(cfg.prefetch), HEAD_PF=cfg.head_pf,
-        PF_NEXT=bool(cfg.pf_next), PF_NEXT_BYTES=H * 2 * E + NQ * d.hd_s * H,
+        SUP1=(list(d.suppress) + [-1, -1])[1], PREFETCH=int(cfg.prefetch), CT_LS=M * 8 + 64,
         TIMING=bool(cfg.timing), WORK=bool(cfg.work), NPH=NPH)
+    ck = ce["KB_D"] * bk
+    if ck % ce["BN_GU"] or I % ck or I // ck > 40 or (NQ // d.kvh_s * d.hd_s) % ce["BN_QS"]:
+        raise ValueError("gate_up tile / down split / q tile granularity mismatch (dataflow counters)")
     max_split = max(g["pre"]["split"], g["o_s"]["split"], g["o_f"]["split"], g["d"]["split"])
     hdmax = max(d.hd_s, d.hd_f)
     sizes = {"part": max_split * M * H, "xs": G * 16 * H, "resc": G * 16 * H, "qb": M * NQ * hdmax,
-             "ob": M * NQ * hdmax, "ab": M * I, "aml": M * NQ * max(nseg_s, nseg_f) * 2,
-             "aacc": M * NQ * max(nseg_s * d.hd_s, nseg_f * d.hd_f), "acnt": 4 * M * 8, "hcv": M * G, "cnt": 8,
+             "ob": M * NQ * hdmax, "gu": M * 2 * I, "aml": M * NQ * max(nseg_s, nseg_f) * 2,
+             "aacc": M * NQ * max(nseg_s * d.hd_s, nseg_f * d.hd_f), "acnt": 4 * (M * 8 + 64), "hcv": M * G, "cnt": 8,
              "times": 2 * G * NPH}
     n_att_s, n_att_f = M * d.kvh_s * nseg_s, M * d.kvh_f * nseg_f
     return {"M": M, "G": G, "nseg_s": nseg_s, "nseg_f": nseg_f, "gemv": g, "constexpr": ce, "sizes": sizes,
@@ -395,34 +395,39 @@ if triton is not None:
             tl.store(TIMES + idx + tl.arange(0, 1), t)
 
     @triton.jit
-    def _grid_sync(CNT, target, max_spin, TIMES, slot_arr, slot_exit, TIMING: tl.constexpr):
-        """Arrive (release) on CNT[0] and wait until it reaches ``target`` (= barrier index x G)."""
-        tl.debug_barrier()
-        _stamp(TIMES, slot_arr, TIMING)
-        tl.atomic_add(CNT, 1, sem="release", scope="gpu")
+    def _poll_geq(ptr, target, max_spin, CNT, FLAG: tl.constexpr):
+        """Wait until *ptr >= target. ONE thread polls (masked volatile load, broadcast by a CTA max-reduction), so
+        188 CTAs x 256 threads no longer hammer one L2 line; then one acquire. Bounded: sets CNT[2] = FLAG."""
+        i = tl.arange(0, 256)
+        one = i == 0
+        cur = tl.max(tl.load(ptr + i * 0, mask=one, other=0, volatile=True), axis=0)
         spins = 0
-        while (tl.load(CNT, volatile=True) < target) & (spins < max_spin):
-            spins += 1
-        tl.atomic_add(CNT, 0, sem="acquire", scope="gpu")
-        if spins >= max_spin:
-            tl.atomic_max(CNT + 2, 1)
-        tl.debug_barrier()
-        _stamp(TIMES, slot_exit, TIMING)
-
-    @triton.jit
-    def _wait_geq(ptr, target, max_spin, CNT):
-        spins = 0
-        while (tl.load(ptr, volatile=True) < target) & (spins < max_spin):
+        while (cur < target) & (spins < max_spin):
+            cur = tl.max(tl.load(ptr + i * 0, mask=one, other=0, volatile=True), axis=0)
             spins += 1
         tl.atomic_add(ptr, 0, sem="acquire", scope="gpu")
         if spins >= max_spin:
-            tl.atomic_max(CNT + 2, 2)
+            tl.atomic_max(CNT + 2, FLAG)
         tl.debug_barrier()
 
     @triton.jit
+    def _grid_sync(CNT, target, max_spin, TIMES, slot_arr, slot_exit, TIMING: tl.constexpr):
+        """Arrive (one release atomic per CTA) on CNT[0] and wait until it reaches ``target`` (barrier index x G)."""
+        tl.debug_barrier()
+        _stamp(TIMES, slot_arr, TIMING)
+        tl.atomic_add(CNT, 1, sem="release", scope="gpu")
+        _poll_geq(CNT, target, max_spin, CNT, 1)
+        _stamp(TIMES, slot_exit, TIMING)
+
+    @triton.jit
+    def _signal(ptr):
+        """Producer side of a dataflow counter: every thread's stores done, then one release increment."""
+        tl.debug_barrier()
+        tl.atomic_add(ptr, 1, sem="release", scope="gpu")
+
+    @triton.jit
     def _pf_span(base, start, nbytes, ESZ: tl.constexpr, MODE: tl.constexpr):
-        """L2-prefetch base[start : start + nbytes / ESZ] (elements), split into 256 pieces (one per thread at 8
-        warps: no replicated instructions). nbytes must be a multiple of 4096 (pieces of 16 B multiples)."""
+        """L2-prefetch base[start : start + nbytes / ESZ] (elements) in 256 pieces (nbytes % 4096 == 0)."""
         piece = nbytes // 256
         i = tl.arange(0, 256)
         p = base + start + (i * (piece // ESZ)).to(tl.int64)
@@ -434,15 +439,6 @@ if triton is not None:
             for c in range(0, piece, 128):
                 tl.inline_asm_elementwise("prefetch.global.L2::evict_last [$1];\n\tmov.u32 $0, 0;", "=r,l",
                                           [p + c // ESZ], dtype=tl.int32, is_pure=False, pack=1)
-
-    @triton.jit
-    def _pf_split(base, off, nbytes, pid, G, MODE: tl.constexpr):
-        """This CTA's 1/G share (4 KiB granules) of the byte range base[off : off + nbytes]."""
-        share = tl.cdiv(tl.cdiv(nbytes, G), 4096) * 4096
-        start = pid * share
-        n = tl.minimum(share, nbytes - start)
-        if n > 0:
-            _pf_span(base, off + start, n, 1, MODE)
 
     @triton.jit
     def _pf_kv(KC, BT, sbt, sb, SEQ, M, pid, G, WIN: tl.constexpr, BS: tl.constexpr, MODE: tl.constexpr):
@@ -460,89 +456,109 @@ if triton is not None:
                 _pf_span(KC, blk.to(tl.int64) * sb, sb * 2, 2, MODE)
 
     @triton.jit
-    def _xload(XR1, XR2, KSPLIT, xscale, mrow, k, rk, CG: tl.constexpr, TWO: tl.constexpr):
-        if TWO:
-            first = k < KSPLIT
-            xp = tl.where(first, XR1[:, None] + (k + rk)[None, :], XR2[:, None] + (k - KSPLIT + rk)[None, :])
-            x = tl.load(xp, mask=mrow[:, None], other=0.0)
-            sc = tl.where(first, xscale, 1.0)
-            x = (x.to(tl.float32) * sc).to(tl.bfloat16)
+    def _gelu_mul(g, u):
+        inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)   # sqrt(2/pi)
+        return g * u / (1.0 + tl.exp(-2.0 * inner))               # gelu_tanh(g) * u == g * sigmoid(2 inner) * u
+
+    @triton.jit
+    def _kof(j, total, pid, G, n_items, NT: tl.constexpr, KBPS: tl.constexpr, BK: tl.constexpr):
+        """(weight row tile, K offset) of stream step j, clamped into this CTA's range."""
+        jj = tl.minimum(j, tl.maximum(total - 1, 0))
+        it = tl.minimum(pid + (jj // KBPS) * G, n_items - 1)
+        return it % NT, ((it // NT) * KBPS + jj % KBPS) * BK
+
+    @triton.jit
+    def _gstep(j, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+               LDW: tl.constexpr, NT: tl.constexpr, KBPS: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr,
+               XMODE: tl.constexpr, I: tl.constexpr):
+        """Issue the loads of stream step j: weight tile [BN, BK] and the raw x operand(s). Nothing here consumes
+        the loaded values, so the loads stay in flight until the step is computed (3-deep lookahead)."""
+        nt, k = _kof(j, total, pid, G, n_items, NT, KBPS, BK)
+        w = tl.load(W + (nt * BN + rbn).to(tl.int64)[:, None] * LDW + (k + rk)[None, :])
+        if XMODE == 2:            # pre_projection: [embed(tok) | h_in] (normalizer applied at use)
+            xp = tl.where(k < KSPLIT, XR1[:, None] + (k + rk)[None, :], XR2[:, None] + (k - KSPLIT + rk)[None, :])
+            xa = tl.load(xp, mask=mrow[:, None], other=0.0)
+            xb = xa
+        elif XMODE == 3:          # down: x = GELU(gate) * up from the BF16 gate_up rows (cross-CTA: .cg)
+            xa = tl.load(XR1[:, None] + (k + rk)[None, :], mask=mrow[:, None], other=0.0, cache_modifier=".cg")
+            xb = tl.load(XR1[:, None] + (I + k + rk)[None, :], mask=mrow[:, None], other=0.0, cache_modifier=".cg")
+        elif XMODE == 1:          # cross-CTA activations (.cg)
+            xa = tl.load(XR1[:, None] + (k + rk)[None, :], mask=mrow[:, None], other=0.0, cache_modifier=".cg")
+            xb = xa
+        else:                     # this CTA's own scratch rows
+            xa = tl.load(XR1[:, None] + (k + rk)[None, :], mask=mrow[:, None], other=0.0)
+            xb = xa
+        return w, xa, xb
+
+    @triton.jit
+    def _xuse(xa, xb, k, KSPLIT, xscale, XMODE: tl.constexpr):
+        if XMODE == 2:
+            x = (xa.to(tl.float32) * tl.where(k < KSPLIT, xscale, 1.0)).to(tl.bfloat16)
+        elif XMODE == 3:
+            x = _gelu_mul(xa.to(tl.float32), xb.to(tl.float32)).to(tl.bfloat16)
         else:
-            xp = XR1[:, None] + (k + rk)[None, :]
-            if CG:
-                x = tl.load(xp, mask=mrow[:, None], other=0.0, cache_modifier=".cg")
-            else:
-                x = tl.load(xp, mask=mrow[:, None], other=0.0)
+            x = xa
         return x
 
     @triton.jit
-    def _gemv(XR1, XR2, KSPLIT, xscale, mrow, W, LDW: tl.constexpr, n0, kb0, kb1,
-              MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr, CG: tl.constexpr,
-              TWO: tl.constexpr):
-        """fp32 [MP, BN] = x[:, kb0*BK : kb1*BK] @ q[n0 : n0+BN, same K]^T (unscaled). XR1/XR2: [MP] row pointers."""
+    def _stream_gemv(XR1, XR2, KSPLIT, xscale, mrow, W, S, OUT, M, pid, G, CTR, CDIV,
+                     LDW: tl.constexpr, NT: tl.constexpr, SPLIT: tl.constexpr, KBPS: tl.constexpr,
+                     MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr, XMODE: tl.constexpr,
+                     I: tl.constexpr, OUTMODE: tl.constexpr, LDO: tl.constexpr, CMODE: tl.constexpr):
+        """All of this CTA's GEMV items (it = pid, pid + G, ...; each KBPS K-blocks) as ONE stream of steps with a
+        3-deep register lookahead, also across item boundaries, so ~3 weight tiles are always in flight.
+        OUTMODE 0: scaled BF16 OUT[m, n] (row stride LDO); 1: scaled fp32 split-K partial OUT[ks, m, n].
+        CMODE 1: signal CTR[n0 // CDIV] after each item (q heads ready); 2: CTR[(n0 mod I) // CDIV] (gate_up chunk
+        ready for the down split that reads it)."""
+        n_items = NT * SPLIT
+        n_mine = tl.cdiv(tl.maximum(n_items - pid, 0), G)
+        total = n_mine * KBPS
         rk = tl.arange(0, BK)
-        rn = n0 + tl.arange(0, BN)
-        wrow = W + rn.to(tl.int64)[:, None] * LDW
+        rbn = tl.arange(0, BN)
+        rows = tl.arange(0, MP)
+        w0, a0, b0 = _gstep(0, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                            LDW, NT, KBPS, BN, BK, XMODE, I)
+        w1, a1, b1 = _gstep(1, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                            LDW, NT, KBPS, BN, BK, XMODE, I)
         if DOT:
             acc = tl.zeros((MP, BN), dtype=tl.float32)
-            for kb in range(kb0, kb1):
-                k = kb * BK
-                x = _xload(XR1, XR2, KSPLIT, xscale, mrow, k, rk, CG, TWO)
-                w = tl.load(wrow + (k + rk)[None, :])
-                acc = tl.dot(x.to(tl.bfloat16), tl.trans(w.to(tl.bfloat16)), acc)   # e4m3 -> bf16 exact
         else:
             acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
-            for kb in range(kb0, kb1):
-                k = kb * BK
-                x = _xload(XR1, XR2, KSPLIT, xscale, mrow, k, rk, CG, TWO)
-                w = tl.load(wrow + (k + rk)[None, :])
-                acc3 += x.to(tl.float32)[:, None, :] * w.to(tl.float32)[None, :, :]
-            acc = tl.sum(acc3, axis=2)
-        return acc
-
-    @triton.jit
-    def _ph_partial(XR1, XR2, KSPLIT, xscale, mrow, W, S, LDW: tl.constexpr, PART, M, NOUT: tl.constexpr, pid, G,
-                    NT: tl.constexpr, SPLIT: tl.constexpr, KBPS: tl.constexpr, NKB: tl.constexpr,
-                    MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr, CG: tl.constexpr,
-                    TWO: tl.constexpr):
-        """Split-K GEMV items -> scaled fp32 partials PART[split, m, n] (summed by every CTA in the next phase)."""
-        rows = tl.arange(0, MP)
-        for it in range(pid, NT * SPLIT, G):
-            nt = it % NT
-            ks = it // NT
-            kb0 = ks * KBPS
-            kb1 = tl.minimum(kb0 + KBPS, NKB)
-            acc = _gemv(XR1, XR2, KSPLIT, xscale, mrow, W, LDW, nt * BN, kb0, kb1, MP, BN, BK, DOT, CG, TWO)
-            rn = nt * BN + tl.arange(0, BN)
-            s = tl.load(S + rn)
-            tl.store(PART + (ks * M + rows[:, None]) * NOUT + rn[None, :], acc * s[None, :], mask=mrow[:, None])
-
-    @triton.jit
-    def _ph_direct(XR, mrow, W, S, OUT, pid, G, LDW: tl.constexpr, LDO: tl.constexpr, NT: tl.constexpr,
-                   MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr):
-        """Full-K GEMV tiles (x = this CTA's own scratch rows) -> BF16 OUT[m, n]."""
-        rows = tl.arange(0, MP)
-        for it in range(pid, NT, G):
-            acc = _gemv(XR, XR, 0, 1.0, mrow, W, LDW, it * BN, 0, LDW // BK, MP, BN, BK, DOT, False, False)
-            rn = it * BN + tl.arange(0, BN)
-            s = tl.load(S + rn)
-            tl.store(OUT + rows[:, None] * LDO + rn[None, :], (acc * s[None, :]).to(tl.bfloat16), mask=mrow[:, None])
-
-    @triton.jit
-    def _ph_gu(XR, mrow, W, S, AB, pid, G, I: tl.constexpr, K: tl.constexpr, NT: tl.constexpr,
-               MP: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, DOT: tl.constexpr):
-        """gate_up tile = gate rows [n0, n0+BN) and up rows [I+n0, ...); BF16-rounded, GELU_tanh(g) * u -> AB."""
-        rows = tl.arange(0, MP)
-        for it in range(pid, NT, G):
-            n0 = it * BN
-            ag = _gemv(XR, XR, 0, 1.0, mrow, W, K, n0, 0, K // BK, MP, BN, BK, DOT, False, False)
-            au = _gemv(XR, XR, 0, 1.0, mrow, W, K, I + n0, 0, K // BK, MP, BN, BK, DOT, False, False)
-            rn = n0 + tl.arange(0, BN)
-            g = _rnd(ag * tl.load(S + rn)[None, :])
-            u = _rnd(au * tl.load(S + I + rn)[None, :])
-            inner = 0.7978845608028654 * (g + 0.044715 * g * g * g)
-            a = g * u / (1.0 + tl.exp(-2.0 * inner))         # gelu_tanh(g) * u == g * sigmoid(2 inner) * u
-            tl.store(AB + rows[:, None] * I + rn[None, :], a.to(tl.bfloat16), mask=mrow[:, None])
+        for j in range(0, total):
+            w2, a2, b2 = _gstep(j + 2, total, pid, G, n_items, XR1, XR2, KSPLIT, mrow, W, rk, rbn,
+                                LDW, NT, KBPS, BN, BK, XMODE, I)
+            kx = j * 0
+            if XMODE == 2:
+                _nt, kx = _kof(j, total, pid, G, n_items, NT, KBPS, BK)
+            x = _xuse(a0, b0, kx, KSPLIT, xscale, XMODE)
+            if DOT:
+                acc = tl.dot(x, tl.trans(w0.to(tl.bfloat16)), acc)          # e4m3 -> bf16 exact
+            else:
+                acc3 += x.to(tl.float32)[:, None, :] * w0.to(tl.float32)[None, :, :]
+            if j % KBPS == KBPS - 1:
+                it = pid + (j // KBPS) * G
+                nt = it % NT
+                ks = it // NT
+                if DOT:
+                    res = acc
+                    acc = tl.zeros((MP, BN), dtype=tl.float32)
+                else:
+                    res = tl.sum(acc3, axis=2)
+                    acc3 = tl.zeros((MP, BN, BK), dtype=tl.float32)
+                rn = nt * BN + rbn
+                s = tl.load(S + rn)
+                if OUTMODE == 0:
+                    tl.store(OUT + rows[:, None] * LDO + rn[None, :], (res * s[None, :]).to(tl.bfloat16),
+                             mask=mrow[:, None])
+                else:
+                    tl.store(OUT + (ks * M + rows[:, None]) * LDO + rn[None, :], res * s[None, :],
+                             mask=mrow[:, None])
+                if CMODE == 1:
+                    _signal(CTR + (nt * BN) // CDIV)
+                if CMODE == 2:
+                    _signal(CTR + ((nt * BN) % I) // CDIV)
+            w0, a0, b0 = w1, a1, b1
+            w1, a1, b1 = w2, a2, b2
 
     @triton.jit
     def _sum_part(PART, nsplit, M, MR: tl.constexpr, N: tl.constexpr):
@@ -574,12 +590,14 @@ if triton is not None:
         tl.store(P + r[:, None] * N + c[None, :], x.to(tl.bfloat16), mask=(r < M)[:, None])
 
     @triton.jit
-    def _ph_attn(QB, QNW, COS, KC, VC, BT, sb, st, sh, sbt, SEQ, POS, AML, AACC, ACNT, OB, CNT,
+    def _ph_attn(QB, QNW, COS, KC, VC, BT, sb, st, sh, sbt, SEQ, POS, AML, AACC, ATTC, QG, QEXP, OH, OB, CNT,
                  M, NSEG, eps, max_spin, pid, G,
                  NQ: tl.constexpr, HD: tl.constexpr, HALF: tl.constexpr, KVH: tl.constexpr, QPK: tl.constexpr,
                  QP: tl.constexpr, WIN: tl.constexpr, TILE: tl.constexpr, BS: tl.constexpr, NSP: tl.constexpr,
                  DC: tl.constexpr):
-        """q_norm + RoPE + split-KV flash decoding over the target's paged cache, then the segment combine."""
+        """Attention items (row, kv head, segment) wait for their q heads (QG), do q_norm + RoPE + split-KV flash
+        decoding over the target's paged cache and signal ATTC; combine items (row, q head, DC dims) wait for all
+        segments, write OB and signal OH[head] (what the o_proj split reading that head waits for)."""
         qi = tl.arange(0, QP)
         qmask = qi < QPK
         d2 = tl.arange(0, HALF)
@@ -598,6 +616,7 @@ if triton is not None:
             per = tl.cdiv(tl.cdiv(L - lo, NSEG), TILE) * TILE
             t0 = lo + s * per
             t1 = tl.minimum(t0 + per, L)
+            _poll_geq(QG + g, QEXP, max_spin, CNT, 2)
             hh = g * QPK + qi
             qrow = QB + r * (NQ * HD) + hh * HD
             q1 = tl.load(qrow[:, None] + d2[None, :], mask=qmask[:, None], other=0.0,
@@ -623,6 +642,8 @@ if triton is not None:
                 off = blk.to(tl.int64) * sb + (tok % BS) * st + g * sh
                 k1 = tl.load(KC + off[:, None] + d2[None, :], mask=tm[:, None], other=0.0)
                 k2 = tl.load(KC + off[:, None] + HALF + d2[None, :], mask=tm[:, None], other=0.0)
+                v1 = tl.load(VC + off[:, None] + d2[None, :], mask=tm[:, None], other=0.0)
+                v2 = tl.load(VC + off[:, None] + HALF + d2[None, :], mask=tm[:, None], other=0.0)
                 sc = tl.dot(qa, tl.trans(k1))
                 sc = tl.dot(qb, tl.trans(k2), sc)                          # scale 1.0 (Gemma 4)
                 sc = tl.where(tm[None, :], sc, float("-inf"))
@@ -630,8 +651,6 @@ if triton is not None:
                 alpha = tl.exp(m_i - m_new)
                 p = tl.exp(sc - m_new[:, None])
                 l_i = l_i * alpha + tl.sum(p, axis=1)
-                v1 = tl.load(VC + off[:, None] + d2[None, :], mask=tm[:, None], other=0.0)
-                v2 = tl.load(VC + off[:, None] + HALF + d2[None, :], mask=tm[:, None], other=0.0)
                 pb = p.to(tl.bfloat16)
                 acc1 = acc1 * alpha[:, None] + tl.dot(pb, v1)
                 acc2 = acc2 * alpha[:, None] + tl.dot(pb, v2)
@@ -641,16 +660,14 @@ if triton is not None:
             tl.store(AML + base * 2 + 1, l_i, mask=qmask)
             tl.store(AACC + base[:, None] * HD + d2[None, :], acc1, mask=qmask[:, None])
             tl.store(AACC + base[:, None] * HD + HALF + d2[None, :], acc2, mask=qmask[:, None])
-            tl.debug_barrier()
-            tl.atomic_add(ACNT + r * 8 + g, 1, sem="release", scope="gpu")
-        # combine: (row, q head, DC-dim chunk) items, from the top CTA down (low CTAs did the attention items)
+            _signal(ATTC + r * 8 + g)
         si = tl.arange(0, NSP)
         sm = si < NSEG
         for it in range(G - 1 - pid, M * NQ * (HD // DC), G):
             dc = it % (HD // DC)
             hq = (it // (HD // DC)) % NQ
             r = it // ((HD // DC) * NQ)
-            _wait_geq(ACNT + r * 8 + hq // QPK, NSEG, max_spin, CNT)
+            _poll_geq(ATTC + r * 8 + hq // QPK, NSEG, max_spin, CNT, 3)
             base = (r * NQ + hq) * NSEG
             mv = tl.load(AML + (base + si) * 2, mask=sm, other=float("-inf"), cache_modifier=".cg")
             lv = tl.load(AML + (base + si) * 2 + 1, mask=sm, other=0.0, cache_modifier=".cg")
@@ -662,13 +679,24 @@ if triton is not None:
                         cache_modifier=".cg")
             o = tl.sum(a * wv[:, None], axis=0) / den
             tl.store(OB + r * (NQ * HD) + hq * HD + dd, o.to(tl.bfloat16))
+            _signal(OH + hq)
+
+    @triton.jit
+    def _hstep(j, total, pid, G, HQ, HST, kk, cols, H: tl.constexpr):
+        """Loads of head stream step j (tile pid + (j // 8) G, group j % 8): packed nibbles [64, 128] + scales."""
+        jj = tl.minimum(j, tl.maximum(total - 1, 0))
+        t = pid + (jj // (H // 128)) * G
+        gi = jj % (H // 128)
+        rows = t * 128 + cols
+        p = tl.load(HQ + rows[None, :] * (H // 2) + (gi * 64 + kk)[:, None])
+        sc = tl.load(HST + t * ((H // 128) * 128) + gi * 128 + cols)
+        return p, sc
 
     @triton.jit
     def _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, H: tl.constexpr, V: tl.constexpr, KC: tl.constexpr,
-                 KCP: tl.constexpr, SUP0: tl.constexpr, SUP1: tl.constexpr, HEAD_PF: tl.constexpr,
-                 PREFETCH: tl.constexpr):
-        """INT4 scan of vocab tiles pid, pid+G, ... -> per-tile top 2 -> running top KC -> exact BF16 rescore of the
-        KC candidates -> this CTA's best (score, id) per row in HCV/HCI[m, pid]."""
+                 KCP: tl.constexpr, SUP0: tl.constexpr, SUP1: tl.constexpr):
+        """INT4 scan of vocab tiles pid, pid+G, ... as one stream of (tile, 128-wide K group) steps with a 3-deep
+        lookahead -> per-tile top 2 -> running top KC -> exact BF16 rescore -> best (score, id) per row."""
         hrow = tl.arange(0, 16)
         hm = hrow < M
         kk = tl.arange(0, 64)
@@ -676,38 +704,40 @@ if triton is not None:
         kcol = tl.arange(0, KCP)
         bv = tl.where(kcol[None, :] < KC, float("-inf"), float("inf")) + tl.zeros([16, KCP], dtype=tl.float32)
         bi = tl.zeros([16, KCP], dtype=tl.int32) + 1073741824
-        for t in range(pid, V // 128, G):
-            if PREFETCH > 0:
-                tn = t + HEAD_PF * G
-                if tn < V // 128:
-                    _pf_span(HQ, tn * (128 * (H // 2)), 128 * (H // 2), 1, PREFETCH)
-                    _pf_span(HST, tn * ((H // 128) * 128), 4096, 2, PREFETCH)   # 2 KB scales (+ next tile's; padded)
-            rows = t * 128 + cols
-            acc = tl.zeros([16, 128], dtype=tl.float32)
-            for gi in range(0, H // 128):
-                k0 = gi * 128
-                hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
-                hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
-                hl = tl.minimum(tl.maximum(hl.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
-                hh = tl.minimum(tl.maximum(hh.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
-                p = tl.load(HQ + rows[None, :] * (H // 2) + (gi * 64 + kk)[:, None]).to(tl.int32)   # [64, 128]
-                lo = ((p & 15) - 8).to(tl.float16)
-                hi = ((p >> 4) - 8).to(tl.float16)
-                part = tl.dot(hl, lo)
-                part = tl.dot(hh, hi, acc=part)
-                sc = tl.load(HST + t * ((H // 128) * 128) + gi * 128 + cols).to(tl.float32)
-                acc += part * sc[None, :]
-            bad = (rows == SUP0) | (rows == SUP1)
-            acc = tl.where(bad[None, :], float("-inf"), acc)
-            for tt in tl.static_range(2):
-                v, i = tl.max(acc, axis=1, return_indices=True)
-                cid = t * 128 + i
-                acc = tl.where(cols[None, :] == i[:, None], float("-inf"), acc)
-                mn = tl.min(bv, axis=1)
-                pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
-                sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
-                bv = tl.where(sel, v[:, None], bv)
-                bi = tl.where(sel, cid[:, None], bi)
+        total = tl.cdiv(tl.maximum(V // 128 - pid, 0), G) * (H // 128)
+        p0, c0 = _hstep(0, total, pid, G, HQ, HST, kk, cols, H)
+        p1, c1 = _hstep(1, total, pid, G, HQ, HST, kk, cols, H)
+        acc = tl.zeros([16, 128], dtype=tl.float32)
+        for j in range(0, total):
+            p2, c2 = _hstep(j + 2, total, pid, G, HQ, HST, kk, cols, H)
+            k0 = (j % (H // 128)) * 128
+            hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
+            hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
+            hl = tl.minimum(tl.maximum(hl.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+            hh = tl.minimum(tl.maximum(hh.to(tl.float32), -65504.0), 65504.0).to(tl.float16)
+            pi = p0.to(tl.int32)
+            lo = ((pi & 15) - 8).to(tl.float16)
+            hi = ((pi >> 4) - 8).to(tl.float16)
+            part = tl.dot(hl, lo)
+            part = tl.dot(hh, hi, acc=part)
+            acc += part * c0.to(tl.float32)[None, :]
+            if j % (H // 128) == (H // 128) - 1:
+                t = pid + (j // (H // 128)) * G
+                rows = t * 128 + cols
+                bad = (rows == SUP0) | (rows == SUP1)
+                a2 = tl.where(bad[None, :], float("-inf"), acc)
+                for tt in tl.static_range(2):
+                    v, i = tl.max(a2, axis=1, return_indices=True)
+                    cid = t * 128 + i
+                    a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
+                    mn = tl.min(bv, axis=1)
+                    pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
+                    sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
+                    bv = tl.where(sel, v[:, None], bv)
+                    bi = tl.where(sel, cid[:, None], bi)
+                acc = tl.zeros([16, 128], dtype=tl.float32)
+            p0, c0 = p1, c1
+            p1, c1 = p2, c2
         for m in range(0, M):
             ids = tl.sum(tl.where(hrow[:, None] == m, bi, 0), axis=0)
             vq = tl.max(tl.where(hrow[:, None] == m, bv, float("-inf")), axis=0)
@@ -740,19 +770,27 @@ if triton is not None:
 
     @triton.jit
     def _layer(l, b0, pid, G, M, eps, max_spin, NSEG, s_in,
-               W8, WSC, NW, LSC, PART, XS_me, RES_me, QB, OB, AB, AML, AACC, ACNT, CNT, TIMES, t_arr, t_ex,
+               W8, WSC, NW, LSC, PART, PARTB, XS_me, RES_me, QB, OB, GU, AML, AACC, CT, CNT, TIMES, t_arr, t_ex,
                SEQ, POS, COS, KC, VC, BT, sb, st, sh, sbt,
-               w_off, s_off, n_off, n_prev, nxt_off, nxt_bytes,
+               w_off, s_off, n_off, n_prev,
                H: tl.constexpr, NQ: tl.constexpr, I: tl.constexpr, HD: tl.constexpr, KVH: tl.constexpr,
                QPK: tl.constexpr, QP: tl.constexpr, WIN: tl.constexpr, MP: tl.constexpr, MR: tl.constexpr,
                DOT: tl.constexpr, BK: tl.constexpr, BN_Q: tl.constexpr, BN_O: tl.constexpr, S_O: tl.constexpr,
                KB_O: tl.constexpr, BN_GU: tl.constexpr, BN_D: tl.constexpr, S_D: tl.constexpr, KB_D: tl.constexpr,
                TILE: tl.constexpr, BS: tl.constexpr, NSP: tl.constexpr, DC: tl.constexpr,
                PREFETCH: tl.constexpr, TIMING: tl.constexpr, WORK: tl.constexpr):
-        """One decoder layer = 5 phases / 5 grid barriers (b0+1 .. b0+5)."""
+        """One decoder layer: Q -> ATT -> combine -> O chained by dataflow counters, grid barrier, GU -> D chained
+        by counters, grid barrier (barriers b0+1, b0+2). Counters CT: [0, M*8) attention segments per (row, kv
+        head); QG = CT + M*8 (q heads per kv head ready); OH = QG + 8 (combine done per q head); GUC = QG + 24
+        (gate_up chunk ready per down split). Partials: pre/down -> PART (read by the next Q prologue / final),
+        o_proj -> PARTB (read by GU after the barrier): with no barrier between Q and O, a fast CTA's o_proj
+        must not overwrite what a slow CTA's Q prologue is still summing."""
         rows_p = tl.arange(0, MP)
         mrow = rows_p < M
         XR = XS_me + rows_p * H
+        QG = CT + M * 8
+        OH = QG + 8
+        GUC = QG + 24
         wq = w_off
         wo = wq + NQ * HD * H
         wgu = wo + H * NQ * HD
@@ -761,7 +799,7 @@ if triton is not None:
         so = sq + NQ * HD
         sgu = so + H
         sd = sgu + 2 * I
-        # ---- Q: residual stream in, input_layernorm, q_proj
+        # ---- Q: residual stream in (redundant in every CTA), input_layernorm, q_proj (signals QG per kv head)
         if PREFETCH > 0:
             _pf_kv(KC, BT, sbt, sb, SEQ, M, pid, G, WIN, BS, PREFETCH)
         if WORK:
@@ -776,28 +814,28 @@ if triton is not None:
             _st_rows(RES_me, h, M, MR, H)
             _st_rows(XS_me, _rms(h, NW + n_off, eps, H), M, MR, H)
             tl.debug_barrier()
-            _ph_direct(XR, mrow, W8 + wq, WSC + sq, QB, pid, G, H, NQ * HD, (NQ * HD) // BN_Q, MP, BN_Q, BK, DOT)
-        _grid_sync(CNT, (b0 + 1) * G, max_spin, TIMES, t_arr + b0 + 1, t_ex + b0 + 1, TIMING)
-        # ---- ATT
-        if PREFETCH > 0:
-            _pf_split(W8, wo, H * NQ * HD, pid, G, PREFETCH)
+            _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + wq, WSC + sq, QB, M, pid, G, QG, QPK * HD,
+                         H, (NQ * HD) // BN_Q, 1, H // BK, MP, BN_Q, BK, DOT, 0, I, 0, NQ * HD, 1)
+        _stamp(TIMES, t_ex + 10 + 3 * l, TIMING)
+        # ---- ATT + combine (waits: QG, attention counters; signals OH)
         if WORK:
-            _ph_attn(QB, NW + n_off + 4 * H, COS, KC, VC, BT, sb, st, sh, sbt, SEQ, POS, AML, AACC, ACNT, OB, CNT,
-                     M, NSEG, eps, max_spin, pid, G, NQ, HD, HD // 2, KVH, QPK, QP, WIN, TILE, BS, NSP, DC)
-        _grid_sync(CNT, (b0 + 2) * G, max_spin, TIMES, t_arr + b0 + 2, t_ex + b0 + 2, TIMING)
-        # ---- O: o_proj split-K
-        if PREFETCH > 0:
-            _pf_split(W8, wgu, 2 * I * H, pid, G, PREFETCH)
+            _ph_attn(QB, NW + n_off + 4 * H, COS, KC, VC, BT, sb, st, sh, sbt, SEQ, POS, AML, AACC, CT, QG,
+                     (QPK * HD) // BN_Q, OH, OB, CNT, M, NSEG, eps, max_spin, pid, G, NQ, HD, HD // 2, KVH, QPK, QP,
+                     WIN, TILE, BS, NSP, DC)
+        _stamp(TIMES, t_ex + 11 + 3 * l, TIMING)
+        # ---- O: o_proj split-K; each item first waits for the q heads its K range covers (OH)
         if WORK:
+            for i0 in range(pid, (H // BN_O) * S_O, G):
+                ks = i0 // (H // BN_O)
+                for hq in range((ks * KB_O * BK) // HD, tl.cdiv((ks + 1) * KB_O * BK, HD)):
+                    _poll_geq(OH + hq, M * (HD // DC), max_spin, CNT, 4)
             XO = OB + rows_p * (NQ * HD)
-            _ph_partial(XO, XO, 0, 1.0, mrow, W8 + wo, WSC + so, NQ * HD, PART, M, H, pid, G, H // BN_O, S_O, KB_O,
-                        (NQ * HD) // BK, MP, BN_O, BK, DOT, True, False)
-        _grid_sync(CNT, (b0 + 3) * G, max_spin, TIMES, t_arr + b0 + 3, t_ex + b0 + 3, TIMING)
-        # ---- GU: post-attn norm + residual, pre-FF norm, gate_up + GELU*up
-        if PREFETCH > 0:
-            _pf_split(W8, wd, H * I, pid, G, PREFETCH)
+            _stream_gemv(XO, XO, 0, 1.0, mrow, W8 + wo, WSC + so, PARTB, M, pid, G, CNT, 1,
+                         NQ * HD, H // BN_O, S_O, KB_O, MP, BN_O, BK, DOT, 1, I, 1, H, 0)
+        _grid_sync(CNT, (b0 + 1) * G, max_spin, TIMES, t_arr + b0 + 1, t_ex + b0 + 1, TIMING)
+        # ---- GU: post-attn norm + residual, pre-FF norm, gate_up (BF16 rows, signals GUC per down split)
         if WORK:
-            a = _sum_part(PART, S_O, M, MR, H)
+            a = _sum_part(PARTB, S_O, M, MR, H)
             t2 = _rms(a, NW + n_off + H, eps, H)
             res2 = _ld_rows(RES_me, M, MR, H)
             h2 = _rnd(t2 + res2)
@@ -805,22 +843,23 @@ if triton is not None:
             _st_rows(RES_me, h2, M, MR, H)
             _st_rows(XS_me, _rms(h2, NW + n_off + 2 * H, eps, H), M, MR, H)
             tl.debug_barrier()
-            _ph_gu(XR, mrow, W8 + wgu, WSC + sgu, AB, pid, G, I, H, I // BN_GU, MP, BN_GU, BK, DOT)
-        _grid_sync(CNT, (b0 + 4) * G, max_spin, TIMES, t_arr + b0 + 4, t_ex + b0 + 4, TIMING)
-        # ---- D: down split-K
-        if PREFETCH > 0:
-            _pf_split(W8, nxt_off, nxt_bytes, pid, G, PREFETCH)
+            _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + wgu, WSC + sgu, GU, M, pid, G, GUC, KB_D * BK,
+                         H, (2 * I) // BN_GU, 1, H // BK, MP, BN_GU, BK, DOT, 0, I, 0, 2 * I, 2)
+        _stamp(TIMES, t_ex + 12 + 3 * l, TIMING)
+        # ---- D: down split-K over GELU(gate) * up; each item waits for its K chunk (GUC)
         if WORK:
-            XA = AB + rows_p * I
-            _ph_partial(XA, XA, 0, 1.0, mrow, W8 + wd, WSC + sd, I, PART, M, H, pid, G, H // BN_D, S_D, KB_D,
-                        I // BK, MP, BN_D, BK, DOT, True, False)
-        _grid_sync(CNT, (b0 + 5) * G, max_spin, TIMES, t_arr + b0 + 5, t_ex + b0 + 5, TIMING)
+            for i0 in range(pid, (H // BN_D) * S_D, G):
+                _poll_geq(GUC + i0 // (H // BN_D), (2 * KB_D * BK) // BN_GU, max_spin, CNT, 5)
+            XG = GU + rows_p * (2 * I)
+            _stream_gemv(XG, XG, 0, 1.0, mrow, W8 + wd, WSC + sd, PART, M, pid, G, CNT, 1,
+                         I, H // BN_D, S_D, KB_D, MP, BN_D, BK, DOT, 3, I, 1, H, 0)
+        _grid_sync(CNT, (b0 + 2) * G, max_spin, TIMES, t_arr + b0 + 2, t_ex + b0 + 2, TIMING)
 
     @triton.jit
     def _draft_mk_kernel(
             TOK, HIN, POS, SEQ, EMB, W8, WSC, NW, LSC, HQ, HST, HB,
             KS, VS, BTS, KF, VF, BTF, COSS, COSF, DH,
-            PART, XS, RESC, QB, OB, AB, AML, AACC, ACNT, HCV, HCI, CNT, TIMES,
+            PART, PARTB, XS, RESC, QB, OB, GU, AML, AACC, ACNT, HCV, HCI, CNT, TIMES,
             M, normalizer, eps, max_spin, NSEG_S, NSEG_F,
             sb_s, st_s, sh_s, sbt_s, sb_f, st_f, sh_f, sbt_f,
             H: tl.constexpr, E: tl.constexpr, NQ: tl.constexpr, I: tl.constexpr, V: tl.constexpr,
@@ -836,9 +875,8 @@ if triton is not None:
             QP: tl.constexpr, QPK_S: tl.constexpr, QPK_F: tl.constexpr, TILE_S: tl.constexpr,
             TILE_F: tl.constexpr, BS_S: tl.constexpr, BS_F: tl.constexpr, NSP_S: tl.constexpr,
             NSP_F: tl.constexpr, DC: tl.constexpr, KC: tl.constexpr, KCP: tl.constexpr, GP: tl.constexpr,
-            SUP0: tl.constexpr, SUP1: tl.constexpr, PREFETCH: tl.constexpr, HEAD_PF: tl.constexpr,
-            PF_NEXT: tl.constexpr, PF_NEXT_BYTES: tl.constexpr, TIMING: tl.constexpr, WORK: tl.constexpr,
-            NPH: tl.constexpr):
+            SUP0: tl.constexpr, SUP1: tl.constexpr, PREFETCH: tl.constexpr, CT_LS: tl.constexpr,
+            TIMING: tl.constexpr, WORK: tl.constexpr, NPH: tl.constexpr):
         pid = tl.program_id(0)
         G = tl.num_programs(0)
         t_ex = pid * NPH
@@ -848,38 +886,33 @@ if triton is not None:
         mrow = rows_p < M
         XS_me = XS + pid * (16 * H)
         RES_me = RESC + pid * (16 * H)
-        # ---- phase 0: pre_projection; x = [embed(tok) * normalizer | h_in] assembled in the K loop
-        if PREFETCH > 0:
-            _pf_split(W8, OFF_L0, NQ * HD_S * H, pid, G, PREFETCH)       # layer-0 q_proj (next phase)
+        # ---- pre_projection; x = [embed(tok) * normalizer | h_in] assembled in the K loop
         if WORK:
             tok = tl.load(TOK + rows_p, mask=mrow, other=0)
             XR1 = EMB + tok.to(tl.int64) * E
             XR2 = HIN + rows_p.to(tl.int64) * E
-            _ph_partial(XR1, XR2, E, normalizer, mrow, W8, WSC, 2 * E, PART, M, H, pid, G, H // BN_PRE, S_PRE,
-                        KB_PRE, (2 * E) // BK, MP, BN_PRE, BK, DOT, False, True)
+            _stream_gemv(XR1, XR2, E, normalizer, mrow, W8, WSC, PART, M, pid, G, CNT, 1,
+                         2 * E, H // BN_PRE, S_PRE, KB_PRE, MP, BN_PRE, BK, DOT, 2, I, 1, H, 0)
         _grid_sync(CNT, G, max_spin, TIMES, t_arr + 1, t_ex + 1, TIMING)
         # ---- sliding layers (one compiled body, dynamic layer index)
         for l in range(0, 3):
-            nxt_off = tl.where(l < 2, OFF_L0 + (l + 1) * LSZ_S, OFF_L3)
-            nxt_bytes = tl.where(l < 2, NQ * HD_S * H, NQ * HD_F * H)
             s_in = tl.where(l == 0, S_PRE, S_D)
-            _layer(l, 1 + 5 * l, pid, G, M, eps, max_spin, NSEG_S, s_in,
-                   W8, WSC, NW, LSC, PART, XS_me, RES_me, QB, OB, AB, AML, AACC, ACNT + l * (M * 8), CNT, TIMES,
+            _layer(l, 1 + 2 * l, pid, G, M, eps, max_spin, NSEG_S, s_in,
+                   W8, WSC, NW, LSC, PART, PARTB, XS_me, RES_me, QB, OB, GU, AML, AACC, ACNT + l * CT_LS, CNT,
+                   TIMES,
                    t_arr, t_ex, SEQ, POS, COSS, KS, VS, BTS, sb_s, st_s, sh_s, sbt_s,
-                   OFF_L0 + l * LSZ_S, SOFF_L0 + l * SLSZ_S, l * NLSZ_S, (l - 1) * NLSZ_S, nxt_off, nxt_bytes,
+                   OFF_L0 + l * LSZ_S, SOFF_L0 + l * SLSZ_S, l * NLSZ_S, (l - 1) * NLSZ_S,
                    H, NQ, I, HD_S, KVH_S, QPK_S, QP, WIN, MP, MR, DOT, BK, BN_QS, BN_OS, S_OS, KB_OS, BN_GU,
                    BN_D, S_D, KB_D, TILE_S, BS_S, NSP_S, DC, PREFETCH, TIMING, WORK)
         # ---- full-attention layer 3
-        _layer(3, 16, pid, G, M, eps, max_spin, NSEG_F, S_D,
-               W8, WSC, NW, LSC, PART, XS_me, RES_me, QB, OB, AB, AML, AACC, ACNT + 3 * (M * 8), CNT, TIMES,
+        _layer(3, 7, pid, G, M, eps, max_spin, NSEG_F, S_D,
+               W8, WSC, NW, LSC, PART, PARTB, XS_me, RES_me, QB, OB, GU, AML, AACC, ACNT + 3 * CT_LS, CNT,
+               TIMES,
                t_arr, t_ex, SEQ, POS, COSF, KF, VF, BTF, sb_f, st_f, sh_f, sbt_f,
-               OFF_L3, SOFF_L3, NOFF_L3, 2 * NLSZ_S, OFF_POST, E * H,
+               OFF_L3, SOFF_L3, NOFF_L3, 2 * NLSZ_S,
                H, NQ, I, HD_F, KVH_F, QPK_F, QP, 0, MP, MR, DOT, BK, BN_QF, BN_OF, S_OF, KB_OF, BN_GU,
                BN_D, S_D, KB_D, TILE_F, BS_F, NSP_F, DC, PREFETCH, TIMING, WORK)
         # ---- final: residual out, final norm -> dh, post_projection -> bb (in place over h_in), head -> token
-        if PREFETCH > 0:
-            if pid < V // 128:
-                _pf_span(HQ, pid * (128 * (H // 2)), 128 * (H // 2), 1, PREFETCH)   # first head tile
         if WORK:
             x = _sum_part(PART, S_D, M, MR, H)
             t = _rms(x, NW + NOFF_L3 + 3 * H, eps, H)
@@ -892,12 +925,9 @@ if triton is not None:
                 _st_rows(DH, dh, M, MR, H)
             tl.debug_barrier()
             XR = XS_me + rows_p * H
-            _ph_direct(XR, mrow, W8 + OFF_POST, WSC + SOFF_POST, HIN, pid, G, H, E, E // BN_POST, MP, BN_POST, BK,
-                       DOT)
-            _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, H, V, KC, KCP, SUP0, SUP1, HEAD_PF, PREFETCH)
-        if PREFETCH > 0:
-            if PF_NEXT:
-                _pf_split(W8, 0, PF_NEXT_BYTES, pid, G, PREFETCH)      # next pass: pre_projection + layer-0 q
+            _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + OFF_POST, WSC + SOFF_POST, HIN, M, pid, G, CNT, 1,
+                         H, E // BN_POST, 1, H // BK, MP, BN_POST, BK, DOT, 0, I, 0, E, 0)
+            _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, H, V, KC, KCP, SUP0, SUP1)
         tl.debug_barrier()
         _stamp(TIMES, t_ex + NPH - 1, TIMING)
         prev = tl.atomic_add(CNT + 1, 1, sem="acq_rel", scope="gpu")
@@ -905,9 +935,9 @@ if triton is not None:
             if WORK:
                 _final_tok(HCV, HCI, TOK, M, G, GP)
             z = tl.zeros([128], dtype=tl.int32)
-            for i0 in range(0, 4 * M * 8, 128):
+            for i0 in range(0, 4 * CT_LS, 128):
                 idx = i0 + tl.arange(0, 128)
-                tl.store(ACNT + idx, z, mask=idx < 4 * M * 8)
+                tl.store(ACNT + idx, z, mask=idx < 4 * CT_LS)
             tl.atomic_xchg(CNT, 0)
             tl.atomic_xchg(CNT + 1, 0)
 else:
@@ -935,7 +965,7 @@ class DraftMegakernel:
         self.device = dev
         self.emb = emb
         self.hq = wq["head_q"]["q"].contiguous()
-        if "HST" not in self.packed:
+        if "HST" not in self.packed:      # tile-major INT4 head scales
             self.packed["HST"] = head_scales_tiled(wq["head_q"]["s"])
         self.hst = self.packed["HST"]
         self.hb = wq["head"].contiguous()
@@ -953,10 +983,11 @@ class DraftMegakernel:
         f32, bf = torch.float32, torch.bfloat16
         dev = self.device
         self.ws = {"PART": torch.empty(sz["part"], dtype=f32, device=dev),
+                   "PARTB": torch.empty(sz["part"], dtype=f32, device=dev),
                    "XS": torch.zeros(sz["xs"], dtype=bf, device=dev),
                    "RESC": torch.zeros(sz["resc"], dtype=bf, device=dev),
                    "QB": torch.empty(sz["qb"], dtype=bf, device=dev), "OB": torch.empty(sz["ob"], dtype=bf, device=dev),
-                   "AB": torch.empty(sz["ab"], dtype=bf, device=dev),
+                   "GU": torch.empty(sz["gu"], dtype=bf, device=dev),
                    "AML": torch.empty(sz["aml"], dtype=f32, device=dev),
                    "AACC": torch.empty(sz["aacc"], dtype=f32, device=dev),
                    "ACNT": torch.zeros(sz["acnt"], dtype=torch.int32, device=dev),
@@ -991,7 +1022,7 @@ class DraftMegakernel:
         self.compiled = _draft_mk_kernel[(self.G,)](
             tok, h_in, pos, seq, self.emb, P["W8"], P["WSC"], P["NW"], P["LSC"], self.hq, self.hst, self.hb,
             ks, vs, bts, kf, vf, btf, self.rope[0], self.rope[1], dh,
-            ws["PART"], ws["XS"], ws["RESC"], ws["QB"], ws["OB"], ws["AB"], ws["AML"], ws["AACC"], ws["ACNT"],
+            ws["PART"], ws["PARTB"], ws["XS"], ws["RESC"], ws["QB"], ws["OB"], ws["GU"], ws["AML"], ws["AACC"], ws["ACNT"],
             ws["HCV"], ws["HCI"], ws["CNT"], ws["TIMES"],
             M, self.normalizer, self.d.eps, self.cfg.max_spin, p["nseg_s"], p["nseg_f"],
             sb_s, st_s, sh_s, sbt_s, sb_f, st_f, sh_f, sbt_f,
@@ -1021,20 +1052,23 @@ class DraftMegakernel:
         self.ws["ACNT"].zero_()
 
     def phase_times_us(self) -> dict:
-        """From a timing=1 launch: per-phase duration (CTA-0 exits and max over CTAs) and barrier skew."""
+        """From a timing=1 launch: per-stage duration per CTA (cta0 and max over CTAs; stages chained by counters
+        end at per-CTA stamps, the others at grid barriers, which also report arrival skew and mean wait)."""
         G = self.G
         t = self.ws["TIMES"].view(2, G, NPH).double().cpu()
         ex, arr = t[0], t[1]
+        seq = [0, 1]
+        for l in range(4):
+            seq += [10 + 3 * l, 11 + 3 * l, 2 + 2 * l, 12 + 3 * l, 3 + 2 * l]
+        seq.append(NPH - 1)
         out = {}
-        bnds = list(range(0, N_BARRIERS + 1)) + [NPH - 1]
         for i, name in enumerate(PHASES):
-            a, b = bnds[i], bnds[i + 1]
+            a, b = seq[i], seq[i + 1]
             dur = (ex[:, b] - ex[:, a]) / 1e3
             rec = {"cta0_us": round(float(dur[0]), 2), "max_us": round(float(dur.max()), 2)}
             if 1 <= b <= N_BARRIERS:
-                skew = (arr[:, b].max() - arr[:, b].min()) / 1e3
-                wait = (ex[:, b] - arr[:, b]).mean() / 1e3
-                rec.update({"arrive_skew_us": round(float(skew), 2), "mean_wait_us": round(float(wait), 2)})
+                rec.update({"arrive_skew_us": round(float((arr[:, b].max() - arr[:, b].min()) / 1e3), 2),
+                            "mean_wait_us": round(float((ex[:, b] - arr[:, b]).mean() / 1e3), 2)})
             out[name] = rec
         out["total_us"] = round(float((ex[:, NPH - 1].max() - ex[:, 0].min()) / 1e3), 2)
         return out

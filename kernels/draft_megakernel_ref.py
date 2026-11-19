@@ -179,7 +179,7 @@ def apply_rope(q, pos, cache):
     return torch.cat([x1 * cos - x2 * sin, x2 * cos + x1 * sin], -1).to(BF16)
 
 
-def paged_attention(q, k_cache, v_cache, block_table, seq_lens, window: int = 0):
+def paged_attention(q, k_cache, v_cache, block_table, seq_lens, window: int = 0, stats: list | None = None):
     """Decode attention of q [M, NQ, hd] (BF16, query position seq_len - 1) over a paged cache k/v [blocks, bs, kvh,
     hd] (any strides) with block_table [M, max_blocks]. window > 0: keys [L - window, L). Scale 1.0, fp32 softmax,
     BF16 out [M, NQ, hd]."""
@@ -195,6 +195,8 @@ def paged_attention(q, k_cache, v_cache, block_table, seq_lens, window: int = 0)
         Vv = v_cache[blk, t % bs].float().repeat_interleave(NQ // kvh, dim=1)
         s = torch.einsum("hd,thd->ht", q[r].float(), K)
         p = torch.softmax(s, dim=-1)
+        if stats is not None:
+            stats.append(float(p.max(-1).values.mean()))
         out[r] = torch.einsum("ht,thd->hd", p, Vv).to(BF16)
     return out
 
@@ -247,16 +249,21 @@ def head_megakernel(h, W, wq: dict, suppress=(), grid: int = 188, kc: int = 4, t
 
 # ------------------------------------------------------------------------------------------------------- the pass
 def draft_pass(w: dict, tok, h_in, pos, seq_lens, kv: dict, rope: dict, arch: Arch = ARCH, head: str = "bf16",
-               normalizer: float | None = None, head_k: int = 32, grid: int = 188, kc: int = 4) -> dict:
+               normalizer: float | None = None, head_k: int = 32, grid: int = 188, kc: int = 4,
+               trace: dict | None = None) -> dict:
     """One draft pass for M rows. w: {"emb" [V, E] (target embedding), "pre", "layers": [{"q", "o", "gu", "d",
     "in_ln", "post_attn_ln", "pre_ff_ln", "post_ff_ln", "q_norm", "scalar"}], "final_norm", "post", "head" [V, H]
     BF16, "head_q" (INT4 dict, for the int4 heads)}; linears BF16 or (q, s). kv: {"sliding": (k, v, block_table),
     "full": (k, v, block_table)}. head: "bf16" | "int4_patch" | "int4_mk" | "none".
+    trace (dict): filled with "h" (residual stream after pre_projection and after every layer) and "attn_pmax"
+    (mean max softmax probability per layer: ~1 means near-argmax attention, which amplifies tiny q changes).
     Returns {"dh" [M, H], "bb" [M, E] BF16, "token" int64 [M] (or None)}."""
     M = tok.shape[0]
     nrm = normalizer_value(arch) if normalizer is None else normalizer
     e = (w["emb"][tok.long()].float() * nrm).to(BF16)
     h = linear(torch.cat([e, h_in.to(BF16)], -1), w["pre"])
+    if trace is not None:
+        trace.update({"h": [h], "attn_pmax": []})
     for l, lw in enumerate(w["layers"]):
         hd, typ = arch.hd(l), arch.layer_types[l]
         res = h
@@ -264,7 +271,10 @@ def draft_pass(w: dict, tok, h_in, pos, seq_lens, kv: dict, rope: dict, arch: Ar
         q = linear(t, lw["q"]).view(M, arch.n_heads, hd)
         q = apply_rope(rms_norm(q, lw["q_norm"], arch.eps), pos, rope[typ])
         kc_, vc_, bt = kv[typ]
-        o = paged_attention(q, kc_, vc_, bt, seq_lens, arch.window if typ == "sliding" else 0)
+        st_: list = []
+        o = paged_attention(q, kc_, vc_, bt, seq_lens, arch.window if typ == "sliding" else 0, st_)
+        if trace is not None:
+            trace["attn_pmax"].append(sum(st_) / max(1, len(st_)))
         a = linear(o.reshape(M, -1), lw["o"])
         h = (rms_norm(a, lw["post_attn_ln"], arch.eps).float() + res.float()).to(BF16)
         res = h
@@ -272,6 +282,8 @@ def draft_pass(w: dict, tok, h_in, pos, seq_lens, kv: dict, rope: dict, arch: Ar
         d = linear(gelu_tanh_mul(linear(t, lw["gu"])), lw["d"])
         h = (rms_norm(d, lw["post_ff_ln"], arch.eps).float() + res.float()).to(BF16)
         h = (h.float() * float(lw["scalar"])).to(BF16)
+        if trace is not None:
+            trace["h"].append(h)
     dh = rms_norm(h, w["final_norm"], arch.eps)
     bb = linear(dh, w["post"])
     if head == "bf16":

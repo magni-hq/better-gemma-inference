@@ -5,7 +5,7 @@ composition of ~45 kernels, both in CUDA graphs, plus numerics against the PyTor
 Run on Modal inside the pinned vLLM image:
     g4bench modal script --path kernels/draft_megakernel_bench.py --execute -- --quick
     g4bench modal script --path kernels/draft_megakernel_bench.py --execute [-- --ms 1,2,4 --ctx 1024,8192]
-    ... -- --configs "prefetch=0;prefetch=2;tile_s=16;kc=8;dot=1"     (extra megakernel configs, timed per point)
+    ... -- --configs "dot=1;tile_s=16;kc=8;bns=16"     (extra megakernel configs, timed per point)
 Writes $G4_OUT_DIR/draft_megakernel_bench.jsonl (one JSON line per record, appended as it goes, so a crash or hang
 keeps everything before it) + draft_megakernel_bench.json (all records) and prints the same lines.
 
@@ -24,10 +24,14 @@ in-place feedback tok -> next token, h_in -> backbone hidden is part of every pa
          (scan + torch.topk + rescore), and the two input-update copies.
   mk     DraftMegakernel (one launch per pass), default config + --configs.
   For M = 1 (and --variants all): mk timing=1 phase breakdown (%globaltimer per CTA and barrier), mk work=0
-  (barriers only = pure synchronisation cost) and mk prefetch=0.
-Numerics (--eval-sets random (token, h_in) sets x M rows, eager runs): hidden dh/bb vs the reference with the SAME
+  (barriers only = pure synchronisation cost) and mk prefetch=1 (KV-page L2 prefetch).
+Numerics (--eval-sets sets x M rows, eager runs; inputs are CHAINED by default: the BF16 reference's own (token,
+bb) after one pass from random inputs, i.e. what passes 2..12 see; --random-inputs for the raw random ones): hidden dh/bb vs the reference with the SAME
 FP8 weights (kernel error) and vs the BF16 reference (+ quantization), token agreement with the BF16 argmax
 (upstream), mk vs comp, and each head vs its exact torch twin on the kernel's own dh (head algorithm check).
+numerics_diag: residual RMS and FP8-vs-BF16 drift per layer, mean max attention probability per layer
+(near 1 = argmax-like attention over the synthetic KV, which amplifies any q change; tune --k-std), and dh
+drift with FP8 in only one linear group at a time.
 Self-checks: mk deterministic (bitwise), a graph of --passes passes == the same number of eager launches (counter
 self-reset), spin-timeout flag and counters zero after every run.
 """
@@ -170,17 +174,22 @@ def load_draft(dev) -> tuple[dict, dict]:
 
 
 def load_target_embedding(dev):
-    """The target's [262144, 3840] embedding from the HF cache only (one tensor of one shard; never downloads)."""
+    """The target's [262144, 3840] embedding from the HF cache only (never downloads): every cached *.safetensors of
+    the pinned snapshot is searched by header for an ``embed_tokens.weight`` of that shape."""
     from safetensors import safe_open
-    root = _snapshot(TARGET_REPO, TARGET_REV, ["*.json"], download=False)
-    idx = json.loads((root / "model.safetensors.index.json").read_text())["weight_map"]
-    cands = [n for n in idx if n.endswith("embed_tokens.weight") and "per_layer" not in n]
-    for n in cands:
-        shard = _snapshot(TARGET_REPO, TARGET_REV, [idx[n]], download=False) / idx[n]
-        with safe_open(str(shard), framework="pt", device="cpu") as fh:
-            if list(fh.get_slice(n).get_shape()) == [ARCH.vocab, ARCH.backbone]:
-                return fh.get_tensor(n).to(dev, BF16).contiguous(), {"tensor": n, "shard": idx[n]}
-    raise KeyError(f"no [{ARCH.vocab}, {ARCH.backbone}] embedding among {cands}")
+    from huggingface_hub import constants
+    root = Path(constants.HF_HUB_CACHE) / ("models--" + TARGET_REPO.replace("/", "--")) / "snapshots" / TARGET_REV
+    files = sorted(root.glob("*.safetensors")) if root.is_dir() else []
+    seen = []
+    for f in files:
+        with safe_open(str(f), framework="pt", device="cpu") as fh:
+            for n in fh.keys():
+                if n.endswith("embed_tokens.weight") and "per_layer" not in n:
+                    seen.append((f.name, n))
+                    if list(fh.get_slice(n).get_shape()) == [ARCH.vocab, ARCH.backbone]:
+                        return fh.get_tensor(n).to(dev, BF16).contiguous(), {"tensor": n, "shard": f.name}
+    listing = sorted(p.name for p in root.iterdir())[:20] if root.is_dir() else "missing"
+    raise FileNotFoundError(f"target embedding not cached under {root} (files: {listing}; candidates: {seen})")
 
 
 # --------------------------------------------------------------------------------------------------- composition
@@ -332,6 +341,10 @@ def main() -> int:
     ap.add_argument("--quick", action="store_true", help="M=1, ctx 1024 & 8192, 8 eval sets, 20 iters")
     ap.add_argument("--budget-s", type=float, default=1500.0, help="skip remaining work past this wall time")
     ap.add_argument("--hang-s", type=float, default=180.0, help="watchdog per GPU sync")
+    ap.add_argument("--k-std", type=float, default=0.25, help="std of the synthetic target K pages (V: 1)")
+    ap.add_argument("--random-inputs", action="store_true",
+                    help="numerics on random (token, h_in); default: chained = the BF16 reference's own (token, bb)"
+                         " after one pass from random inputs, i.e. what passes 2..12 see")
     args = ap.parse_args()
     if args.quick:
         args.ms, args.eval_sets, args.iters = "1", min(args.eval_sets, 8), min(args.iters, 20)
@@ -426,7 +439,7 @@ def main() -> int:
             if over_budget(f"M{M} ctx{ctx}"):
                 continue
             lens = [max(1, ctx - 37 * r) for r in range(M)]
-            kv = REF.make_kv(ARCH, lens, device=dev)
+            kv = REF.make_kv(ARCH, lens, device=dev, k_std=args.k_std)
             seq = torch.tensor(lens, dtype=torch.int32, device=dev)
             pos = seq - 1
             fl_mk = MK.byte_floor(M, ctx, G=sms, kc=base_cfg.kc, tbs=tbs)
@@ -510,7 +523,7 @@ def main() -> int:
                 d0 = base_cfg.as_dict()
                 var_cfgs += [("timing", MK.MKConfig(**dict(d0, timing=True))),
                              ("barriers_only", MK.MKConfig(**dict(d0, work=False))),
-                             ("no_prefetch", MK.MKConfig(**dict(d0, prefetch=0)))]
+                             ("prefetch_kv", MK.MKConfig(**dict(d0, prefetch=1)))]
             var_cfgs += [(f"cfg{i}", c) for i, c in enumerate(extra)]
             for name, cfg in var_cfgs:
                 if over_budget(f"M{M} ctx{ctx} {name}"):
@@ -559,6 +572,19 @@ def main() -> int:
                 gg = torch.Generator(device=dev).manual_seed(1000 + M * 10 + ctx)
                 toks = torch.randint(0, ARCH.vocab - 4096, (E, M), device=dev, generator=gg)
                 hs = torch.randn(E, M, ARCH.backbone, device=dev, generator=gg).to(BF16)
+                # batched reference: E x M rows sharing the KV / block tables of the M requests
+                rows_kv = {}
+                for typ in ("sliding", "full"):
+                    k_, v_, bt = kv[typ]
+                    rows_kv[typ] = (k_, v_, bt.repeat(E, 1))
+                rseq, rpos = seq.repeat(E), pos.repeat(E)
+                if not args.random_inputs:
+                    warm = REF.draft_pass(w, toks.reshape(-1), hs.reshape(-1, ARCH.backbone), rpos, rseq, rows_kv,
+                                          rope, ARCH, head="bf16", normalizer=nrm)
+                    toks = warm["token"].reshape(E, M).contiguous()
+                    hs = warm["bb"].reshape(E, M, ARCH.backbone).contiguous()
+                    nrec["inputs"] = "chained"
+                    nrec["h_in_rms"] = float(hs.float().pow(2).mean().sqrt())
                 res = {k: [] for k in ("mk_dh", "mk_bb", "mk_tok", "c_dh", "c_bb", "c_tok")}
                 for e in range(E):
                     if mk is not None:
@@ -580,12 +606,6 @@ def main() -> int:
                     nrec["mk_flags"] = mk.flags()
                     mk.reset()
                 cat = {k: torch.cat(v, 0) for k, v in res.items() if v}
-                # batched reference: E x M rows sharing the KV / block tables of the M requests
-                rows_kv = {}
-                for typ in ("sliding", "full"):
-                    k_, v_, bt = kv[typ]
-                    rows_kv[typ] = (k_, v_, bt.repeat(E, 1))
-                rseq, rpos = seq.repeat(E), pos.repeat(E)
                 ftok, fh = toks.reshape(-1), hs.reshape(-1, ARCH.backbone)
                 rb = REF.draft_pass(w, ftok, fh, rpos, rseq, rows_kv, rope, ARCH, head="bf16", normalizer=nrm)
                 rq = REF.draft_pass(wq, ftok, fh, rpos, rseq, rows_kv, rope, ARCH, head="none", normalizer=nrm)
@@ -610,6 +630,29 @@ def main() -> int:
                     else:
                         twin = REF.head_patch_int4(cat["c_dh"], w["head"], w["head_q"], ARCH.suppress)
                     nrec[f"{label}_tok_vs_own_head_twin"] = float((cat[f"{pre}_tok"] == twin).float().mean())
+                # diagnostics: where FP8 drift enters (per layer), how sharp the attention is, which linears matter
+                nd = min(16, E * M)
+                kvd = {t: (rows_kv[t][0], rows_kv[t][1], rows_kv[t][2][:nd]) for t in ("sliding", "full")}
+                tb, tq = {}, {}
+                db = REF.draft_pass(w, ftok[:nd], fh[:nd], rpos[:nd], rseq[:nd], kvd, rope, ARCH, head="none",
+                                    normalizer=nrm, trace=tb)
+                REF.draft_pass(wq, ftok[:nd], fh[:nd], rpos[:nd], rseq[:nd], kvd, rope, ARCH, head="none",
+                               normalizer=nrm, trace=tq)
+                diag = {"kind": "numerics_diag", "M": M, "ctx": ctx, "rows": nd,
+                        "h_rms_per_layer": [round(float(x.float().pow(2).mean().sqrt()), 3) for x in tb["h"]],
+                        "refq_vs_refbf16_h_rel_fro_per_layer": [round(REF.errs(a, b)["rel_fro"], 4)
+                                                                for a, b in zip(tq["h"], tb["h"])],
+                        "attn_pmax_per_layer": [round(x, 3) for x in tb["attn_pmax"]], "fp8_only_in": {}}
+                for grp in ("pre", "post", "q", "o", "gu", "d"):
+                    wm = dict(w)
+                    if grp in ("pre", "post"):
+                        wm[grp] = wq[grp]
+                    else:
+                        wm["layers"] = [dict(lw, **{grp: lq[grp]}) for lw, lq in zip(w["layers"], wq["layers"])]
+                    dm = REF.draft_pass(wm, ftok[:nd], fh[:nd], rpos[:nd], rseq[:nd], kvd, rope, ARCH, head="none",
+                                        normalizer=nrm)
+                    diag["fp8_only_in"][grp] = round(REF.errs(dm["dh"], db["dh"])["rel_fro"], 4)
+                emit(diag)
                 if "mk_tok" in cat and "c_tok" in cat:
                     nrec["mk_tok_vs_comp"] = float((cat["mk_tok"] == cat["c_tok"]).float().mean())
                     nrec["mk_dh_vs_comp"] = REF.errs(cat["mk_dh"], cat["c_dh"])

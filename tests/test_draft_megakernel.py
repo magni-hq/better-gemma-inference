@@ -239,10 +239,10 @@ def test_plan_invariants(M, G):
     p = MK.plan_launch(M, G)
     ce = p["constexpr"]
     for name, g in p["gemv"].items():
-        n = {"pre": 1024, "q_s": 4096, "q_f": 8192, "o_s": 1024, "o_f": 1024, "gu": 8192, "d": 1024,
+        n = {"pre": 1024, "q_s": 4096, "q_f": 8192, "o_s": 1024, "o_f": 1024, "gu": 16384, "d": 1024,
              "post": 3840}[name]
         assert n % g["bn"] == 0 and g["nt"] * g["bn"] == n
-        assert (g["split"] - 1) * g["kbps"] < g["nkb"] <= g["split"] * g["kbps"]
+        assert g["split"] * g["kbps"] == g["nkb"]                          # uniform stream steps per item
         assert g["items"] == g["nt"] * g["split"] and g["rounds"] == -(-g["items"] // G)
         if name in ("q_s", "q_f", "gu", "post"):
             assert g["split"] == 1
@@ -255,9 +255,14 @@ def test_plan_invariants(M, G):
     assert 3840 % ce["BK"] == 0 and 1024 % ce["BK"] == 0
     sz = p["sizes"]
     assert sz["part"] >= max(ce["S_PRE"], ce["S_OS"], ce["S_OF"], ce["S_D"]) * M * 1024
-    assert sz["aacc"] >= M * 16 * max(p["nseg_s"] * 256, p["nseg_f"] * 512) and sz["acnt"] == 4 * M * 8
-    assert p["barriers"] == 21 and len(p["phases"]) == 22 and MK.NPH >= p["barriers"] + 2
-    assert ce["PF_NEXT_BYTES"] % 4096 == 0
+    assert sz["aacc"] >= M * 16 * max(p["nseg_s"] * 256, p["nseg_f"] * 512)
+    assert sz["acnt"] == 4 * ce["CT_LS"] and ce["CT_LS"] == M * 8 + 64
+    assert p["barriers"] == 9 and len(p["phases"]) == 22 and MK.NPH == 24
+    # dataflow counter granularity: gate_up tiles inside one down split chunk, q tiles inside one kv-head group,
+    # down chunks fit the 40 GUC slots, q-group / head counter slots fit (8 + 16 + 40 = 64 per layer)
+    ck = ce["KB_D"] * ce["BK"]
+    assert ck % ce["BN_GU"] == 0 and 8192 % ck == 0 and 8192 // ck <= 40
+    assert (2 * 256) % ce["BN_QS"] == 0 and (16 * 512) % ce["BN_QF"] == 0
 
 
 def test_plan_rejects_unsupported_rows_and_dot_allows_16():
@@ -268,15 +273,14 @@ def test_plan_rejects_unsupported_rows_and_dot_allows_16():
 
 
 def test_prefetch_granules():
-    """Every range the kernel prefetches with _pf_split / _pf_span is a 4 KiB multiple (16 B pieces x 256)."""
-    H, E, NQ, I = 1024, 3840, 16, 8192
-    for nbytes in (NQ * 256 * H, NQ * 512 * H, H * NQ * 256, H * NQ * 512, 2 * I * H, H * I, E * H,
-                   H * 2 * E + NQ * 256 * H, 128 * (H // 2), 16 * 8 * 2 * 256 * 2, 64 * 1 * 2 * 512 * 2):
+    """Every range the kernel prefetches with _pf_span is a 4 KiB multiple (16 B pieces x 256)."""
+    for nbytes in (16 * 8 * 2 * 256 * 2, 64 * 1 * 2 * 512 * 2):               # KV pages (the only prefetch left)
         assert nbytes % 4096 == 0, nbytes
 
 
 def test_mkconfig_parse():
     c = MK.MKConfig.parse("dot=1,kc=8,bns=16/32,prefetch=2,timing=0")
+    assert MK.MKConfig().prefetch == 0
     assert c.dot is True and c.kc == 8 and c.bns == (16, 32) and c.prefetch == 2 and c.timing is False
     with pytest.raises(ValueError):
         MK.MKConfig.parse("nope=1")
@@ -314,10 +318,11 @@ def test_kernel_signature_matches_plan_and_launch():
 
 
 def test_layer_helper_call_arity():
-    """_layer is called twice (sliding loop, full layer) with the same positional arity as its signature."""
+    """Every call of the kernel's helper functions passes exactly as many arguments as the helper declares."""
     tree = ast.parse((KDIR / "draft_megakernel.py").read_text(encoding="utf-8"))
     defs = {n.name: n for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
-    for helper in ("_layer", "_ph_attn", "_ph_head", "_ph_partial", "_ph_direct", "_ph_gu", "_gemv", "_grid_sync"):
+    for helper in ("_layer", "_ph_attn", "_ph_head", "_stream_gemv", "_gstep", "_kof", "_xuse", "_hstep",
+                   "_grid_sync", "_poll_geq"):
         n_params = len(defs[helper].args.args)
         calls = [c for c in ast.walk(tree) if isinstance(c, ast.Call) and isinstance(c.func, ast.Name)
                  and c.func.id == helper]
