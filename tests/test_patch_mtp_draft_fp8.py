@@ -218,6 +218,7 @@ def test_env_routes_load_through_runtime_after_weights(monkeypatch, value):
 
 
 def test_env_loads_this_file_as_runtime(monkeypatch):
+    pytest.importorskip("torch")  # the runtime needs torch; the selftest container has none
     monkeypatch.setenv(P.ENV, "1")
     ns = _patched_ns()
     other = type("EagleModel", (), {})()  # class guard: only Gemma4MTP is converted

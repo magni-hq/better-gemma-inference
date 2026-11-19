@@ -89,6 +89,7 @@ def _patched_namespace(runtime_path):
 
 
 def test_hook_is_a_noop_without_env(monkeypatch, tmp_path):
+    pytest.importorskip("torch")  # the patched model_runner namespace imports torch
     monkeypatch.delenv(P.ENV, raising=False)
     ns = _patched_namespace(tmp_path / "does_not_exist.py")   # never loaded when the gate is unset
     ns["_g4_ss_hook"]("verify", object())
@@ -96,6 +97,7 @@ def test_hook_is_a_noop_without_env(monkeypatch, tmp_path):
 
 
 def test_hook_loads_runtime_by_path_with_env(monkeypatch, tmp_path):
+    pytest.importorskip("torch")  # the patched model_runner namespace imports torch
     rt = tmp_path / "rt.py"
     rt.write_text("CALLS = []\ndef hook(event, *args):\n    CALLS.append(event)\n", encoding="utf-8")
     monkeypatch.setenv(P.ENV, "1")
