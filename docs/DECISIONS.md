@@ -1004,3 +1004,14 @@ would push one of them to s + 1: outputs unchanged, the second replacement start
 before (throughput unchanged), its TTFT ≈ halves, and only the delayed request's last token comes ≈ one prefill step
 later. It helps only because the client is closed-loop (arrivals follow completions); with independent arrivals it
 just delays the capped request. Not built; owner decision, and it would be disclosed as benchmark-specific if used.
+
+**D-102 (2026-11-19) `prefill_gemm_tune` rejected; numerics changes move acceptance by ±4 % on one seed.** Patch
+(subagent, `de7f988`): target prefill linears (M > 512) run through an opaque custom op; TunableOp tunes 60 buckets
+(M 640–8192) per weight shape during `profile_run` (≈ 110–125 s per server start; all 60 buckets passed the "share"
+check, each exact M reusing its bucket's algorithm without padding). Pair `v2-lead-pgt` vs `v2-lead-pfa4s` at 1K × 1
+(n = 3, gates clean): B/A 1.044 / 1.041 / 1.042, but **acceptance 7.41 vs 7.15** with an unchanged step (TPOT × AL
+24.2 vs 24.4 ms) and unchanged TTFT (mean 73.0–73.5 vs 71.6–73.0 ms; p90 ≈ 79 both). The throughput gain is a
+different greedy trajectory on the seed-0 random prompts (other GEMM algorithms flip near-ties in the prompt's
+prefill), not a faster engine; the hoped-for prefill speed-up did not show in TTFT. Not adopted. The 1K × 64 screen was
+aborted by Modal queue delay. Consequence for every screen that changes numerics: single-seed throughput ratios carry
+≈ ±4 % trajectory noise through acceptance; claims need held-out seeds (as D-096 did at 8K × 4: 1.40–1.46).
