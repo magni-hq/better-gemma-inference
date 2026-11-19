@@ -966,3 +966,14 @@ quantization makes 900 nearly as slow as 1024). With PyTorch TunableOp (cuBLAS +
 serving that is ≈ 4 ms per 1K prefill (1K × 1 TTFT ≈ 78 → 74 vs Backboard 70.6). TunableOp keys exact shapes and
 prompt lengths vary, so it needs M bucketing in the linear path; candidate, not yet built. Prefill-attention v4
 (global layers, K = V reuse) is being written.
+
+**D-098 (2026-11-19) 8K × 1 profile and prefill attention v4 (K ≠ V).** Torch profile of `v2-dw8h-c16d10` at 8K × 1
+(3 s, 101 steps, idle 1.7 %; one 525 ms prefill in the window): decode step ≈ 24.6 ms = target ≈ 17 ms (gate_up
+173 µs, down 80 µs, qkv 45 µs, o 27 µs per layer, all at the weight-read floor; LM head 1.38 ms) + 12 draft passes
+≈ 7.6 ms (W8A16 linears 0.17 ms, INT4 head 0.11 ms, attention ≈ 0.06 ms, ≈ 0.29 ms of small kernels per pass). Steady
+decode ≈ 6.64 / 24.6 ms ≈ 270 tok/s; with ≈ 525 ms of prefill per 1024-token request ≈ 230 tok/s, as measured.
+Backboard's 264.4 implies ≈ 300 tok/s of steady decode (if their 8K prefill ≈ 480 ms): a ≈ 0.42 ms draft pass or higher
+acceptance, plus a ≈ 9 % faster prefill. Prefill attention v4 (subagent, `a0b7463`): the brief's assumption that the
+global layers' K and V are identical is wrong — `attention_k_eq_v` shares the projection only; the cache holds
+K = RoPE(k_norm(x·Wk)) and V = v_norm(x·Wk) — so v4 streams K and V chunks through one shared-memory ring
+(64-row Q tiles, chunked fp32 output accumulators, heaviest-first order). Quick bench running.
