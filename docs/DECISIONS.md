@@ -1131,3 +1131,12 @@ nodes) **1.000 / 1.000**, acceptance 7.81, sibling 26 %, step ≈ 25.6 ms. Token
 step of gaps before the target forward (after a device-to-device copy, between small elementwise kernels, pageable
 host-to-device copies) from the tree hooks' host work. Fixes (device-side metadata, pinned buffers, fewer splits /
 fused merge) are expected to move the 48-node tree from 0.97× to ≈ +5 %; side chains follow.
+
+**D-115 (2026-11-19) Tree overhead fixes: the 48-node leaf tree is now 1.017× the chain.** `ea8f37c` (subagent): merge
+kernel folded into the last split (atomic counter, graph-safe), split defaults global 8 / sliding 4, tree rows via one
+pinned non-blocking copy and none in steady state. Measured from a clean worktree at `ea8f37c`: pair `v2-lead-tree1` vs
+`v2-lead-pfa4s` at 1K × 1 (n = 2) **1.017 / 1.017** (was 0.973), acceptance 7.72; gate 8/8 probes, 7 of 8 divergences,
+all near-ties (identical prefix 0.53). Profile: GPU idle back to 1.3 %; target GPU 19.1 ms per step (49 tokens); tree
+attention 37.8 µs × 48 ≈ 1.8 ms per step vs ≈ 0.9 ms for the chain kernel — split tuning next. Side chains (`3983ad2`,
+`G4_TREE_SIDE`: rank-2 sibling + top-1 side chain of length L at every depth, cut at depth 12 → 54 nodes for L = 3,
+45 for L = 2; 4 draft rows per pass at c = 1) are screened next.
