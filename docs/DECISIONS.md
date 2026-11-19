@@ -953,4 +953,4 @@ Geometric-mean throughput 0.919 of Backboard's revised engine (v1: ≈ 0.85 of i
 Backboard's 2026-11-09 numbers the lead is ahead on throughput at all 8 workloads (1.04–1.42×). p90 TTFT trails at all 8;
 at c ≥ 4 it is dominated by same-step collisions (D-080, D-084, D-091), and at 8K × 4 our runs alternate between one and
 two collisions (≈ 665 / ≈ 1 040 ms) where the article recipe has zero or one (725–822 ms) despite a slower single
-prefill (≈ 720 vs ≈ 600 ms). Total spend ≈ $160.
+prefill (≈ 720 vs ≈ 600 ms).
