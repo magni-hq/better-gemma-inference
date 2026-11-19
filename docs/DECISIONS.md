@@ -954,3 +954,15 @@ Backboard's 2026-11-09 numbers the lead is ahead on throughput at all 8 workload
 at c ≥ 4 it is dominated by same-step collisions (D-080, D-084, D-091), and at 8K × 4 our runs alternate between one and
 two collisions (≈ 665 / ≈ 1 040 ms) where the article recipe has zero or one (725–822 ms) despite a slower single
 prefill (≈ 720 vs ≈ 600 ms).
+
+**D-097 (2026-11-19) TTFT anatomy at c = 1 and a GEMM-algorithm lever.** Server histograms (confirmation, 8K × 1):
+client mean TTFT 521 ms vs server TTFT 515 / engine prefill 508 ms — host overhead is now ≈ 6–13 ms; p90 546 ms comes
+from the longest random prompts (range ratio 0.8). vLLM's Model Runner V2 starts the sampled-token D2H copy before the
+drafter (`model_runner.py` 2246–2255, propose at 2308), so drafting is not on the first-token path. 8K TTFT parity
+therefore needs ≈ 8 % less prefill compute. GEMM bench at prefill sizes (`gemm_bench --m=…`): linears per forward
+54.3 / 62.0 / 63.0 / 63.9 / 458 ms at M = 820 / 900 / 960 / 1024 / 8192 (300–400 TFLOPS vs 427–434 measured peak; tile
+quantization makes 900 nearly as slow as 1024). With PyTorch TunableOp (cuBLAS + cuBLASLt algorithm search, `--tunable`):
+52.0 / 58.7 / 59.1 / 59.7 / 451 ms (−4 to −7 % at 1K, −1.5 % at 8K; mostly `mlp.gate_up`; different GPU per run). In
+serving that is ≈ 4 ms per 1K prefill (1K × 1 TTFT ≈ 78 → 74 vs Backboard 70.6). TunableOp keys exact shapes and
+prompt lengths vary, so it needs M bucketing in the linear path; candidate, not yet built. Prefill-attention v4
+(global layers, K = V reuse) is being written.
