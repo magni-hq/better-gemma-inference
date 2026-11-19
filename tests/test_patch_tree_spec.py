@@ -548,3 +548,20 @@ def test_auto_splits():
     assert P.auto_splits(2, 1, 49, 16, 512, g, 188) == 8
     assert P.auto_splits(2, 8, 49, 2, 256, s, 188) == 8
     assert P.auto_splits(64, 8, 49, 2, 256, s, 188) == 1
+
+
+def test_layer_shapes_from_attention_impls():
+    """bind() reads head counts / head dims from the attention layers (Gemma 4's HF config raises on global reads)."""
+    def lay(kvh, hd, sw, shared=None):
+        impl = types.SimpleNamespace(num_kv_heads=kvh, head_size=hd, num_heads=16, sliding_window=sw)
+        return types.SimpleNamespace(impl=impl, kv_sharing_target_layer_name=shared)
+    ctx = {"l0": lay(8, 256, (1023, 0)), "l5": lay(1, 512, (-1, -1)), "l6": lay(8, 256, (1023, 0)),
+           "draft": lay(4, 128, (-1, -1), shared="l5"), "other": types.SimpleNamespace()}
+    shapes, h = P.layer_shapes(ctx)
+    assert shapes == {"global": (1, 512, 16), "sliding": (8, 256, 16)} and h == 16
+    assert P.layer_shapes({"x": lay(1, 512, None)})[0]["global"] == (1, 512, 16)
+    assert P.layer_shapes({})[0] == P.GEMMA4_SHAPES
+    with pytest.raises(RuntimeError):
+        P.layer_shapes({"a": lay(8, 256, (1023, 0)), "b": lay(4, 256, (1023, 0))})
+    src = (PATCH_DIR / "tree_spec.py").read_text(encoding="utf-8")
+    assert "hf_text_config" not in src and "hf_config" not in src

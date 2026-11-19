@@ -625,6 +625,30 @@ VARIANTS = {  # name -> (block_m, block_n, block_d, block_dv, warps, stages); = 
 MAX_SPLITS = 16
 
 
+GEMMA4_SHAPES = {"global": (1, 512, 16), "sliding": (8, 256, 16)}  # (KV heads, head_dim, q heads) fallback
+
+
+def layer_shapes(forward_context) -> tuple[dict, int]:
+    """{"global"|"sliding": (num_kv_heads, head_dim, num_q_heads)} from the target's attention layers (their impls),
+    skipping KV-shared (draft) layers; layer types missing from the context fall back to Gemma 4's shapes."""
+    found: dict = {}
+    for layer in (forward_context or {}).values():
+        impl = getattr(layer, "impl", None)
+        if impl is None or getattr(layer, "kv_sharing_target_layer_name", None):
+            continue
+        try:
+            kvh, hd, hq = int(impl.num_kv_heads), int(impl.head_size), int(impl.num_heads)
+        except (AttributeError, TypeError, ValueError):
+            continue
+        sw = getattr(impl, "sliding_window", None)
+        kind = "sliding" if sw is not None and sw[0] is not None and sw[0] >= 0 else "global"
+        prev = found.setdefault(kind, (kvh, hd, hq))
+        if prev != (kvh, hd, hq):
+            raise RuntimeError(f"{NAME}: {kind} attention layers with different shapes: {prev} vs {(kvh, hd, hq)}")
+    shapes = {k: found.get(k, v) for k, v in GEMMA4_SHAPES.items()}
+    return shapes, shapes["global"][2]
+
+
 def rows_padded(max_nodes: int, group: int, block_m: int) -> int:
     return _cdiv(max_nodes * group, block_m) * block_m
 
@@ -800,16 +824,14 @@ class TreeRuntime:
         self.slot_kind = np.zeros(int(runner.max_num_reqs), dtype=np.int8)
         self.slot_n = np.zeros(int(runner.max_num_reqs), dtype=np.int32)
         self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
-        # Gemma 4 target attention shapes (global: 512 x 1 KV head, sliding: 256 x 8), from the HF text config.
-        tc = runner.model_config.hf_text_config
-        H = int(getattr(tc, "num_attention_heads", 16))
-        self.shapes = {"global": (int(getattr(tc, "num_global_key_value_heads", 1) or 1),
-                                  int(getattr(tc, "global_head_dim", 512) or 512)),
-                       "sliding": (int(getattr(tc, "num_key_value_heads", 8)), int(getattr(tc, "head_dim", 256)))}
+        # Target attention shapes per layer type, read from the attention layers themselves (Gemma 4's HF config
+        # makes head counts / head dims per-layer attributes; global config reads raise in transformers 5.x).
+        self.shapes, H = layer_shapes(runner.compilation_config.static_forward_context)
         nmax = max(self.cfg.budgets) + 1
         self.ws = {}
-        for kind, (kvh, hd) in self.shapes.items():
+        for kind, (kvh, hd, _) in self.shapes.items():
             var = self._variant(kind)
+            H = self.shapes[kind][2]
             # the largest split count any tree batch size 1..max_tree_reqs bakes (graphs per batch size)
             s = max(self._splits(kind, r, n, H // kvh, kvh, hd, var, capacity_check=False)
                     for r in range(1, self.max_tree_reqs + 1) for n in range(2, nmax + 1))
