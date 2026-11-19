@@ -23,7 +23,8 @@ all G heads; row blocks of the same (request, KV head, split) are adjacent in th
   * tree part: keys ctx + [0, T) with the ancestor-bitmask mask (a few BLOCK_N tiles; T <= 128).
   * DIRECT mode (num_splits == 1): one program does context + tree and writes the normalised output (no merge).
     SPLIT mode: splits 0..S-1 do context ranges, split S does the tree keys; each writes unnormalised (acc, m, l)
-    partials and `_tree_attn_merge` combines them with a log-sum-exp reduction (empty splits: m = -inf, l = 0).
+    partials and bumps an atomic counter; the last split to arrive merges them with a log-sum-exp reduction
+    and resets the counter (one launch; empty splits: m = -inf, l = 0).
   * dv split (BLOCK_DV < head_dim): NUM_DV_BLOCKS programs share a row block and each recomputes S = Q K^T over the
     full head dim (only for register-bound shapes; doubles QK work).
 CUDA-graph safety: the grid depends only on (R, max_nodes, variant, num_splits); programs whose row block lies past
@@ -87,7 +88,7 @@ if triton is not None:
     @triton.jit(do_not_specialize=["num_splits", "min_per"])
     def _tree_attn_partial(
         Q, K, V, BlockTable, SeqLens, CuQ, Depth, Anc,
-        Out, PartAcc, PartM, PartL,
+        Out, PartAcc, PartM, PartL, Counter,
         scale, num_splits, min_per,
         stride_qt, stride_qh,
         stride_kb, stride_ks, stride_kh,
@@ -228,57 +229,38 @@ if triton is not None:
             o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_dv[None, :]
             tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=row_ok[:, None])
         else:
-            pa = PartAcc + bh.to(tl.int64) * stride_pa_bh + split * stride_pa_s
+            pa = PartAcc + bh.to(tl.int64) * stride_pa_bh
+            pa_rows = offs_m[:, None] * stride_pa_r + offs_dv[None, :]
             # rows of an empty split (l == 0) skip the acc store; the merge skips their acc load
-            tl.store(pa + offs_m[:, None] * stride_pa_r + offs_dv[None, :], acc,
-                     mask=(row_ok & (l_i > 0.0))[:, None])
-            pm = bh.to(tl.int64) * stride_pm_bh + split * stride_pm_s + offs_m
-            ml_mask = row_ok & (dvb == 0)
-            tl.store(PartM + pm, m_i, mask=ml_mask)
-            tl.store(PartL + pm, l_i, mask=ml_mask)
-
-    @triton.jit(do_not_specialize=["num_parts"])
-    def _tree_attn_merge(
-        PartAcc, PartM, PartL, Out, CuQ,
-        num_parts,
-        stride_pa_bh, stride_pa_s, stride_pa_r,
-        stride_pm_bh, stride_pm_s,
-        stride_ot, stride_oh,
-        KVH: tl.constexpr, G: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_DR: tl.constexpr,
-    ):
-        bh = tl.program_id(0)
-        rb = tl.program_id(1)
-        db = tl.program_id(2)
-        r = bh // KVH
-        kvh = bh % KVH
-        q_start = tl.load(CuQ + r)
-        rows = (tl.load(CuQ + r + 1) - q_start) * G
-        if rb * BLOCK_R >= rows:
-            return
-        offs_r = rb * BLOCK_R + tl.arange(0, BLOCK_R)
-        r_ok = offs_r < rows
-        offs_d = db * BLOCK_DR + tl.arange(0, BLOCK_DR)
-        pm_base = PartM + bh.to(tl.int64) * stride_pm_bh + offs_r
-        pl_base = PartL + bh.to(tl.int64) * stride_pm_bh + offs_r
-        pa_base = PartAcc + bh.to(tl.int64) * stride_pa_bh + offs_r[:, None] * stride_pa_r + offs_d[None, :]
-        m_max = tl.full([BLOCK_R], float("-inf"), dtype=tl.float32)
-        for s in range(0, num_parts):
-            m_max = tl.maximum(m_max, tl.load(pm_base + s * stride_pm_s, mask=r_ok, other=float("-inf")))
-        m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
-        l_tot = tl.zeros([BLOCK_R], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_R, BLOCK_DR], dtype=tl.float32)
-        for s in range(0, num_parts):
-            m_s = tl.load(pm_base + s * stride_pm_s, mask=r_ok, other=float("-inf"))
-            l_s = tl.load(pl_base + s * stride_pm_s, mask=r_ok, other=0.0)
-            w = tl.exp2((m_s - m_safe) * 1.4426950408889634)
-            l_tot += l_s * w
-            acc += tl.load(pa_base + s * stride_pa_s, mask=(r_ok & (l_s > 0.0))[:, None], other=0.0) * w[:, None]
-        o = acc / tl.where(l_tot > 0.0, l_tot, 1.0)[:, None]
-        node = tl.where(r_ok, offs_r // G, 0)
-        g = offs_r % G
-        tok = (q_start + node).to(tl.int64)
-        o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_d[None, :]
-        tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=r_ok[:, None])
+            tl.store(pa + split * stride_pa_s + pa_rows, acc, mask=(row_ok & (l_i > 0.0))[:, None])
+            pm = PartM + bh.to(tl.int64) * stride_pm_bh + offs_m
+            pl = PartL + bh.to(tl.int64) * stride_pm_bh + offs_m
+            tl.store(pm + split * stride_pm_s, m_i, mask=row_ok)  # every dv block stores the same m / l
+            tl.store(pl + split * stride_pm_s, l_i, mask=row_ok)
+            # The last split of this (request, KV head, row block, dv block) to arrive merges all partials (no
+            # merge launch). acq_rel: the other splits store their partials before their increment, which
+            # happens-before this program's loads. The merger resets the counter (CUDA-graph replay safe).
+            n_parts = num_splits + 1
+            cidx = bh * tl.num_programs(0) + pid0
+            prev = tl.atomic_add(Counter + cidx, 1, sem="acq_rel")
+            if prev == n_parts - 1:
+                m_max = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+                for sp in range(0, n_parts):
+                    m_max = tl.maximum(m_max, tl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf")))
+                m_ref = tl.where(m_max == float("-inf"), 0.0, m_max)
+                l_tot = tl.zeros([BLOCK_M], dtype=tl.float32)
+                o = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)
+                for sp in range(0, n_parts):
+                    m_s = tl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf"))
+                    l_s = tl.load(pl + sp * stride_pm_s, mask=row_ok, other=0.0)
+                    w = tl.exp2((m_s - m_ref) * 1.4426950408889634)
+                    l_tot += l_s * w
+                    o += tl.load(pa + sp * stride_pa_s + pa_rows, mask=(row_ok & (l_s > 0.0))[:, None],
+                                 other=0.0) * w[:, None]
+                o = o / tl.where(l_tot > 0.0, l_tot, 1.0)[:, None]
+                o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_dv[None, :]
+                tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=row_ok[:, None])
+                tl.atomic_xchg(Counter + cidx, 0)
 
 
 # ----------------------------------------------------------------------------------------------- host side
@@ -308,14 +290,18 @@ def choose_num_splits(num_reqs: int, num_kv_heads: int, ctx_span: int, max_nodes
 
 def alloc_workspace(num_reqs: int, num_kv_heads: int, num_splits: int, max_nodes: int, group: int, head_dim: int,
                     v: Variant, device):
-    """(part_acc [R*KVH, S+1, rows_pad, D], part_m / part_l [R*KVH, S+1, rows_pad]) fp32; None for DIRECT."""
+    """(part_acc [R*KVH, S+1, rows_pad, D], part_m / part_l [R*KVH, S+1, rows_pad] fp32, counters int32 zeros
+    [R*KVH * row blocks * dv blocks]); None for DIRECT. The counters must start at zero; the kernel leaves them at
+    zero, so one workspace serves any number of launches / graph replays (one launch at a time)."""
     if num_splits <= 1:
         return None
     rp = rows_padded(max_nodes, group, v)
     bh = num_reqs * num_kv_heads
+    n_prog0 = cdiv(max_nodes * group, v.block_m) * (head_dim // v.block_dv)
     return (torch.empty((bh, num_splits + 1, rp, head_dim), dtype=torch.float32, device=device),
             torch.empty((bh, num_splits + 1, rp), dtype=torch.float32, device=device),
-            torch.empty((bh, num_splits + 1, rp), dtype=torch.float32, device=device))
+            torch.empty((bh, num_splits + 1, rp), dtype=torch.float32, device=device),
+            torch.zeros(bh * n_prog0, dtype=torch.int32, device=device))
 
 
 def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale: float,
@@ -326,7 +312,8 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     anc [rows, MASK_WORDS] int32; out [rows, H, D]. max_nodes >= every T_r (static per CUDA graph).
     Requires window == 0 or window > max_nodes (tree keys always inside the window). min_split_tokens: SPLIT mode
     uses at least this many context tokens per split (computed on the device from each request's context), so a
-    fixed, CUDA-graph-baked num_splits degrades to fewer active splits on short contexts."""
+    fixed, CUDA-graph-baked num_splits degrades to fewer active splits on short contexts. One launch in both modes
+    (SPLIT merges in the last-arriving split program)."""
     rows_total, num_heads, head_dim = q.shape
     num_reqs = block_table.shape[0]
     block_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
@@ -339,20 +326,19 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     n_mb = cdiv(max_nodes * group, variant.block_m)
     direct = num_splits <= 1
     if direct:
-        dummy = out
-        pa = pm = pl = dummy
-        spa = (0, 0, 0)
-        spm = (0, 0)
+        pa = pm = pl = cnt = out
+        spa, spm = (0, 0, 0), (0, 0)
     else:
         assert workspace is not None, "SPLIT mode needs alloc_workspace(...)"
-        pa, pm, pl = workspace
+        pa, pm, pl, cnt = workspace
         assert pa.shape[1] >= num_splits + 1 and pa.shape[2] >= n_mb * variant.block_m
+        assert pa.shape[0] >= num_reqs * num_kv_heads and cnt.numel() >= num_reqs * num_kv_heads * n_mb * n_dv
         spa = (pa.stride(0), pa.stride(1), pa.stride(2))
         spm = (pm.stride(0), pm.stride(1))
     grid = (n_mb * n_dv, 1 if direct else num_splits + 1, num_reqs * num_kv_heads)
     _tree_attn_partial[grid](
         q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc,
-        out, pa, pm, pl,
+        out, pa, pm, pl, cnt,
         float(scale), int(num_splits), int(min_split_tokens),
         q.stride(0), q.stride(1),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
@@ -367,18 +353,6 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
         NUM_DV_BLOCKS=n_dv, Q_IN_REGS=variant.block_d == head_dim,
         num_warps=variant.num_warps, num_stages=variant.num_stages,
     )
-    if not direct:
-        block_r, block_dr = 16, min(128, head_dim)
-        grid_r = (num_reqs * num_kv_heads, cdiv(max_nodes * group, block_r), head_dim // block_dr)
-        _tree_attn_merge[grid_r](
-            pa, pm, pl, out, cu_q,
-            int(num_splits) + 1,
-            spa[0], spa[1], spa[2],
-            spm[0], spm[1],
-            out.stride(0), out.stride(1),
-            KVH=num_kv_heads, G=group, BLOCK_R=block_r, BLOCK_DR=block_dr,
-            num_warps=4,
-        )
     return out
 
 

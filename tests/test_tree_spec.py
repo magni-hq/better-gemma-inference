@@ -428,7 +428,7 @@ def _launches(tree, name):
 
 
 @pytest.mark.parametrize("fname,kernels", [
-    ("tree_verify_attn.py", ["_tree_attn_partial", "_tree_attn_merge"]),
+    ("tree_verify_attn.py", ["_tree_attn_partial"]),
     ("tree_kv_compact.py", ["_tree_kv_compact"]),
 ])
 def test_triton_launches_pass_exactly_the_kernel_parameters(fname, kernels):

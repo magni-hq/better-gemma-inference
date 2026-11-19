@@ -64,6 +64,9 @@ def parse_args(argv):
     p.add_argument("--nodes", type=ints, default=[13, 32, 64, 96])
     p.add_argument("--variants", default="", help="comma list of tree variants (default: all for the layer)")
     p.add_argument("--no-split-sweep", action="store_true", help="time only the rule's split count")
+    p.add_argument("--splits", type=ints, default=[], help="explicit split counts to time (overrides the rule sweep)")
+    p.add_argument("--min-split-tokens", type=int, default=128,
+                   help="device-side minimum context tokens per split (the engine's G4_TREE_MIN_SPLIT_TOKENS)")
     p.add_argument("--block-size-global", type=int, default=64)
     p.add_argument("--block-size-sliding", type=int, default=16)
     p.add_argument("--cold-mb", type=int, default=512)
@@ -174,12 +177,12 @@ def make_vllm_call(ua, q, kc, vc, bt, out, cu, sl, max_k, q_len, window, kd, scr
     return f
 
 
-def make_tree_call(q, pool, inst, bt, out, scale, window, max_nodes, ns, v, ws):
+def make_tree_call(q, pool, inst, bt, out, scale, window, max_nodes, ns, v, ws, min_split=0):
     kc, vc, table = pool.k, pool.v, pool.bt[inst]
 
     def f():
         TV.tree_verify_attention(q, kc, vc, table, bt["seq_lens"], bt["cu_q"], bt["depth"], bt["anc"], out, scale,
-                                 window, max_nodes, ns, v, ws)
+                                 window, max_nodes, ns, v, ws, min_split)
     return f
 
 
@@ -197,18 +200,28 @@ def numerics(ua, layer, args, dev, sms):
                                       bt["anc"], SCALE, W)
     rows = []
     for v in variants_for(layer, args):
-        for ns in (1, 3):
+        for ns in (1, 3, 8):
             row = {"check": "numerics", "layer": layer, "impl": f"tree:{v.name}", "splits": ns}
             try:
                 out = torch.full_like(q, float("nan"))
                 ws = TV.alloc_workspace(3, KVH, ns, 96, H // KVH, D, v, dev)
                 TV.tree_verify_attention(q, pool.k, pool.v, pool.bt[0], bt["seq_lens"], bt["cu_q"], bt["depth"],
-                                         bt["anc"], out, SCALE, W, 96, ns, v, ws)
+                                         bt["anc"], out, SCALE, W, 96, ns, v, ws, args.min_split_tokens if ns > 3
+                                         else 0)
                 torch.cuda.synchronize()
+                if ws is not None:  # SPLIT: the counters must be back at zero, so a second launch is exact too
+                    row["counters_reset"] = bool((ws[3] == 0).all())
+                    out2 = torch.full_like(q, float("nan"))
+                    TV.tree_verify_attention(q, pool.k, pool.v, pool.bt[0], bt["seq_lens"], bt["cu_q"], bt["depth"],
+                                             bt["anc"], out2, SCALE, W, 96, ns, v, ws,
+                                             args.min_split_tokens if ns > 3 else 0)
+                    torch.cuda.synchronize()
+                    row["repeat_max_abs_diff"] = float((out2.float() - out.float()).abs().nan_to_num(nan=1e9).max())
                 err = (out.float() - ref).abs()
                 row["max_abs_vs_ref"] = float(err.nan_to_num(nan=1e9).max())
                 row["nan_rows"] = int(torch.isnan(out).any(dim=(1, 2)).sum())
-                row["ok"] = row["max_abs_vs_ref"] < TOL and row["nan_rows"] == 0
+                row["ok"] = (row["max_abs_vs_ref"] < TOL and row["nan_rows"] == 0
+                             and row.get("counters_reset", True) and row.get("repeat_max_abs_diff", 0.0) < TOL)
             except Exception as e:  # noqa: BLE001
                 row["error"] = repr(e)[:400]
             rows.append(row)
@@ -285,14 +298,19 @@ def run_case(ua, layer, ctx, R, n, args, dev, sms, copy_gbs):
         row = {**base, "impl": f"tree:{v.name}"}
         try:
             n0 = TV.choose_num_splits(R, KVH, span, n, G, D, v, target)
-            cands = [n0] if args.no_split_sweep else sorted({max(1, n0 // 2), n0, 2 * n0} | ({1} if n0 > 1 else set()))
+            if args.splits:
+                cands = sorted(set(args.splits))
+            else:
+                cands = [n0] if args.no_split_sweep else sorted({max(1, n0 // 2), n0, 2 * n0} | ({1} if n0 > 1 else set()))
             tried = {}
             for ns in cands:
                 ws = TV.alloc_workspace(R, KVH, ns, n, G, D, v, dev)
-                calls = [make_tree_call(q, pool, i % sets, bt, out, SCALE, W, n, ns, v, ws) for i in range(n_cold)]
+                calls = [make_tree_call(q, pool, i % sets, bt, out, SCALE, W, n, ns, v, ws, args.min_split_tokens)
+                         for i in range(n_cold)]
                 tried[ns] = (time_calls(calls), ws)
             best = min(tried, key=lambda k: tried[k][0][0])
-            hot = time_calls([make_tree_call(q, pool, 0, bt, out, SCALE, W, n, best, v, tried[best][1])] * 16)
+            hot = time_calls([make_tree_call(q, pool, 0, bt, out, SCALE, W, n, best, v, tried[best][1],
+                                             args.min_split_tokens)] * 16)
             row.update({"splits": best, "splits_rule": n0,
                         "splits_cold_us": {str(k): round(t[0][0], 3) for k, t in tried.items()}})
             finish(row, hot, tried[best][0])

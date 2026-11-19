@@ -272,7 +272,7 @@ def test_tree_configs_are_lead_plus_tree(name, n, k):
 # ------------------------------------------------------------------------------------------------ config / shapes
 def test_tree_config_validation():
     c = P.TreeConfig({P.ENV: "24, 48", "G4_TREE_SPLITS_GLOBAL": "4"})
-    assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "auto"}
+    assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "4"}
     assert c.min_split_tokens == 128 and c.log_every == 200
     for bad in ("", "12", "50", "108", "x"):
         with pytest.raises(ValueError):
@@ -326,6 +326,9 @@ def _runtime(budget="24"):
     rt.slot_n = np.zeros(mr, dtype=np.int32)
     rt.width = 25
     rt.max_tree_reqs = 2
+    rt.stage_host = torch.zeros((mt, 7), dtype=torch.int32)
+    rt.stage_dev = torch.zeros((mt, 7), dtype=torch.int32)
+    rt.rows_key = None
     rt.bound = True
     return rt
 
@@ -355,6 +358,12 @@ def test_inputs_routing_rows_and_positions():
     assert torch.equal(runner.input_buffers.positions[:25], pos0[:25] - shift)
     assert torch.equal(runner.input_buffers.positions[25:], pos0[25:])  # chain + prefill rows untouched
     assert rt.max_path == 13
+    # steady state: same shapes -> no restaging, the position shift still applies to fresh positions
+    rt.depth_b[0] = 99  # sentinel: must survive (cache hit means no copy)
+    runner.input_buffers = _Buf(128)
+    rt.inputs(runner, _batch([24, 12], [3, 5], extra_q=[30]))
+    assert rt.depth_b[0].item() == 99 and torch.equal(runner.input_buffers.positions[:25], pos0[:25] - shift)
+    rt.depth_b[0] = 0
     # budget count without tree slot (graph consistency): routed, upstream sampler
     rt.slot_kind[:] = 0
     rt.inputs(runner, _batch([24], [1]))
@@ -512,7 +521,6 @@ def _fn_src(path, name):
 
 
 @pytest.mark.parametrize("name,src", [("_tree_attn_partial", "tree_verify_attn.py"),
-                                      ("_tree_attn_merge", "tree_verify_attn.py"),
                                       ("_tree_kv_compact", "tree_kv_compact.py")])
 def test_runtime_kernels_are_verbatim_copies(name, src):
     assert _fn_src(PATCH_DIR / "tree_spec.py", name) == _fn_src(KDIR / src, name)
@@ -529,7 +537,8 @@ def test_runtime_launches_pass_exactly_the_kernel_parameters():
             kw = [x.arg for x in node.keywords if x.arg not in ("num_warps", "num_stages")]
             assert len(node.args) + len(kw) == len(params[k]) and params[k][len(node.args):] == kw, k
             seen.add(k)
-    assert seen == {"_tree_attn_partial", "_tree_attn_merge", "_tree_kv_compact", "_tree_accept"}
+    assert seen == {"_tree_attn_partial", "_tree_kv_compact", "_tree_accept"}
+    assert "_tree_attn_merge" not in params  # merge fused into the partial kernel (last-arriving split)
 
 
 def test_runtime_variant_table_matches_kernel_lab():
@@ -544,10 +553,12 @@ def test_auto_splits():
     g = P.VARIANTS["g_m32_n32_d512"]
     s = P.VARIANTS["s_m32_n32_d256"]
     assert P.auto_splits(1, 1, 13, 16, 512, g, 188) == 16          # chain-sized: many splits (device min_per trims)
-    assert P.auto_splits(1, 1, 49, 16, 512, g, 188) == 16
-    assert P.auto_splits(2, 1, 49, 16, 512, g, 188) == 8
-    assert P.auto_splits(2, 8, 49, 2, 256, s, 188) == 8
+    assert P.auto_splits(1, 1, 49, 16, 512, g, 188) == 8
+    assert P.auto_splits(2, 1, 49, 16, 512, g, 188) == 4
+    assert P.auto_splits(2, 8, 49, 2, 256, s, 188) == 4
     assert P.auto_splits(64, 8, 49, 2, 256, s, 188) == 1
+    c = P.TreeConfig({P.ENV: "48"})
+    assert c.splits == {"global": "8", "sliding": "4"} and P.TreeConfig({P.ENV: "48", "G4_TREE_SPLITS_GLOBAL": "auto"}).splits["global"] == "auto"
 
 
 def test_layer_shapes_from_attention_impls():

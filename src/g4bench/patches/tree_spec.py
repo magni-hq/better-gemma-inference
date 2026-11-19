@@ -222,8 +222,8 @@ class TreeConfig:
             self.k[n] = n // self.depth
         self.variant = {"global": env.get("G4_TREE_ATTN_GLOBAL", "").strip() or "g_m32_n32_d512",
                         "sliding": env.get("G4_TREE_ATTN_SLIDING", "").strip() or "s_m32_n32_d256"}
-        self.splits = {"global": env.get("G4_TREE_SPLITS_GLOBAL", "").strip() or "auto",
-                       "sliding": env.get("G4_TREE_SPLITS_SLIDING", "").strip() or "auto"}
+        self.splits = {"global": env.get("G4_TREE_SPLITS_GLOBAL", "").strip() or DEFAULT_SPLITS["global"],
+                       "sliding": env.get("G4_TREE_SPLITS_SLIDING", "").strip() or DEFAULT_SPLITS["sliding"]}
         for kind, v in self.splits.items():
             if v != "auto" and int(v) < 1:
                 raise ValueError(f"G4_TREE_SPLITS_{kind.upper()} must be 'auto' or >= 1")
@@ -342,7 +342,7 @@ if triton is not None:
     @triton.jit(do_not_specialize=["num_splits", "min_per"])
     def _tree_attn_partial(
         Q, K, V, BlockTable, SeqLens, CuQ, Depth, Anc,
-        Out, PartAcc, PartM, PartL,
+        Out, PartAcc, PartM, PartL, Counter,
         scale, num_splits, min_per,
         stride_qt, stride_qh,
         stride_kb, stride_ks, stride_kh,
@@ -483,58 +483,38 @@ if triton is not None:
             o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_dv[None, :]
             tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=row_ok[:, None])
         else:
-            pa = PartAcc + bh.to(tl.int64) * stride_pa_bh + split * stride_pa_s
+            pa = PartAcc + bh.to(tl.int64) * stride_pa_bh
+            pa_rows = offs_m[:, None] * stride_pa_r + offs_dv[None, :]
             # rows of an empty split (l == 0) skip the acc store; the merge skips their acc load
-            tl.store(pa + offs_m[:, None] * stride_pa_r + offs_dv[None, :], acc,
-                     mask=(row_ok & (l_i > 0.0))[:, None])
-            pm = bh.to(tl.int64) * stride_pm_bh + split * stride_pm_s + offs_m
-            ml_mask = row_ok & (dvb == 0)
-            tl.store(PartM + pm, m_i, mask=ml_mask)
-            tl.store(PartL + pm, l_i, mask=ml_mask)
-
-    # ---- verbatim copy of kernels/tree_verify_attn.py::_tree_attn_merge ----
-    @triton.jit(do_not_specialize=["num_parts"])
-    def _tree_attn_merge(
-        PartAcc, PartM, PartL, Out, CuQ,
-        num_parts,
-        stride_pa_bh, stride_pa_s, stride_pa_r,
-        stride_pm_bh, stride_pm_s,
-        stride_ot, stride_oh,
-        KVH: tl.constexpr, G: tl.constexpr, BLOCK_R: tl.constexpr, BLOCK_DR: tl.constexpr,
-    ):
-        bh = tl.program_id(0)
-        rb = tl.program_id(1)
-        db = tl.program_id(2)
-        r = bh // KVH
-        kvh = bh % KVH
-        q_start = tl.load(CuQ + r)
-        rows = (tl.load(CuQ + r + 1) - q_start) * G
-        if rb * BLOCK_R >= rows:
-            return
-        offs_r = rb * BLOCK_R + tl.arange(0, BLOCK_R)
-        r_ok = offs_r < rows
-        offs_d = db * BLOCK_DR + tl.arange(0, BLOCK_DR)
-        pm_base = PartM + bh.to(tl.int64) * stride_pm_bh + offs_r
-        pl_base = PartL + bh.to(tl.int64) * stride_pm_bh + offs_r
-        pa_base = PartAcc + bh.to(tl.int64) * stride_pa_bh + offs_r[:, None] * stride_pa_r + offs_d[None, :]
-        m_max = tl.full([BLOCK_R], float("-inf"), dtype=tl.float32)
-        for s in range(0, num_parts):
-            m_max = tl.maximum(m_max, tl.load(pm_base + s * stride_pm_s, mask=r_ok, other=float("-inf")))
-        m_safe = tl.where(m_max == float("-inf"), 0.0, m_max)
-        l_tot = tl.zeros([BLOCK_R], dtype=tl.float32)
-        acc = tl.zeros([BLOCK_R, BLOCK_DR], dtype=tl.float32)
-        for s in range(0, num_parts):
-            m_s = tl.load(pm_base + s * stride_pm_s, mask=r_ok, other=float("-inf"))
-            l_s = tl.load(pl_base + s * stride_pm_s, mask=r_ok, other=0.0)
-            w = tl.exp2((m_s - m_safe) * 1.4426950408889634)
-            l_tot += l_s * w
-            acc += tl.load(pa_base + s * stride_pa_s, mask=(r_ok & (l_s > 0.0))[:, None], other=0.0) * w[:, None]
-        o = acc / tl.where(l_tot > 0.0, l_tot, 1.0)[:, None]
-        node = tl.where(r_ok, offs_r // G, 0)
-        g = offs_r % G
-        tok = (q_start + node).to(tl.int64)
-        o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_d[None, :]
-        tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=r_ok[:, None])
+            tl.store(pa + split * stride_pa_s + pa_rows, acc, mask=(row_ok & (l_i > 0.0))[:, None])
+            pm = PartM + bh.to(tl.int64) * stride_pm_bh + offs_m
+            pl = PartL + bh.to(tl.int64) * stride_pm_bh + offs_m
+            tl.store(pm + split * stride_pm_s, m_i, mask=row_ok)  # every dv block stores the same m / l
+            tl.store(pl + split * stride_pm_s, l_i, mask=row_ok)
+            # The last split of this (request, KV head, row block, dv block) to arrive merges all partials (no
+            # merge launch). acq_rel: the other splits store their partials before their increment, which
+            # happens-before this program's loads. The merger resets the counter (CUDA-graph replay safe).
+            n_parts = num_splits + 1
+            cidx = bh * tl.num_programs(0) + pid0
+            prev = tl.atomic_add(Counter + cidx, 1, sem="acq_rel")
+            if prev == n_parts - 1:
+                m_max = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
+                for sp in range(0, n_parts):
+                    m_max = tl.maximum(m_max, tl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf")))
+                m_ref = tl.where(m_max == float("-inf"), 0.0, m_max)
+                l_tot = tl.zeros([BLOCK_M], dtype=tl.float32)
+                o = tl.zeros([BLOCK_M, BLOCK_DV], dtype=tl.float32)
+                for sp in range(0, n_parts):
+                    m_s = tl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf"))
+                    l_s = tl.load(pl + sp * stride_pm_s, mask=row_ok, other=0.0)
+                    w = tl.exp2((m_s - m_ref) * 1.4426950408889634)
+                    l_tot += l_s * w
+                    o += tl.load(pa + sp * stride_pa_s + pa_rows, mask=(row_ok & (l_s > 0.0))[:, None],
+                                 other=0.0) * w[:, None]
+                o = o / tl.where(l_tot > 0.0, l_tot, 1.0)[:, None]
+                o_ptr = Out + tok[:, None] * stride_ot + (kvh * G + g)[:, None] * stride_oh + offs_dv[None, :]
+                tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=row_ok[:, None])
+                tl.atomic_xchg(Counter + cidx, 0)
 
     # ---- verbatim copy of kernels/tree_kv_compact.py::_tree_kv_compact ----
     @triton.jit
@@ -623,6 +603,10 @@ VARIANTS = {  # name -> (block_m, block_n, block_d, block_dv, warps, stages); = 
     "s_m64_n64_d256": (64, 64, 64, 256, 8, 2),
 }
 MAX_SPLITS = 16
+# Default context splits per layer type (G4_TREE_SPLITS_*). Milestone-1 profile (D-113): the old auto rule (programs
+# >= 2 x SMs, up to 16 splits) plus a separate merge kernel cost 31 + 15 us per layer at 49 nodes; the Phase 1 bench
+# (results/kernels/*tree_verify_attn_bench*) has sliding best at 4 splits and global improving up to ~8.
+DEFAULT_SPLITS = {"global": "8", "sliding": "4"}
 
 
 GEMMA4_SHAPES = {"global": (1, 512, 16), "sliding": (8, 256, 16)}  # (KV heads, head_dim, q heads) fallback
@@ -654,11 +638,12 @@ def rows_padded(max_nodes: int, group: int, block_m: int) -> int:
 
 
 def auto_splits(num_reqs: int, kvh: int, max_nodes: int, group: int, head_dim: int, var: tuple, sms: int) -> int:
-    """Context splits baked per (requests, nodes): enough programs for ~2 x SMs, power of two, <= MAX_SPLITS; the
-    kernel's device-side min_per turns unneeded splits into empty ones on short contexts."""
+    """Context splits baked per (requests, nodes) for G4_TREE_SPLITS_* = auto: enough programs for ~1 x SMs, power
+    of two, <= MAX_SPLITS; the kernel's device-side min_per turns unneeded splits into empty ones on short
+    contexts."""
     bm, _, _, bdv = var[:4]
     progs = num_reqs * kvh * _cdiv(max_nodes * group, bm) * (head_dim // bdv)
-    want = max(1, _cdiv(2 * sms, max(progs, 1)))
+    want = max(1, _cdiv(sms, max(progs, 1)))
     s = 1
     while s < want and s < MAX_SPLITS:
         s *= 2
@@ -667,7 +652,8 @@ def auto_splits(num_reqs: int, kvh: int, max_nodes: int, group: int, head_dim: i
 
 def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale, window,
                           max_nodes, num_splits, var, ws, min_split_tokens):
-    """Launcher (same contract as kernels/tree_verify_attn.tree_verify_attention; var = VARIANTS tuple)."""
+    """Launcher (same contract as kernels/tree_verify_attn.tree_verify_attention; var = VARIANTS tuple; ws =
+    (part_acc, part_m, part_l, counters) for SPLIT mode). One launch: SPLIT merges in the last-arriving split."""
     bm, bn, bd, bdv, warps, stages = var
     rows_total, num_heads, head_dim = q.shape
     num_reqs = block_table.shape[0]
@@ -677,16 +663,16 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     n_mb = _cdiv(max_nodes * group, bm)
     direct = num_splits <= 1
     if direct:
-        pa = pm = pl = out
+        pa = pm = pl = cnt = out
         spa, spm = (0, 0, 0), (0, 0)
     else:
-        pa, pm, pl = ws
+        pa, pm, pl, cnt = ws
         spa = (pa.stride(0), pa.stride(1), pa.stride(2))
         spm = (pm.stride(0), pm.stride(1))
     grid = (n_mb * n_dv, 1 if direct else num_splits + 1, num_reqs * num_kv_heads)
     _tree_attn_partial[grid](
         q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc,
-        out, pa, pm, pl,
+        out, pa, pm, pl, cnt,
         float(scale), int(num_splits), int(min_split_tokens),
         q.stride(0), q.stride(1),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
@@ -701,18 +687,6 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
         NUM_DV_BLOCKS=n_dv, Q_IN_REGS=bd == head_dim,
         num_warps=warps, num_stages=stages,
     )
-    if not direct:
-        block_r, block_dr = 16, min(128, head_dim)
-        grid_r = (num_reqs * num_kv_heads, _cdiv(max_nodes * group, block_r), head_dim // block_dr)
-        _tree_attn_merge[grid_r](
-            pa, pm, pl, out, cu_q,
-            int(num_splits) + 1,
-            spa[0], spa[1], spa[2],
-            spm[0], spm[1],
-            out.stride(0), out.stride(1),
-            KVH=num_kv_heads, G=group, BLOCK_R=block_r, BLOCK_DR=block_dr,
-            num_warps=4,
-        )
     return out
 
 
@@ -782,7 +756,7 @@ class TreeRuntime:
         self.propose_tree = False
         self.propose_n = 0
         self.bound = False
-        self.compactors: dict = {}
+        self.compactor_cache = None
         self.counters = None
         self.tree_steps = 0
         self.checked: set = set()
@@ -838,9 +812,15 @@ class TreeRuntime:
             if s > 1:
                 rp = rows_padded(nmax, H // kvh, var[0])
                 bh = self.max_tree_reqs * kvh
+                n_prog0 = _cdiv(nmax * (H // kvh), var[0]) * (hd // var[3])
                 self.ws[kind] = ((torch.empty((bh, s + 1, rp, hd), dtype=torch.float32, device=dev),
                                   torch.empty((bh, s + 1, rp), dtype=torch.float32, device=dev),
-                                  torch.empty((bh, s + 1, rp), dtype=torch.float32, device=dev)), s, rp, bh)
+                                  torch.empty((bh, s + 1, rp), dtype=torch.float32, device=dev),
+                                  torch.zeros(bh * n_prog0, dtype=torch.int32, device=dev)), s, rp, bh)
+        # host -> device staging for the per-step tree rows (pinned: the copy never blocks the host)
+        self.stage_host = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32).pin_memory()
+        self.stage_dev = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32, device=dev)
+        self.rows_key = None
         self.counters = {"acc": torch.zeros((), dtype=torch.int64, device=dev),
                          "sib": torch.zeros((), dtype=torch.int64, device=dev),
                          "reqs": torch.zeros((), dtype=torch.int64, device=dev),
@@ -898,17 +878,31 @@ class TreeRuntime:
             raise RuntimeError(f"{NAME}: query lengths {qlen.tolist()} != drafts + 1 {(nd[:n_d] + 1).tolist()}")
         if int(qlen.max()) > MAX_NODES:
             raise RuntimeError(f"{NAME}: {int(qlen.max())} query rows > {MAX_NODES}")
-        dep, par, anc, delta = step_rows(kinds, self.slot_n[idx[:n_d]], qlen, self.templates, self.chain)
+        ns_ = self.slot_n[idx[:n_d]]
+        key = (kinds.tobytes(), ns_.tobytes(), qlen.tobytes())
         rows = int(qlen.sum())
-        self.depth_b[:rows].copy_(torch.from_numpy(dep))
-        self.parent_b[:rows].copy_(torch.from_numpy(par))
-        self.anc_b[:rows].copy_(torch.from_numpy(anc))
-        if delta.any():
-            self.delta_b[:rows].copy_(torch.from_numpy(delta))
+        if key != self.rows_key:
+            # Rows changed (batch composition / budget): one pinned non-blocking copy, then device-side splits.
+            # Steady state (same requests' shapes step after step) skips this: the buffers already hold the rows.
+            dep, par, anc, delta = step_rows(kinds, ns_, qlen, self.templates, self.chain)
+            h = self.stage_host[:rows].numpy()
+            h[:, 0] = dep
+            h[:, 1] = par
+            h[:, 2] = delta
+            h[:, 3:] = anc
+            d = self.stage_dev[:rows]
+            d.copy_(self.stage_host[:rows], non_blocking=True)
+            self.depth_b[:rows].copy_(d[:, 0])
+            self.parent_b[:rows].copy_(d[:, 1])
+            self.delta_b[:rows].copy_(d[:, 2])
+            self.anc_b[:rows].copy_(d[:, 3:])
+            self.rows_key = key
+            self.rows_any_delta = bool(delta.any())
+            self.rows_max_path = int(dep.max()) + 1
+        if self.rows_any_delta:
             pos = runner.input_buffers.positions
-            pos[:rows].sub_(self.delta_b[:rows].to(pos.dtype))
-        self.n_draft = n_d
-        self.max_path = int(dep.max()) + 1  # accepted path length bound (root + deepest node)
+            pos[:rows].sub_(self.delta_b[:rows])
+        self.max_path = self.rows_max_path  # accepted path length bound (root + deepest node)
         self.step = TreeStep(n_tree=n_d, pure=n_d == n, max_nodes=int(qlen.max()), sample_tree=bool(kinds.any()))
 
     # ---------------------------------------------------------------------------------------------- attention
@@ -1035,6 +1029,13 @@ class TreeRuntime:
     def _compactor(self, runner, attn_metadata):
         if not isinstance(attn_metadata, dict) or not attn_metadata:
             raise RuntimeError(f"{NAME}: no per-layer attention metadata to compact with")
+        hit = self.compactor_cache
+        if hit is not None:
+            comp, probes = hit
+            # block tables are persistent buffers: re-validate one layer per table, not all 48
+            if all(getattr(attn_metadata.get(n), "block_table", None) is not None
+                   and attn_metadata[n].block_table.data_ptr() == ptr for n, ptr in probes):
+                return comp
         draft = set(getattr(runner.speculator, "draft_attn_layer_names", ()) or ())
         ctxd = runner.compilation_config.static_forward_context
         names, caches, tables = [], [], []
@@ -1050,19 +1051,20 @@ class TreeRuntime:
             names.append(name)
             caches.append(kv)
             tables.append(md.block_table)
-        key = tuple((n, c.data_ptr(), t.data_ptr(), t.stride(0)) for n, c, t in zip(names, caches, tables))
-        comp = self.compactors.get(key)
-        if comp is None:
-            uniq, group = {}, []
-            for t in tables:
-                group.append(uniq.setdefault((t.data_ptr(), t.stride(0)), len(uniq)))
-            first = {}
-            for t, g in zip(tables, group):
-                first.setdefault(g, t)
-            comp = Compactor(caches, group, [first[g] for g in range(len(first))])
-            self.compactors[key] = comp
-            logger.info("g4bench tree_spec: KV compaction over %d target layers, %d block tables, %d layer classes",
-                        len(caches), len(first), len(comp.classes))
+        uniq, group, probes = {}, [], []
+        for n, t in zip(names, tables):
+            k = (t.data_ptr(), t.stride(0))
+            if k not in uniq:
+                uniq[k] = len(uniq)
+                probes.append((n, t.data_ptr()))
+            group.append(uniq[k])
+        first = {}
+        for t, g in zip(tables, group):
+            first.setdefault(g, t)
+        comp = Compactor(caches, group, [first[g] for g in range(len(first))])
+        self.compactor_cache = (comp, probes)
+        logger.info("g4bench tree_spec: KV compaction over %d target layers, %d block tables, %d layer classes",
+                    len(caches), len(first), len(comp.classes))
         return comp
 
     # ---------------------------------------------------------------------------------------------- draft
