@@ -1083,3 +1083,21 @@ composition 387 / 437 µs (1K / 8K); megakernel default 443 / 457; `pipe=3,stage
 per step that is ≈ 0.25 ms (1K) / ≈ 0.7 ms (8K) per step, ≈ 1–3 % at c = 1. Still 1.75× the byte floor; head scan
 (≈ 123 µs vs ≈ 95 µs) and the layers (≈ 60–70 µs vs ≈ 31 µs) remain the excess. Next: v4 tuning on that config, M = 2/4
 correctness and speed, then serving integration if the margin holds at c ≤ 4.
+
+**D-110 (2026-11-19) Where acceptance is lost, and what trees could buy (instrumented serving, 1K × 1).** Patch
+`spec_stats` (subagent, `b04b521`), config `v2-lead-stats`, run `…-lead-stats-…-5f47`. Steady benchmark segments
+(200 steps each, depth 12): 6.2–7.5 accepted draft tokens per step; the chain breaks before depth 12 in 53–68 % of
+steps; per-depth acceptance given the depth was reached 81–100 %. At the first rejected depth the target's token is the
+draft's rank-2 candidate in 39–57 % of cases, rank ≤ 4 in 64–73 %, rank ≤ 8 in 77–86 %. The draft's top-1 probability
+predicts acceptance strongly (mean 0.978 on accepted vs 0.792 on rejected positions; top decile 92.6 % accepted, lower
+deciles 14–53 %). A static tree of leaf siblings (each a single extra verified token, worth +1 token per hit) would
+add ≈ +3 % (rank 2) to +5–8 % (rank ≤ 8) tokens per step before verify cost. The larger opportunity is a dynamic tree
+(branch only where the draft is unsure, keep drafting down the best branches): the draft's attention reads only the
+target's KV (positions do not advance across draft passes, D-107), so drafting k branches is just k rows per pass at
+almost the cost of one (memory-bound). The first segment of each server log is warm-up and is excluded.
+
+**D-111 (2026-11-19) Draft megakernel v4 across batch sizes: parked.** `334c37b`, bench `…-62c0a6`: M = 1 1.07× / 1.08×
+(1K / 8K; 364 vs 390, 382 vs 413 µs); M = 2 1.01× / 1.20× (425 vs 429, 437 vs 524 µs); M = 4 557 / 605 µs (the bench's
+compiled composition hit torch.compile's recompile limit, so no ratio). Correct throughout (no timeouts, counters
+reset, closer to the FP8 reference than the composition). Worth ≈ 1–3 % per step at c ≤ 2; parked while tree
+speculation (which changes the draft's batch shape) is built.
