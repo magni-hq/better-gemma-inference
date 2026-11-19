@@ -340,7 +340,7 @@ def main() -> int:
     ap.add_argument("--eager-glue", action="store_true", help="composition glue as eager torch (more launches)")
     ap.add_argument("--no-compose", action="store_true")
     ap.add_argument("--quick", action="store_true", help="M=1, ctx 1024 & 8192, 8 eval sets, 20 iters")
-    ap.add_argument("--budget-s", type=float, default=1500.0, help="skip remaining work past this wall time")
+    ap.add_argument("--budget-s", type=float, default=1350.0, help="skip remaining work past this wall time")
     ap.add_argument("--hang-s", type=float, default=180.0, help="watchdog per GPU sync")
     ap.add_argument("--k-std", type=float, default=0.25, help="std of the synthetic target K pages (V: 1)")
     ap.add_argument("--random-inputs", action="store_true",
@@ -443,7 +443,7 @@ def main() -> int:
             kv = REF.make_kv(ARCH, lens, device=dev, k_std=args.k_std)
             seq = torch.tensor(lens, dtype=torch.int32, device=dev)
             pos = seq - 1
-            fl_mk = MK.byte_floor(M, ctx, G=sms, kc=base_cfg.kc, tbs=tbs)
+            fl_mk = MK.byte_floor(M, ctx, G=base_cfg.ctas or sms * base_cfg.ctas_per_sm, kc=base_cfg.kc, tbs=tbs)
             fl_comp = MK.byte_floor(M, ctx, G=sms, head_k=32, tbs=tbs)
             rec = {"kind": "timing", "M": M, "ctx": ctx, "lens": lens, "floor_us_mk": round(fl_mk["floor_us"], 1),
                    "floor_us_comp": round(fl_comp["floor_us"], 1), "floor_bytes_mk": fl_mk, "glue": glue_mode}
@@ -523,8 +523,7 @@ def main() -> int:
             if want_var and mk is not None:
                 d0 = base_cfg.as_dict()
                 var_cfgs += [("timing", MK.MKConfig(**dict(d0, timing=True))),
-                             ("barriers_only", MK.MKConfig(**dict(d0, work=False))),
-                             ("prefetch_kv", MK.MKConfig(**dict(d0, prefetch=1)))]
+                             ("barriers_only", MK.MKConfig(**dict(d0, work=False)))]
             var_cfgs += [(f"cfg{i}", c) for i, c in enumerate(extra)]
             for name, cfg in var_cfgs:
                 if over_budget(f"M{M} ctx{ctx} {name}"):
@@ -616,7 +615,7 @@ def main() -> int:
                     (REF.head_patch_int4(rq["dh"], w["head"], w["head_q"], ARCH.suppress) == rb["token"]).float().mean())
                 nrec["refq_mkhead_vs_refbf16"] = float(
                     (REF.head_megakernel(rq["dh"], w["head"], w["head_q"], ARCH.suppress, mk.G if mk else sms,
-                                         base_cfg.kc) == rb["token"]).float().mean())
+                                         base_cfg.kc, block_n=base_cfg.head_rows) == rb["token"]).float().mean())
                 for pre, label in (("mk", "mk"), ("c", "comp")):
                     if f"{pre}_dh" not in cat:
                         continue
@@ -627,7 +626,7 @@ def main() -> int:
                     nrec[f"{label}_tok_vs_refbf16"] = float((cat[f"{pre}_tok"] == rb["token"]).float().mean())
                     if label == "mk":
                         twin = REF.head_megakernel(cat["mk_dh"], w["head"], w["head_q"], ARCH.suppress, mk.G,
-                                                   base_cfg.kc)
+                                                   base_cfg.kc, block_n=base_cfg.head_rows)
                     else:
                         twin = REF.head_patch_int4(cat["c_dh"], w["head"], w["head_q"], ARCH.suppress)
                     nrec[f"{label}_tok_vs_own_head_twin"] = float((cat[f"{pre}_tok"] == twin).float().mean())

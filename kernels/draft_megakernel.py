@@ -98,6 +98,48 @@ Iteration notes:
      head stage is split into scan and rescore + merge in the timing output.
      Expected if pipe engages (~75 % of floor per stage): pre 7, per sliding layer ~45, full layer ~55,
      head ~115 + rescore/merge ~3, barriers ~10 -> ~330 us at M 1 (floor 209). If it does not engage, v3 = v2.
+  v3 result (3bbbd63, run ...-d5d1b1, M 1, 1K / 8K; composition 387.5 / 436.6): default 443 / 457; pipe=3
+     402 / 410 (head scan 157 -> 123 us); dot=1 610 (255 regs, spills); warps=4 + 2 CTAs/SM 398 / 412;
+     warps=4 + 2 CTAs/SM + pipe=3: 366.3 / 376.6 (254 regs, 0 spills) = 1.06x / 1.16x the composition.
+     Stages with pipe=3 (1 CTA/SM): gu ~21 us (floor 11.5) and down ~19-20 unchanged -> the pipeliner helps
+     the head (dot-fed loads) more than the CUDA-core GEMVs; rescore + merge 4.6-5.1 us.
+  v4 (this): defaults = the v3 winner (4 warps, 2 CTAs/SM, pipe 3, stages 3); separate head stages (hpipe);
+     64-row head tiles (4096 tiles over 376 CTAs: max 11 vs mean 10.9; 128-row tiles gave 6 vs 5.45 = ~10 %
+     head imbalance), kc 2 (G x kc stays 752); rescore gathers all KC rows in one load; token/positions may be
+     int32 or int64 (serving's input_ids are int32, positions int64); seq_len 0 rows (CUDA-graph padding)
+     give zeros instead of NaN.
+
+Serving integration (NOT built; vLLM v0.33.0 Model Runner V2):
+  * Hook: ``Gemma4Speculator`` (spec_decode/gemma4/speculator.py) overrides ``_generate_draft`` (inherited from
+    target_dependent_ar/speculator.py 634-683, called for draft steps 1..k-1 by ``_multi_step_decode`` /
+    ``_generate_fused_drafts``). With G4_DRAFT_MK set and num_tokens_padded <= 4 it replaces ``_run_model``
+    (draft forward) + ``sample_draft`` (the patched ``get_top_tokens``) with ONE megakernel launch; above 4 rows
+    (or with sampled drafting / draft_logits) it calls super(). Step 0 (``_prefill``, multi-token, writes the
+    first draft token) stays on the existing path.
+  * CUDA graphs: FULL mode replays graphs captured by ``decode_cudagraph_manager`` from this same
+    ``_generate_draft``, so the launch is captured per batch size automatically. Workspaces (counters, scratch)
+    for M = 1..4 are allocated at load, before capture; counters self-reset, so replays are independent.
+  * Inputs per step (all persistent buffers, fixed addresses): tok = ``input_buffers.input_ids[:M]`` (int32),
+    h_in = ``self.hidden_states[:M]`` (BF16 [*, 3840], contiguous rows), pos = ``input_buffers.positions[:M]``
+    (int64), seq = the draft metadata's seq_lens (constant across steps: advance_draft_positions False);
+    KV: the TARGET's cache tensors of layers 46 (sliding group) and 47 (full group) from
+    ``compilation_config.static_forward_context[...].kv_cache`` viewed as K / V [blocks, block_size, kv_heads,
+    hd] with their real strides (NHD or HND physical layout; the kernel takes strides), and per group the
+    kernel block table (``block_tables.input_block_tables[group_id]`` after ``map_to_kernel_block_table``) and
+    kernel block size. FP8 KV caches (k/v scales) are not supported: refuse at load.
+  * Outputs in place: the drafted token overwrites input_ids[:M] (next step's input) and bb overwrites
+    hidden_states[:M]; ``update_draft_inputs`` then only has to copy the token into ``draft_tokens[:, step]``
+    and advance ``sample_src_positions`` (or the kernel's final CTA writes draft_tokens directly).
+    Padded rows (seq_len 0) produce zeros / an arbitrary valid token and are ignored by vLLM.
+  * Weights: the packed FP8 buffer is built from mtp_draft_fp8's converted layers; to avoid +155 MB the
+    per-layer W8A16 tensors (used by the M > 4 fallback) can be views into it (same [N, K] row-major layout);
+    INT4 head = DraftHeadQ's copy (+ 4 MB tile-major scales); embedding = the target's (already shared).
+  * Residency: G = 2 x SMs needs every SM free during the draft step (vLLM runs it on one stream; nothing else
+    may occupy SMs concurrently - no MPS / concurrent DP engines on the GPU). The bounded spin sets CNT[2]
+    instead of hanging; serving should read it off the critical path (e.g. every N steps) and disable the
+    kernel if it is ever set.
+  * Admissibility: class (b) like mtp_draft_head_q / mtp_draft_fp8 (draft numerics only; the target verifies
+    every token). Gate: acceptance length vs the current lead config at 1K x 1 and 8K x 1..4.
 """
 
 from __future__ import annotations
@@ -154,19 +196,22 @@ DIMS = Dims()
 
 @dataclass
 class MKConfig:
-    warps: int = 8
-    stages: int = 1         # kernel-level num_stages (launched with max(stages, pipe, astages))
-    pipe: int = 0           # GEMV + head streams: 0 = 3-deep register lookahead, k >= 2 = tl.range(num_stages=k)
+    warps: int = 4          # v3 sweep winner: 4 warps x 2 CTAs/SM, pipe 3 (366 / 377 us at M 1, 1K / 8K)
+    stages: int = 3         # kernel-level num_stages (launched with max(stages, pipe, hpipe, astages))
+    pipe: int = 3           # GEMV streams: 0 = 3-deep register lookahead, k >= 2 = tl.range(num_stages=k)
+    hpipe: int = 3          # head scan stream stages (same meaning as pipe)
+    head_rows: int = 64     # vocab rows per head tile (64: 4096 tiles balance over 376 CTAs within 1 %; 128 as
+                            # the patch: 2048 tiles -> 6 vs 5.45 tiles per CTA, ~10 % imbalance)
     astages: int = 1        # attention KV-tile loop num_stages
     bk: int = 256           # K step of every GEMV (divides 1024, 3840, 4096, 8192)
     dot: bool = False       # GEMVs via tl.dot with rows padded to 16 (M <= 16); else CUDA-core FMAs (M <= 4)
     tile_s: int = 16        # KV tokens per attention step, sliding layers (hd 256; 16: segments fill the grid)
     tile_f: int = 16        # full layer (hd 512)
     dc: int = 64            # combine chunk (head dims per combine item)
-    kc: int = 4             # head: candidates kept per CTA, all rescored exactly
+    kc: int = 2             # head: candidates kept per CTA, all rescored exactly (G x kc = 752 at G 376)
     prefetch: int = 0       # KV-page L2 prefetch in the Q stage: 0 off, 1 cp.async.bulk.prefetch.L2, 2 per line
     ctas: int = 0           # grid size; 0 = ctas_per_sm x number of SMs
-    ctas_per_sm: int = 1    # > 1 (e.g. with warps=4): checked against registers / smem / threads before launch
+    ctas_per_sm: int = 2    # > 1: checked against registers / smem / threads per SM before launch
     timing: bool = False    # %globaltimer stamps per CTA at every barrier (TIMES buffer)
     work: bool = True       # False: barriers only (measures pure synchronisation cost)
     max_spin: int = 1 << 22
@@ -352,7 +397,10 @@ def _plan_cached(M: int, G: int, cfg_key: tuple, d: Dims) -> dict:
         NSP_S=next_pow2(nseg_s), NSP_F=next_pow2(nseg_f), DC=cfg.dc,
         KC=cfg.kc, KCP=kcp, GP=next_pow2(G), SUP0=(list(d.suppress) + [-1, -1])[0],
         SUP1=(list(d.suppress) + [-1, -1])[1], PREFETCH=int(cfg.prefetch), CT_LS=M * 8 + 64,
-        TIMING=bool(cfg.timing), WORK=bool(cfg.work), NPH=NPH, PIPE=int(cfg.pipe), ASTAGES=int(cfg.astages))
+        TIMING=bool(cfg.timing), WORK=bool(cfg.work), NPH=NPH, PIPE=int(cfg.pipe), ASTAGES=int(cfg.astages),
+        HPIPE=int(cfg.hpipe), HT=int(cfg.head_rows))
+    if d.vocab % cfg.head_rows or cfg.head_rows not in (32, 64, 128):
+        raise ValueError("head_rows must be 32, 64 or 128 and divide the vocabulary")
     ck = ce["KB_D"] * bk
     if ck % ce["BN_GU"] or I % ck or I // ck > 40 or (NQ // d.kvh_s * d.hd_s) % ce["BN_QS"]:
         raise ValueError("gate_up tile / down split / q tile granularity mismatch (dataflow counters)")
@@ -367,7 +415,8 @@ def _plan_cached(M: int, G: int, cfg_key: tuple, d: Dims) -> dict:
             "barriers": N_BARRIERS, "phases": PHASES,
             "attn_items": {"sliding": n_att_s, "full": n_att_f},
             "combine_items": {"sliding": M * NQ * (d.hd_s // cfg.dc), "full": M * NQ * (d.hd_f // cfg.dc)},
-            "head_tiles_per_cta_max": -(-(d.vocab // 128) // G)}
+            "head_tiles_per_cta_max": -(-(d.vocab // cfg.head_rows) // G),
+            "head_tiles_per_cta_mean": d.vocab / cfg.head_rows / G}
 
 
 def plan_launch(M: int, G: int, cfg: MKConfig | None = None, d: Dims = DIMS) -> dict:
@@ -729,39 +778,40 @@ if triton is not None:
             dd = dc * DC + tl.arange(0, DC)
             a = tl.load(AACC + (base + si)[:, None] * HD + dd[None, :], mask=sm[:, None], other=0.0,
                         cache_modifier=".cg")
-            o = tl.sum(a * wv[:, None], axis=0) / den
+            o = tl.where(den > 0, tl.sum(a * wv[:, None], axis=0) / den, 0.0)   # seq_len 0 (graph padding)
             tl.store(OB + r * (NQ * HD) + hq * HD + dd, o.to(tl.bfloat16))
             _signal(OH + hq)
 
     @triton.jit
-    def _hstep(j, total, pid, G, HQ, HST, kk, cols, H: tl.constexpr):
-        """Loads of head stream step j (tile pid + (j // 8) G, group j % 8): packed nibbles [64, 128] + scales."""
+    def _hstep(j, total, pid, G, HQ, HST, kk, cols, H: tl.constexpr, HT: tl.constexpr):
+        """Loads of head stream step j (tile pid + (j // 8) G of HT vocab rows, K group j % 8): packed nibbles
+        [64, HT] (same per-thread access as mtp_draft_head_q's scan) + the tile's group scales [HT]."""
         jj = tl.minimum(j, tl.maximum(total - 1, 0))
         t = pid + (jj // (H // 128)) * G
         gi = jj % (H // 128)
-        rows = t * 128 + cols
+        rows = t * HT + cols
         p = tl.load(HQ + rows[None, :] * (H // 2) + (gi * 64 + kk)[:, None])
-        sc = tl.load(HST + t * ((H // 128) * 128) + gi * 128 + cols)
+        sc = tl.load(HST + t * ((H // 128) * HT) + gi * HT + cols)
         return p, sc
 
     @triton.jit
     def _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, TIMES, t_stamp, H: tl.constexpr, V: tl.constexpr,
                  KC: tl.constexpr, KCP: tl.constexpr, SUP0: tl.constexpr, SUP1: tl.constexpr, PIPE: tl.constexpr,
-                 TIMING: tl.constexpr):
+                 TIMING: tl.constexpr, HT: tl.constexpr):
         """INT4 scan of vocab tiles pid, pid+G, ... as one stream of (tile, 128-wide K group) steps with a 3-deep
         lookahead -> per-tile top 2 -> running top KC -> exact BF16 rescore -> best (score, id) per row."""
         hrow = tl.arange(0, 16)
         hm = hrow < M
         kk = tl.arange(0, 64)
-        cols = tl.arange(0, 128)
+        cols = tl.arange(0, HT)
         kcol = tl.arange(0, KCP)
         bv = tl.where(kcol[None, :] < KC, float("-inf"), float("inf")) + tl.zeros([16, KCP], dtype=tl.float32)
         bi = tl.zeros([16, KCP], dtype=tl.int32) + 1073741824
-        total = tl.cdiv(tl.maximum(V // 128 - pid, 0), G) * (H // 128)
-        acc = tl.zeros([16, 128], dtype=tl.float32)
+        total = tl.cdiv(tl.maximum(V // HT - pid, 0), G) * (H // 128)
+        acc = tl.zeros([16, HT], dtype=tl.float32)
         if PIPE > 0:
             for j in tl.range(0, total, num_stages=PIPE):
-                p0, c0 = _hstep(j, total, pid, G, HQ, HST, kk, cols, H)
+                p0, c0 = _hstep(j, total, pid, G, HQ, HST, kk, cols, H, HT)
                 k0 = (j % (H // 128)) * 128
                 hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
                 hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
@@ -775,24 +825,24 @@ if triton is not None:
                 acc += part * c0.to(tl.float32)[None, :]
                 if j % (H // 128) == (H // 128) - 1:
                     t = pid + (j // (H // 128)) * G
-                    rows = t * 128 + cols
+                    rows = t * HT + cols
                     bad = (rows == SUP0) | (rows == SUP1)
                     a2 = tl.where(bad[None, :], float("-inf"), acc)
                     for tt in tl.static_range(2):
                         v, i = tl.max(a2, axis=1, return_indices=True)
-                        cid = t * 128 + i
+                        cid = t * HT + i
                         a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
                         mn = tl.min(bv, axis=1)
                         pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
                         sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
                         bv = tl.where(sel, v[:, None], bv)
                         bi = tl.where(sel, cid[:, None], bi)
-                    acc = tl.zeros([16, 128], dtype=tl.float32)
+                    acc = tl.zeros([16, HT], dtype=tl.float32)
         else:
-            p0, c0 = _hstep(0, total, pid, G, HQ, HST, kk, cols, H)
-            p1, c1 = _hstep(1, total, pid, G, HQ, HST, kk, cols, H)
+            p0, c0 = _hstep(0, total, pid, G, HQ, HST, kk, cols, H, HT)
+            p1, c1 = _hstep(1, total, pid, G, HQ, HST, kk, cols, H, HT)
             for j in range(0, total):
-                p2, c2 = _hstep(j + 2, total, pid, G, HQ, HST, kk, cols, H)
+                p2, c2 = _hstep(j + 2, total, pid, G, HQ, HST, kk, cols, H, HT)
                 k0 = (j % (H // 128)) * 128
                 hl = tl.load(XS_me + hrow[:, None] * H + (k0 + kk)[None, :], mask=hm[:, None], other=0.0)
                 hh = tl.load(XS_me + hrow[:, None] * H + (k0 + 64 + kk)[None, :], mask=hm[:, None], other=0.0)
@@ -806,19 +856,19 @@ if triton is not None:
                 acc += part * c0.to(tl.float32)[None, :]
                 if j % (H // 128) == (H // 128) - 1:
                     t = pid + (j // (H // 128)) * G
-                    rows = t * 128 + cols
+                    rows = t * HT + cols
                     bad = (rows == SUP0) | (rows == SUP1)
                     a2 = tl.where(bad[None, :], float("-inf"), acc)
                     for tt in tl.static_range(2):
                         v, i = tl.max(a2, axis=1, return_indices=True)
-                        cid = t * 128 + i
+                        cid = t * HT + i
                         a2 = tl.where(cols[None, :] == i[:, None], float("-inf"), a2)
                         mn = tl.min(bv, axis=1)
                         pos = tl.min(tl.where(bv == mn[:, None], kcol[None, :], KCP), axis=1)
                         sel = (kcol[None, :] == pos[:, None]) & (v > mn)[:, None]
                         bv = tl.where(sel, v[:, None], bv)
                         bi = tl.where(sel, cid[:, None], bi)
-                    acc = tl.zeros([16, 128], dtype=tl.float32)
+                    acc = tl.zeros([16, HT], dtype=tl.float32)
                 p0, c0 = p1, c1
                 p1, c1 = p2, c2
         _stamp(TIMES, t_stamp, TIMING)
@@ -826,12 +876,10 @@ if triton is not None:
             ids = tl.sum(tl.where(hrow[:, None] == m, bi, 0), axis=0)
             vq = tl.max(tl.where(hrow[:, None] == m, bv, float("-inf")), axis=0)
             ok = (kcol < KC) & (vq > float("-inf")) & (ids < V)
-            ex = tl.zeros([KCP], dtype=tl.float32)
-            for d0 in range(0, H, 128):
-                ds = d0 + tl.arange(0, 128)
-                hv = tl.load(XS_me + m * H + ds).to(tl.float32)
-                wv = tl.load(HB + ids.to(tl.int64)[:, None] * H + ds[None, :], mask=ok[:, None], other=0.0)
-                ex += tl.sum(wv.to(tl.float32) * hv[None, :], axis=1)
+            ds = tl.arange(0, H)                       # one gather of all KC rows (v3: 8 dependent chunks)
+            hv = tl.load(XS_me + m * H + ds).to(tl.float32)
+            wv = tl.load(HB + ids.to(tl.int64)[:, None] * H + ds[None, :], mask=ok[:, None], other=0.0)
+            ex = tl.sum(wv.to(tl.float32) * hv[None, :], axis=1)
             scr = tl.where(ok, ex.to(tl.bfloat16).to(tl.float32), float("-inf"))
             best = tl.max(scr, axis=0)
             bid = tl.min(tl.where(ok & (scr == best), ids, 1073741824), axis=0)
@@ -850,7 +898,7 @@ if triton is not None:
             fb = tl.min(i, axis=0)                     # all-NaN / no candidate: any candidate (draft token only)
             tok = tl.where(tok >= 1073741824, fb, tok)
             tok = tl.where(tok >= 1073741824, 0, tok)
-            tl.store(TOK + m, tok.to(tl.int64))
+            tl.store(TOK + m, tok.to(TOK.dtype.element_ty))
 
     @triton.jit
     def _layer(l, b0, pid, G, M, eps, max_spin, NSEG, s_in,
@@ -962,7 +1010,7 @@ if triton is not None:
             NSP_F: tl.constexpr, DC: tl.constexpr, KC: tl.constexpr, KCP: tl.constexpr, GP: tl.constexpr,
             SUP0: tl.constexpr, SUP1: tl.constexpr, PREFETCH: tl.constexpr, CT_LS: tl.constexpr,
             TIMING: tl.constexpr, WORK: tl.constexpr, NPH: tl.constexpr, PIPE: tl.constexpr,
-            ASTAGES: tl.constexpr):
+            ASTAGES: tl.constexpr, HPIPE: tl.constexpr, HT: tl.constexpr):
         pid = tl.program_id(0)
         G = tl.num_programs(0)
         t_ex = pid * NPH
@@ -1014,7 +1062,7 @@ if triton is not None:
             _stream_gemv(XR, XR, 0, 1.0, mrow, W8 + OFF_POST, WSC + SOFF_POST, HIN, M, pid, G, CNT, 1,
                          H, E // BN_POST, 1, H // BK, MP, BN_POST, BK, DOT, 0, I, 0, E, 0, PIPE)
             _ph_head(XS_me, HQ, HST, HB, HCV, HCI, M, pid, G, TIMES, t_ex + NPH - 2, H, V, KC, KCP, SUP0, SUP1,
-                     PIPE, TIMING)
+                     HPIPE, TIMING, HT)
         tl.debug_barrier()
         _stamp(TIMES, t_ex + NPH - 1, TIMING)
         prev = tl.atomic_add(CNT + 1, 1, sem="acq_rel", scope="gpu")
@@ -1052,9 +1100,10 @@ class DraftMegakernel:
         self.device = dev
         self.emb = emb
         self.hq = wq["head_q"]["q"].contiguous()
-        if "HST" not in self.packed:      # tile-major INT4 head scales
-            self.packed["HST"] = head_scales_tiled(wq["head_q"]["s"])
-        self.hst = self.packed["HST"]
+        hkey = f"HST{self.cfg.head_rows}"
+        if hkey not in self.packed:      # tile-major INT4 head scales for this tile height
+            self.packed[hkey] = head_scales_tiled(wq["head_q"]["s"], self.cfg.head_rows)
+        self.hst = self.packed[hkey]
         self.hb = wq["head"].contiguous()
         sms = torch.cuda.get_device_properties(dev).multi_processor_count if dev.type == "cuda" else 188
         self.sms = sms
@@ -1099,10 +1148,11 @@ class DraftMegakernel:
             raise RuntimeError(f"triton unavailable ({TRITON_ERR})")
         p, ws, P = self.plan, self.ws, self.packed
         M = p["M"]
-        if tok.shape[0] != M or tok.dtype != torch.int64 or h_in.dtype != torch.bfloat16 or not h_in.is_contiguous():
-            raise ValueError("tok int64 [M], h_in BF16 [M, E] contiguous")
-        if pos.dtype != torch.int32 or seq.dtype != torch.int32:
-            raise ValueError("pos / seq must be int32 [M]")
+        ints = (torch.int32, torch.int64)
+        if tok.shape[0] != M or tok.dtype not in ints or h_in.dtype != torch.bfloat16 or not h_in.is_contiguous():
+            raise ValueError("tok int32/int64 [M], h_in BF16 [M, E] contiguous")
+        if pos.dtype not in ints or seq.dtype != torch.int32:
+            raise ValueError("pos int32/int64 [M], seq int32 [M]")
         ks, vs, bts, sb_s, st_s, sh_s, sbt_s, bs_s = self.kv["sliding"]
         kf, vf, btf, sb_f, st_f, sh_f, sbt_f, bs_f = self.kv["full"]
         ce = dict(p["constexpr"], BS_S=bs_s, BS_F=bs_f)
@@ -1112,7 +1162,8 @@ class DraftMegakernel:
                 ws["ACNT"], ws["HCV"], ws["HCI"], ws["CNT"], ws["TIMES"],
                 M, self.normalizer, self.d.eps, self.cfg.max_spin, p["nseg_s"], p["nseg_f"],
                 sb_s, st_s, sh_s, sbt_s, sb_f, st_f, sh_f, sbt_f)
-        kw = dict(num_warps=self.cfg.warps, num_stages=max(self.cfg.stages, self.cfg.pipe, self.cfg.astages), **ce)
+        kw = dict(num_warps=self.cfg.warps,
+                  num_stages=max(self.cfg.stages, self.cfg.pipe, self.cfg.hpipe, self.cfg.astages), **ce)
         key = (M, bs_s, bs_f)
         if self.residency is None or self.residency.get("key") != key:
             self.residency = self._check_residency(args, kw, key)

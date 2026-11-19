@@ -167,6 +167,25 @@ def test_head_megakernel_with_all_candidates_equals_full_rescore():
         assert torch.equal(mk, full), grid
 
 
+def test_head_megakernel_64_row_tiles_with_all_candidates_equals_full_rescore():
+    W, wq, h = _head_setup(seed=13)
+    nblk = W.shape[0] // 64
+    ov, oi = REF.HQP.scan_torch("int4", wq, h, W.shape[0], (7,), block_n=64)
+    full = REF.HQP.rescore_torch(h, W, oi)                                # every 64-row tile's top 2
+    mk = REF.head_megakernel(h, W, wq, (7,), grid=5, kc=-(-nblk // 5) * 2, block_n=64)
+    assert torch.equal(mk, full)
+
+
+def test_plan_head_rows_and_defaults():
+    c = MK.MKConfig()
+    assert (c.warps, c.ctas_per_sm, c.pipe, c.stages, c.head_rows, c.kc) == (4, 2, 3, 3, 64, 2)
+    p = MK.plan_launch(1, 376, c)
+    assert p["constexpr"]["HT"] == 64 and p["head_tiles_per_cta_max"] == 11
+    assert MK.plan_launch(1, 376, MK.MKConfig(head_rows=128))["head_tiles_per_cta_max"] == 6
+    with pytest.raises(ValueError):
+        MK.plan_launch(1, 376, MK.MKConfig(head_rows=96))
+
+
 def test_head_megakernel_single_cta_equals_patch_topk():
     W, wq, h = _head_setup(seed=9)
     a = REF.head_megakernel(h, W, wq, (7, 9), grid=1, kc=32)
@@ -231,6 +250,8 @@ def test_head_scales_tiled_layout():
     t = MK.head_scales_tiled(s)
     assert t.shape == (5, 8, 128) and torch.all(t[-1] == 0)
     assert torch.equal(t[2, 3], s[3, 256:384])
+    t64 = MK.head_scales_tiled(s, 64)
+    assert t64.shape == (9, 8, 64) and torch.equal(t64[5, 2], s[2, 320:384])
 
 
 @pytest.mark.parametrize("M", [1, 2, 4])
