@@ -501,4 +501,35 @@ def build_for(model) -> dict | None:
                 summary["kept"] or "none")
     if summary["backend"] == "reference":
         logger.warning("%s: no CUDA device; using the slow fp32 dequant reference path", NAME)
+    summary["draft_attn_window"] = limit_draft_attention(model)
     return summary
+
+
+# D-093: the draft only proposes tokens (the target verifies every one), so its attention may be approximate. Each
+# draft pass re-reads the target's KV through the 4 shared-KV draft layers (D-092: ~2.4 ms per step at 1K x 16).
+# G4_DRAFT_ATTN_WINDOW=N makes every draft attention layer a sliding window of the last N tokens: unified_attention
+# derives its tile loop bounds from SLIDING_WINDOW, so older KV tiles are not read at all. Unset/0: upstream windows.
+ENV_DRAFT_WINDOW = "G4_DRAFT_ATTN_WINDOW"
+
+
+def limit_draft_attention(model, environ=None) -> list:
+    raw = (environ if environ is not None else os.environ).get(ENV_DRAFT_WINDOW, "").strip()
+    n = int(raw) if raw else 0
+    if n <= 0:
+        return []
+    changed = []
+    for name, mod in model.named_modules():
+        impl = getattr(mod, "impl", None)
+        sw = getattr(impl, "sliding_window", None)
+        if not (isinstance(sw, tuple) and len(sw) == 2):
+            continue
+        old = sw[0] + 1 if sw[0] >= 0 else None          # window in tokens, None = full attention
+        if old is not None and old <= n:
+            continue                                      # never widen a window
+        impl.sliding_window = (n - 1, 0)                  # causal: keys within the last n positions
+        changed.append((name, old, n))
+    logger.info("%s: %s=%d -> %d draft attention layers windowed: %s", NAME, ENV_DRAFT_WINDOW, n, len(changed),
+                [(c[0].rsplit(".", 2)[-2] if "." in c[0] else c[0], c[1]) for c in changed])
+    if not changed:
+        raise RuntimeError(f"{NAME}: {ENV_DRAFT_WINDOW}={n} set but no draft attention layer was found to window")
+    return changed

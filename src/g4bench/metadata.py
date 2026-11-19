@@ -25,7 +25,7 @@ ENV_ALLOWLIST = (
     "G4_DRAFT_HEAD_K",  # build-time engine patches baked into the image (src/g4bench/patches)
     "G4_DRAFT_PREFILL_LAST", "G4_PREFILL_ATTN", "G4_CUBLAS", "G4_CUBLAS_SIDE",  # D-061 gates / side cuBLAS
     "G4_MAX_3D_QLEN", "G4_PREFILL_ATTN_MIN_Q",  # D-079
-    "G4_DRAFT_W8A16_MAX_M",  # D-089
+    "G4_DRAFT_W8A16_MAX_M", "G4_DRAFT_ATTN_WINDOW",  # D-089, D-093
     "G4_DRAFT_FP8",  # mtp_draft_fp8: FP8 weights for the MTP draft linears
 )
 
