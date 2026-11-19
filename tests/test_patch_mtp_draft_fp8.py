@@ -1,6 +1,7 @@
 """Image patch mtp_draft_fp8 (src/g4bench/patches): anchors, idempotency, coexistence with mtp_draft_head_q, env/class
 guard, wiring, config, and the FP8 quantize/dequantize + layer-conversion math on CPU (torch tests skip without torch;
-no CUDA needed)."""
+no CUDA needed). Also the W8A16 backend's CPU-checkable parts: env mode, kernel-file lookup, the kernel module's
+launch plan (split-K / grid / workspace), its fp32 reference, and the custom op's fake impl."""
 import ast
 import collections.abc
 import os
@@ -21,6 +22,8 @@ from g4bench.patches import mtp_draft_head_q as DHQ
 
 PATCH_DIR = REPO / "src" / "g4bench" / "patches"
 CONFIG, BASE = "vllm-0.33.0-v2-lead-dfp8", "vllm-0.33.0-v2-lead"
+CONFIG_W8 = "vllm-0.33.0-v2-lead-dw8"
+KERNEL_PATH = (REPO / "kernels" / "w8a16_gemv.py").resolve()
 RUNTIME_MOD = f"g4patch_runtime_{P.NAME}"
 
 # Runnable reduction of vLLM v0.33.0 vllm/model_executor/models/gemma4_mtp.py. Verbatim: line 58 (``logger = ...``),
@@ -234,6 +237,171 @@ def test_module_loads_without_torch_and_apply_never_imports_it(modname):
 def test_env_parsing():
     assert not P.requested({}) and not P.requested({P.ENV: "0"}) and not P.requested({P.ENV: "fp8"})
     assert P.requested({P.ENV: "1"}) and P.requested({P.ENV: "True"})
+    assert P.mode({}) is None and P.mode({P.ENV: "w8a"}) is None and P.mode({P.ENV: "w8a16x"}) is None
+    assert P.mode({P.ENV: "1"}) == "fp8" and P.mode({P.ENV: " on "}) == "fp8"
+    assert P.mode({P.ENV: "w8a16"}) == "w8a16" and P.mode({P.ENV: " W8A16 "}) == "w8a16"
+    assert P.requested({P.ENV: "w8a16"})
+
+
+def test_w8a16_env_routes_through_runtime(monkeypatch):
+    monkeypatch.setenv(P.ENV, "w8a16")
+    seen = []
+    monkeypatch.setitem(sys.modules, RUNTIME_MOD, types.SimpleNamespace(build_for=lambda m: seen.append(m) or "ok"))
+    m = _patched_ns()["Gemma4MTP"]()
+    m.load_weights([("a", 1)])
+    assert seen == [m] and m._g4_dfp8 == "ok"
+
+
+def test_engine_config_dw8_is_dfp8_with_w8a16():
+    e, d = EngineConfig.load(CONFIG_W8), EngineConfig.load(CONFIG)
+    assert e.raw["image_patches"] == d.raw["image_patches"]
+    assert e.env == {**d.env, P.ENV: "w8a16"} and e.env["VLLM_DISABLE_COMPILE_CACHE"] == "1"
+    assert e.args == d.args and P.mode(e.env) == "w8a16"
+    assert e.raw["name"] == CONFIG_W8 and e.raw["role"] == "variant" and e.raw["admissibility"] == "b"
+    assert e.raw["experiment"] != d.raw["experiment"]
+
+
+# ------------------------------------------------------------------------------------- W8A16 kernel module (CPU)
+def _kmod():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("w8a16_gemv_cpu_test", KERNEL_PATH)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+DRAFT_SHAPES = [(1024, 7680), (3840, 1024), (4096, 1024), (8192, 1024), (1024, 4096), (1024, 8192), (16384, 1024)]
+
+
+def test_kernel_file_found_from_repo_and_image_paths():
+    paths = P.kernel_paths()
+    assert str(KERNEL_PATH) in paths and P.KERNEL_REMOTE in paths
+    assert P.KERNEL_REMOTE == "/repo/kernels/w8a16_gemv.py" and KERNEL_PATH.is_file()
+
+
+def test_kernel_paths_image_layout():
+    # In the image this file runs from /opt/g4patches: the repo mount is the fallback.
+    paths = P.kernel_paths("/opt/g4patches/mtp_draft_fp8.py")
+    assert paths[-1] == "/repo/kernels/w8a16_gemv.py" and len(paths) == len(set(paths))
+
+
+def test_w8a16_plan_covers_every_k_block_and_fills_the_gpu():
+    K8 = _kmod()
+    assert [K8.config_for(m) for m in (1, 2, 16, 17, 32, 33, 64, 512)] == \
+        ["gemv_m1", "dot_m16", "dot_m16", "dot_m32", "dot_m32", "dot_m64", "dot_m64", "dot_m64"]
+    for n, k in DRAFT_SHAPES:
+        for m in (1, 2, 4, 7, 8, 16, 32, 33, 64, 65, 100, 512):
+            p = K8.plan(m, n, k, 188)
+            bk, split, kbps = p["BLOCK_K"], p["split"], p["kb_per_split"]
+            nkb = k // bk
+            assert k % bk == 0 and 1 <= split <= K8.MAX_SPLIT
+            assert (split - 1) * kbps < nkb <= split * kbps  # every split has >= 1 K block, all blocks covered
+            n_tiles, gs, m_tiles = p["grid"]
+            assert gs == split and n_tiles * p["BLOCK_N"] >= n and m_tiles * p["BLOCK_M"] >= m
+            if m > K8.SPLIT_MAX_M:
+                assert split == 1 and p["ws_elems"] == 0
+            if split > 1:
+                assert m_tiles == 1 and p["ws_elems"] == split * m * n and p["tiles"] == n_tiles
+                assert split <= max(1, k // (K8.PARTIAL_DIV * m))
+            if m == 1:  # M = 1 must still occupy every SM
+                assert n_tiles * split >= 188, (n, k, p)
+    # Pure function of the shape: the CUDA-graph launch grid never changes for a given (M, N, K).
+    assert K8.plan(5, 1024, 8192, 188) == K8.plan(5, 1024, 8192, 188)
+    ws, cnt = K8.workspace_need(DRAFT_SHAPES, 188)
+    assert 0 < ws * 4 <= 32 * 2 ** 20 and cnt > 0  # small fp32 workspace
+
+
+def test_w8a16_block_k_falls_back_for_odd_k():
+    K8 = _kmod()
+    assert K8.plan(1, 64, 7680, 188)["BLOCK_K"] == 256
+    assert K8.plan(1, 64, 48, 188)["BLOCK_K"] == 16
+    with pytest.raises(ValueError):
+        K8.plan(1, 64, 40, 188)
+
+
+def test_w8a16_reference_matches_patch_math():
+    t = _torch()
+    K8 = _kmod()
+    W, g = _w()
+    q, s = P.quantize_weight(W)
+    x = t.randn(5, 512, generator=g).to(t.bfloat16)
+    a = K8.reference(x, q, s)
+    b = P.w8a16_ref(x, q.t(), s, t.bfloat16)
+    assert a.shape == (5, 256) and a.dtype == t.bfloat16 and t.equal(a, b)
+    # Weight-only: no activation quant, so closer to the BF16 layer than the FP8xFP8 reference.
+    ref = t.nn.functional.linear(x.float(), W.float())
+    e_w8 = float((b.float() - ref).norm() / ref.norm())
+    e_fp8 = float((P.fp8_linear(x, q.t(), s, None, "reference", t.bfloat16).float() - ref).norm() / ref.norm())
+    assert e_w8 < 0.04 and e_w8 <= e_fp8 + 1e-3
+
+
+def test_w8a16_custom_op_fake_impl_shape():
+    t = _torch()
+    K8 = _kmod()
+    x = t.empty(7, 1024, dtype=t.bfloat16, device="meta")
+    q = t.empty(4096, 1024, dtype=t.float8_e4m3fn, device="meta")
+    s = t.empty(4096, 1, dtype=t.float32, device="meta")
+    y = K8.fake_linear(x, q, s)
+    assert y.shape == (7, 4096) and y.dtype == t.bfloat16 and y.device.type == "meta"
+    op = K8.get_op()
+    assert K8.get_op() is op  # registered once
+    y2 = op(x, q, s)  # meta dispatch -> the fake impl (no kernel)
+    assert y2.shape == (7, 4096) and y2.dtype == t.bfloat16
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    with FakeTensorMode():
+        fy = op(t.empty(33, 1024, dtype=t.bfloat16), t.empty(1024, 1024, dtype=t.float8_e4m3fn),
+                t.empty(1024, 1, dtype=t.float32))
+        assert fy.shape == (33, 1024) and fy.dtype == t.bfloat16
+    # A second load of the file under another module name reuses the registration instead of failing.
+    assert _kmod().get_op() is not None
+
+
+def test_w8a16_launch_without_triton_or_workspace_fails_loud():
+    t = _torch()
+    K8 = _kmod()
+    x = t.zeros(2, 64, dtype=t.bfloat16)
+    q = t.zeros(32, 64, dtype=t.float8_e4m3fn)
+    with pytest.raises((RuntimeError, ValueError)):
+        K8.launch(x, q, t.ones(32))
+
+
+def test_w8a16_convert_fake_draft_on_cpu(monkeypatch):
+    t = _torch()
+    model = _fake_draft()
+    names = [n for n, _ in P.target_layers(model)]
+    keep = dict(model.named_modules())
+    before = {n: keep[n].weight.detach().clone() for n in names}
+    monkeypatch.setenv(P.ENV, "w8a16")
+    summary = P.build_for(model)
+    assert summary["mode"] == "w8a16" and summary["backend"] == "w8a16_reference"
+    assert len(summary["converted"]) == 13 and "w8a16_workspace" not in summary  # CPU: no kernel, no workspace
+    g = t.Generator().manual_seed(4)
+    for n, w in before.items():
+        if n == "model.post_projection":
+            continue
+        mod = keep[n]
+        assert mod.weight.dtype == t.float8_e4m3fn and mod.quant_method.backend == "w8a16_reference"
+        assert mod.weight.t().is_contiguous()  # the kernel's [N, K] row-major operand is a free view
+        x = t.randn(3, w.shape[1], generator=g).to(t.bfloat16)
+        y = mod(x)
+        ref = t.nn.functional.linear(x.float(), w.float())
+        assert y.dtype == t.bfloat16 and float((y.float() - ref).norm() / ref.norm()) < 0.05, n
+
+
+def test_w8a16_check_layer_rows_and_tolerance():
+    t = _torch()
+    W, _ = _w()
+    q, s = P.quantize_weight(W)
+    ok, detail = P.check_layer("w8a16_reference", W, q, s)
+    assert ok, detail
+    assert set(P.CHECK_ROWS) <= set(P.W8A16_CHECK_ROWS) and max(P.W8A16_CHECK_ROWS) > 64
+    ok, detail = P.check_layer("w8a16_reference", W, q, s * 2)  # a scale bug: 2x output
+    assert not ok and "vs bf16" in detail
+    assert P.candidate_backends(t.device("cpu"), mode="w8a16") == ["w8a16_reference"]
+    with pytest.raises(RuntimeError, match="no FP8 backend"):
+        P.convert(_fake_draft(), backends=["bogus"], mode="w8a16")
 
 
 # --------------------------------------------------------------------------------------------------- config
@@ -241,7 +409,7 @@ def test_engine_config_is_lead_plus_patch():
     e, base = EngineConfig.load(CONFIG), EngineConfig.load(BASE)
     assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME]
     assert all(p in A.KNOWN for p in e.raw["image_patches"])
-    assert e.env == {**base.env, P.ENV: "1"}
+    assert e.env == {**base.env, P.ENV: "1", "VLLM_DISABLE_COMPILE_CACHE": "1"}  # D-087: stale AOT draft graph
     assert e.args == base.args
     assert e.raw["role"] == "variant" and e.raw["admissibility"] == "b" and e.raw["name"] == CONFIG
 

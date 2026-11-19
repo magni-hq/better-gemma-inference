@@ -12,7 +12,8 @@ weights (floor ~0.21 ms at 1.46 TB/s). FP8 weights halve the bytes read per pass
 
 Text edits (anchors verbatim from the v0.33.0 file):
   1. after line 58 ``logger = init_logger(__name__)``: module-level ``_g4_dfp8_apply(model)``; returns None unless
-     ``G4_DRAFT_FP8`` is 1/true/on/yes, then loads this file and calls ``build_for(model)``.
+     ``G4_DRAFT_FP8`` is 1/true/on/yes (FP8xFP8) or w8a16 (weight-only), then loads this file and calls
+     ``build_for(model)``.
   2. ``Gemma4MTP.load_weights``, line 593 ``loaded = loader.load_weights(weights, mapper=self.hf_to_vllm_mapper)``:
      followed by ``self._g4_dfp8 = _g4_dfp8_apply(self)``. That is after every checkpoint tensor is in place and
      before vLLM's ``process_weights_after_loading`` (model_loader/utils.py 139-210, which only calls
@@ -50,6 +51,19 @@ the parameter ``weight`` is replaced by the FP8 [K, N] column-major view (``q.t(
 If no CUDA backend passes on the first layer, ``build_for`` raises: a config that asks for FP8 drafting never
 silently runs BF16. A layer that fails a check on an otherwise working backend stays BF16 and is logged.
 
+``G4_DRAFT_FP8=w8a16`` (weight-only, D-088 follow-up): same FP8 weights and scales, but activations stay BF16 and each
+linear is ONE launch of the Triton W8A16 kernel ``kernels/w8a16_gemv.py`` (fp8 -> bf16 upcast in registers, fp32
+accumulation, split-K with an in-kernel deterministic fix-up for small M; see that file). It is registered as the
+custom op ``torch.ops.g4w8a16.linear`` (fake impl -> empty [M, N]), so dynamo/torch.compile treat it as opaque. The
+kernel file is not in the image's patch dir: it is loaded by path from the repo checkout (``/repo/kernels`` in the
+Modal containers, ``<repo>/kernels`` locally). Only backend "w8a16" is tried (CUDA; "w8a16_reference" = fp32
+dequant matmul without activation quant, CPU tests only); if it fails the load-time check on the first layer,
+``build_for`` raises (never falls back to FP8xFP8 or BF16). The check runs M = 1, 7, 33 plus 4, 16, 32, 64, 100 so
+every M-bucket kernel variant is compiled before CUDA-graph capture; the split-K workspace (fp32, ~8 MB) and its
+self-resetting counters are allocated at load. Draft linears have no bias in v0.33.0 (gemma4_mtp.py: pre/post
+projection ``bias=False``, q/o ``bias=config.attention_bias`` = false for the assistant; gemma4.py Gemma4MLP
+``bias=False``); a bias, if present, is one extra add.
+
 Lossless for the served output: the draft only proposes tokens; the target verifies each one (greedy: accepted iff
 equal to the target argmax; sampled: rejection sampling restores the target distribution for any proposal). Only
 acceptance length (speed) can change. Admissibility class (b), like ``mtp_draft_head_q``.
@@ -69,6 +83,8 @@ Risks / unverified (CPU-only authoring; nothing here has run on a GPU inside vLL
   * ``VLLM_BATCH_INVARIANT`` is not honoured for converted layers (warned at load).
   * Weight reload / RL weight sync of the draft is not supported (the new parameters have no weight_loader).
   * Assumes token count >= 1 per call (vLLM pads every draft launch).
+  * w8a16: the Triton kernel, its sm_120 speed, the split-K fix-up's memory ordering and its behaviour under vLLM's
+    torch.compile + CUDA graphs are unverified until kernels/w8a16_gemv_bench.py and a serving run have passed.
 """
 
 from __future__ import annotations
@@ -88,9 +104,17 @@ MIN_SCALE = 1.0 / (FP8_MAX * 512.0)   # vLLM's channel-scale floor (online/fp8.p
 ALIGN = 16                            # CUTLASS / _scaled_mm: N and K multiples of 16
 SKIP_PARTS = ("lm_head", "embed_tokens", "masked_embedding")
 CUDA_BACKENDS = ("cutlass", "torch")
+W8A16_VALUES = ("w8a16",)             # G4_DRAFT_FP8=w8a16: weight-only FP8, BF16 activations, Triton kernel
+W8A16_BACKENDS = ("w8a16", "w8a16_reference")
 TOL_VS_DEQUANT = 0.03                 # backend vs fp32 dequant reference (same quantized operands)
+TOL_W8A16_VS_DEQUANT = 0.01           # w8a16 vs fp32 dequant reference (only output rounding + sum order differ)
 TOL_VS_BF16 = 0.12                    # backend vs the original BF16 layer (catches scale/layout bugs, ~0.03 typ.)
+CHECK_ROWS = (1, 7, 33)
+W8A16_CHECK_ROWS = (1, 4, 7, 16, 32, 33, 64, 100)  # + one M per kernel bucket (compiled before graph capture)
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
+KERNEL_FILE = "w8a16_gemv.py"
+KERNEL_MODULE = "g4_w8a16_gemv"
+KERNEL_REMOTE = "/repo/kernels/" + KERNEL_FILE   # modal_app.REPO_REMOTE: the repo is mounted in every container
 
 # --------------------------------------------------------------------------------------------------- text patch
 HELPER_ANCHOR = "logger = init_logger(__name__)\n"
@@ -98,8 +122,8 @@ HELPER_TEMPLATE = """\
 
 
 {marker} (g4inference-optimization-lab image patch): when {env} is set,
-# the draft's unquantized linears get FP8 weights at load (per-channel scales, per-token
-# activation quant). Unset: upstream.
+# the draft's unquantized linears get FP8 weights at load (per-channel scales; per-token
+# activation quant, or BF16 activations for w8a16). Unset: upstream.
 _G4_DFP8_RUNTIME = {runtime!r}
 
 
@@ -127,7 +151,8 @@ LOAD_NEW = LOAD_ANCHOR + f"        self._g4_dfp8 = _g4_dfp8_apply(self)  {MARKER
 
 def edits(runtime_path: str = RUNTIME_PATH) -> tuple[tuple[str, str], ...]:
     """(anchor, replacement) pairs; anchors occur exactly once in the unpatched file and replacements keep them."""
-    helper = HELPER_TEMPLATE.format(marker=MARKER, env=ENV, on=ON_VALUES, runtime=runtime_path, name=NAME)
+    helper = HELPER_TEMPLATE.format(marker=MARKER, env=ENV, on=ON_VALUES + W8A16_VALUES, runtime=runtime_path,
+                                    name=NAME)
     return ((HELPER_ANCHOR, HELPER_ANCHOR + helper), (LOAD_ANCHOR, LOAD_NEW))
 
 
@@ -164,8 +189,64 @@ if __name__ != "g4patch_" + NAME:
 logger = logging.getLogger("vllm.g4patch." + NAME)
 
 
+def mode(environ=None) -> str | None:
+    """None (unset/other: upstream), "fp8" (1/true/on/yes: FP8 weights + FP8 activations) or "w8a16"."""
+    v = (os.environ if environ is None else environ).get(ENV, "").strip().lower()
+    if v in ON_VALUES:
+        return "fp8"
+    if v in W8A16_VALUES:
+        return "w8a16"
+    return None
+
+
 def requested(environ=None) -> bool:
-    return (os.environ if environ is None else environ).get(ENV, "").strip().lower() in ON_VALUES
+    return mode(environ) is not None
+
+
+def kernel_paths(runtime_path: str = RUNTIME_PATH) -> list[str]:
+    """Where the W8A16 kernel file may live: next to this file (if ever copied), <repo>/kernels when this file runs
+    from the repo (src/g4bench/patches), then the Modal repo mount."""
+    here = pathlib.Path(runtime_path).parent
+    cands = [str(here / KERNEL_FILE)]
+    if here.name == "patches" and here.parent.name == "g4bench" and len(here.parents) >= 3:
+        cands.append(str(here.parents[2] / "kernels" / KERNEL_FILE))   # <repo>/src/g4bench/patches -> <repo>
+    cands.append(KERNEL_REMOTE)
+    out: list[str] = []
+    for c in cands:
+        if c not in out:
+            out.append(c)
+    return out
+
+
+_W8A16 = None       # the loaded kernel module
+_W8A16_OP = None    # torch.ops.g4w8a16.linear (set by load_kernel)
+
+
+def load_kernel(paths=None):
+    """Import kernels/w8a16_gemv.py by path (once per process) and register its custom op. Raises if not found."""
+    global _W8A16, _W8A16_OP
+    if _W8A16 is not None:
+        return _W8A16
+    import importlib.util
+    import sys
+
+    mod = sys.modules.get(KERNEL_MODULE)
+    if mod is None:
+        tried = list(paths or kernel_paths())
+        path = next((p for p in tried if os.path.isfile(p)), None)
+        if path is None:
+            raise RuntimeError(f"{NAME}: W8A16 kernel file not found (tried {tried})")
+        spec = importlib.util.spec_from_file_location(KERNEL_MODULE, path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[KERNEL_MODULE] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except BaseException:
+            sys.modules.pop(KERNEL_MODULE, None)
+            raise
+    _W8A16_OP = mod.get_op()
+    _W8A16 = mod
+    return mod
 
 
 def _fp8():
@@ -206,6 +287,14 @@ def dequant_mm(xq, xs, w_t, ws, out_dtype, bias=None):
     return out.to(out_dtype)
 
 
+def w8a16_ref(x2, w_t, ws, out_dtype, bias=None):
+    """fp32 reference of the weight-only GEMM: x @ (w_t * ws^T) (+ bias), activations NOT quantized."""
+    out = x2.float() @ (w_t.float() * ws.reshape(1, -1).float())
+    if bias is not None:
+        out = out + bias.float()
+    return out.to(out_dtype)
+
+
 def _vllm_ops():
     try:
         from vllm import _custom_ops as ops
@@ -224,6 +313,14 @@ def fp8_linear(x, w_t, ws, bias, backend: str, out_dtype, ops=None):
     elif backend == "torch":
         xq, xs = quantize_act(x2)
         out = torch._scaled_mm(xq, w_t, scale_a=xs, scale_b=ws.view(1, -1), bias=bias, out_dtype=out_dtype)
+    elif backend == "w8a16":
+        out = _W8A16_OP(x2, w_t.t(), ws)          # one Triton launch; w_t.t() is the contiguous FP8 [N, K]
+        if out.dtype != out_dtype:
+            out = out.to(out_dtype)
+        if bias is not None:
+            out = out + bias
+    elif backend == "w8a16_reference":
+        out = w8a16_ref(x2, w_t, ws, out_dtype, bias)
     elif backend == "reference":
         xq, xs = quantize_act(x2)
         out = dequant_mm(xq, xs, w_t, ws, out_dtype, bias)
@@ -251,10 +348,14 @@ def _rel(a, b) -> float:
     return float((a - b).norm() / b.norm().clamp_min(1e-12))
 
 
-def check_layer(backend: str, W, q, s, ops=None, rows=(1, 7, 33), seed: int = 0) -> tuple[bool, str]:
+def check_layer(backend: str, W, q, s, ops=None, rows=None, seed: int = 0) -> tuple[bool, str]:
     """Run the backend on random activations (outside graph capture) against the fp32 dequant reference and the
     original BF16 layer. (ok, detail)."""
     N, K = W.shape
+    weight_only = backend in W8A16_BACKENDS
+    if rows is None:
+        rows = W8A16_CHECK_ROWS if weight_only else CHECK_ROWS
+    tol1 = TOL_W8A16_VS_DEQUANT if weight_only else TOL_VS_DEQUANT
     g = torch.Generator(device=W.device).manual_seed(seed)
     w_t = q.t()
     worst = (0.0, 0.0)
@@ -266,16 +367,21 @@ def check_layer(backend: str, W, q, s, ops=None, rows=(1, 7, 33), seed: int = 0)
             return False, f"{type(e).__name__}: {e}"
         if got.shape != (m, N) or got.dtype != W.dtype or not bool(torch.isfinite(got).all()):
             return False, f"bad output {tuple(got.shape)} {got.dtype}"
-        xq, xs = quantize_act(x)
-        r1 = _rel(got, dequant_mm(xq, xs, w_t, s, torch.float32))
+        if weight_only:
+            r1 = _rel(got, w8a16_ref(x, w_t, s, torch.float32))
+        else:
+            xq, xs = quantize_act(x)
+            r1 = _rel(got, dequant_mm(xq, xs, w_t, s, torch.float32))
         r2 = _rel(got, torch.nn.functional.linear(x.float(), W.float()))
         worst = (max(worst[0], r1), max(worst[1], r2))
-        if r1 > TOL_VS_DEQUANT or r2 > TOL_VS_BF16:
+        if r1 > tol1 or r2 > TOL_VS_BF16:
             return False, f"M={m}: rel err {r1:.4f} vs dequant, {r2:.4f} vs bf16"
     return True, f"rel err <= {worst[0]:.4f} vs dequant, {worst[1]:.4f} vs bf16"
 
 
-def candidate_backends(device, ops=None) -> list[str]:
+def candidate_backends(device, ops=None, mode: str = "fp8") -> list[str]:
+    if mode == "w8a16":
+        return ["w8a16"] if device.type == "cuda" else ["w8a16_reference"]
     if device.type != "cuda":
         return ["reference"]
     out = []
@@ -317,18 +423,23 @@ def convert_layer(mod, q, s, method) -> None:
     mod.quant_method = method
 
 
-def convert(model, backends: list[str] | None = None, ops=None) -> dict:
+def convert(model, backends: list[str] | None = None, ops=None, mode: str = "fp8") -> dict:
     """Quantize and swap every target layer of ``model``. Returns a summary dict (also the hook's return value)."""
     layers = target_layers(model)
-    summary = {"converted": [], "kept": [], "backend": None, "bytes_before": 0, "bytes_after": 0}
+    summary = {"converted": [], "kept": [], "backend": None, "bytes_before": 0, "bytes_after": 0, "mode": mode}
     if not layers:
         return summary
     if os.environ.get("VLLM_BATCH_INVARIANT", "").strip() not in ("", "0"):
         logger.warning("%s: VLLM_BATCH_INVARIANT is set; converted draft linears are not batch-invariant", NAME)
     device = layers[0][1].weight.device
-    if ops is None and device.type == "cuda":
+    if ops is None and device.type == "cuda" and mode != "w8a16":
         ops = _vllm_ops()
-    pending = list(candidate_backends(device, ops) if backends is None else backends)
+    pending = list(candidate_backends(device, ops, mode) if backends is None else backends)
+    if "w8a16" in pending:
+        kern = load_kernel()
+        shapes = sorted({tuple(m.weight.shape) for _, m in layers})
+        # Before any graph capture: the kernel itself only ever allocates its output.
+        summary["w8a16_workspace"] = kern.ensure_workspace(device, shapes)
     failures: list[str] = []
     with torch.no_grad():
         for full, mod in layers:
@@ -368,12 +479,12 @@ def build_for(model) -> dict | None:
     if type(model).__name__ != "Gemma4MTP":
         logger.warning("%s: %s set but model is %s, not Gemma4MTP; inactive", NAME, ENV, type(model).__name__)
         return None
-    summary = convert(model)
+    summary = convert(model, mode=mode())
     if not summary["converted"]:
         raise RuntimeError(f"{NAME}: {ENV} set but no draft linear could be converted ({summary['kept']})")
     mib = 2 ** 20
-    logger.info("%s: %d draft linears -> FP8 (backend %s), %.1f MiB -> %.1f MiB (saved %.1f MiB); kept BF16: %s",
-                NAME, len(summary["converted"]), summary["backend"], summary["bytes_before"] / mib,
+    logger.info("%s: %d draft linears -> FP8 weights (mode %s, backend %s), %.1f MiB -> %.1f MiB (saved %.1f MiB); kept BF16: %s",
+                NAME, len(summary["converted"]), summary["mode"], summary["backend"], summary["bytes_before"] / mib,
                 summary["bytes_after"] / mib, (summary["bytes_before"] - summary["bytes_after"]) / mib,
                 summary["kept"] or "none")
     if summary["backend"] == "reference":
