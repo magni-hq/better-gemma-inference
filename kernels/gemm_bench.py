@@ -30,6 +30,8 @@ DECODE_M = [4, 7, 14, 28, 56, 112, 448]   # spec-decode verify: requests x (dept
 PREFILL_M = [1024, 3072]
 if os.environ.get("G4_GEMM_QUICK"):  # cuBLAS-version comparisons: one decode and two prefill sizes
     DECODE_M, PREFILL_M = [28], [1024, 3072]
+if len(sys.argv) > 1 and sys.argv[1].startswith("--m="):  # D-097: explicit M list, e.g. --m=820,900,1024
+    DECODE_M, PREFILL_M = [], [int(x) for x in sys.argv[1][4:].split(",") if x]
 AUTOTUNE_M: list[int] = []  # run 1 (20261111T170723Z): max-autotune never beat cuBLAS (0.33-1.01x); skipped
 COLD_BYTES = 768 * 1024**2  # > 5x the 128 MB L2
 
