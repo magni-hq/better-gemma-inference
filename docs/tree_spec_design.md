@@ -268,3 +268,29 @@ the serving gate (8 greedy probes, near-ties only) applies unchanged.
    draft multi-pass FULL graph per (R, B). Serving A/B vs the chain at 1K / 8K × c = 1, 2, 4.
 2. 3b EAGLE-2 dynamic tree on device (per-pass top-B frontier, final top-N, chain-first renumbering kernel); tune
    B, K, N per batch size from `spec_stats`-style acceptance logs.
+
+## 13. Phase 2 milestone 1 as implemented (leaf siblings)
+
+Image patches (experimental image, all gated by `G4_TREE_BUDGETS`; unset = upstream byte-for-byte):
+`tree_spec` (model_runner.py, also the shared runtime with verbatim copies of the Phase 1 kernels and the
+acceptance kernel), `tree_attn` (triton_attn.py, after `prefill_attn_g4`), `tree_draft` (target-dependent AR
+speculator, after `mtp_draft_prefill_last`), `tree_draft_graphs` (draft decode graph capture for depth D).
+Configs `vllm-0.33.0-v2-lead-tree1` (k = 4, N = 48) and `-tree1-k2` (k = 2, N = 24): the lead plus trees at 1-2
+requests, the lead's 12-chain at 3-4.
+
+* Tree shape: chain 1..12, then for chain depth d the rank-2..k candidates as leaves under chain node d − 1
+  (`leaf_template`). Candidates = `DraftHeadQ` stats top-8 (`enable_stats`, written inside the draft graphs keyed by
+  `current_draft_step`); a missing candidate becomes an inert duplicate of the chain token.
+* Step routing (host, `inputs`): tree requests = the requests with drafts (they lead the batch); a step is
+  tree-routed iff one carries a tree or its draft count is a budget (so uniform 1 + N batches always match the
+  tree-captured FULL graphs). Chain-drafted requests inside a tree step use chain topology.
+* Attention: pure tree batches run only the tree kernel; mixed batches (tree requests + a prefill chunk) run the
+  upstream path for the whole batch and then overwrite the tree requests' rows. Splits per (layer type, requests,
+  nodes): power of two for ~2 × SMs, ≤ 16, trimmed on the device by `G4_TREE_MIN_SPLIT_TOKENS` (128); workspace
+  preallocated at load for the largest tree batch. Capture: the shape rule "q_len − 1 is a budget".
+* Sampling: vLLM's `gumbel_sample` at temperature 0 (the plain greedy argmax kernel) per logits row, then the
+  acceptance walk; only for propose steps where every request is greedy without logits processing, logprobs or
+  structured output (else the upstream N-chain for that step).
+* After sampling: compaction (both layer classes, block tables taken from the step's attention metadata), then
+  the draft's first row is moved to the accepted leaf and forced onto the 1-row draft prefill.
+* Logs `g4bench tree_spec: {mean_accepted, sibling_accept_rate, accepted_hist}` every `G4_TREE_LOG_EVERY` steps.

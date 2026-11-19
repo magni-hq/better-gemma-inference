@@ -1,0 +1,550 @@
+"""Tree speculation image patches (tree_spec / tree_attn / tree_draft / tree_draft_graphs): anchors and idempotency on
+verbatim excerpts, the runtime's host logic (config, tree shapes, step rows, position rewrite, acceptance twin,
+candidate placement, draft-row fix, capture routing), the verbatim kernel copies, launch signatures, wiring and
+the engine configs. CPU only. Set G4_VLLM_SRC=<pinned vllm package dir> to also apply the whole patch chain to the
+real upstream files (anchors + compile)."""
+import ast
+import importlib.util
+import os
+import pathlib
+import random
+import shutil
+import sys
+import types
+
+import pytest
+
+from g4bench.config import EngineConfig
+from g4bench.images import VLLM_PATCHES, VLLM_PATCHES_EXP
+from g4bench.paths import REPO
+from g4bench.patches import apply as A
+from g4bench.patches import tree_attn as PA
+from g4bench.patches import tree_draft as PD
+from g4bench.patches import tree_draft_graphs as PG
+from g4bench.patches import tree_spec as P
+
+torch = pytest.importorskip("torch")
+np = pytest.importorskip("numpy")
+
+PATCH_DIR = REPO / "src" / "g4bench" / "patches"
+KDIR = REPO / "kernels"
+
+
+def _load_kernel_mod(name, fname):
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, KDIR / fname)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    spec.loader.exec_module(mod)
+    return mod
+
+
+KT = _load_kernel_mod("tree_spec", "tree_spec.py")
+
+# ------------------------------------------------------------------------------------------------ excerpts
+RUNNER_EXCERPT = '''\
+import torch
+
+
+class LoRAModelRunnerMixin:
+    pass
+
+
+class GPUModelRunner(LoRAModelRunnerMixin):
+    def load_model(self):
+        if True:
+            if True:
+                with self.ctx():
+                    self.speculator.load_model(self.model)
+                    eplb_models_added = 1
+
+    def sample(self, logits, input_batch, invalid_drafts):
+        if input_batch.num_reqs == 0:
+            sampler_output = None
+        else:
+            # Rejection sampling for spec decoding.
+            assert self.rejection_sampler is not None
+            assert self.speculator is not None
+            sampler_output = self.rejection_sampler(
+                logits,
+                input_batch,
+                # Draft logits are needed for probabilistic rejection sampling.
+                self.speculator.draft_logits,
+                invalid_drafts,
+            )
+        return sampler_output
+
+    def execute_model(self, input_batch):
+        if True:
+            block_tables, slot_mappings = self.prepare_attn(input_batch)
+            return block_tables
+
+    def sample_tokens(self, hidden_states, input_batch, grammar_output, attn_metadata, num_spec_tokens):
+        sampler_output, num_sampled, num_rejected = self.sample(
+            hidden_states, input_batch, grammar_output
+        )
+        if self.speculator is not None:
+            if True:
+                draft_tokens = self.speculator.propose(
+                    input_batch,
+                    num_speculative_tokens=num_spec_tokens,
+                    dp_sync_state=None,
+                )
+            self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+        return sampler_output
+'''
+
+ATTN_EXCERPT = '''\
+logger = init_logger(__name__)
+
+
+class TritonAttentionImpl:
+    def forward(self, layer, query, key, value, kv_cache, attn_metadata, output):
+        key_cache = value_cache = None
+        mm_prefix_range_tensor = attn_metadata.mm_prefix_range_tensor
+
+        if attn_metadata.g4_pfa is not None:  # g4bench:prefill_attn_g4
+            g4_rest = _g4_pfa().run_prefill(self, query, key_cache, value_cache, output, attn_metadata)
+            if g4_rest is not None:
+                if g4_rest.num_reqs == 0:
+                    return output
+                num_actual_tokens = g4_rest.num_tokens
+
+        unified_attention(
+            q=query,
+            mm_prefix_clamp_sliding_window=getattr(
+                layer, "mm_prefix_clamp_sliding_window", False
+            ),
+        )
+
+        return output
+'''
+
+SPEC_EXCERPT = '''\
+logger = init_logger(__name__)
+
+
+class S:
+    def propose(self, input_batch, num_reqs, num_tokens_padded):
+        prepare_prefill_inputs()
+
+        if self.pcp_manager is not None:
+            self.pcp_manager.prepare_draft_prefill(
+                input_batch, self.input_buffers.input_ids[:num_tokens_padded]
+            )
+
+    def _g4_use_last_token_prefill(self, prefill_batch_desc, max_query_len, dummy_run, is_profile):
+        on = True
+        return (
+            on
+            and not dummy_run
+            and prefill_batch_desc.cg_mode != CUDAGraphMode.FULL
+            and self.prefill_cudagraph_manager is not None
+            and int(max_query_len) > self.num_speculative_steps + 1
+        )
+'''
+
+GRAPHS_EXCERPT = '''\
+from dataclasses import dataclass
+
+
+@dataclass(frozen=True)
+class SpeculatorBatchDescriptor(BatchExecutionDescriptor):
+    num_speculative_tokens: int = 0
+
+
+class M:
+    def capture(self, dense_schedule, descs):
+        if True:
+            self._capture_descs = {
+                mode: [
+                    (d, k)
+                    for d in ds
+                    for k in sorted(set(dense_schedule) - {0, 1}, reverse=True)
+                ]
+                for mode, ds in descs.items()
+            }
+            return self._capture_descs
+'''
+
+
+@pytest.mark.parametrize("mod,src", [(P, RUNNER_EXCERPT), (PA, ATTN_EXCERPT), (PD, SPEC_EXCERPT),
+                                     (PG, GRAPHS_EXCERPT)])
+def test_patch_applies_once_compiles_and_is_idempotent(mod, src):
+    out, changed = mod.patch_text(src)
+    assert changed and mod.MARKER in out
+    compile(out, mod.NAME, "exec")
+    again, changed2 = mod.patch_text(out)
+    assert again == out and not changed2
+    with pytest.raises(Exception):
+        mod.patch_text(src.replace("logger = init_logger(__name__)\n", "").replace(
+            "class GPUModelRunner(LoRAModelRunnerMixin):", "class X:").replace(
+            "@dataclass(frozen=True)\n", ""))
+
+
+def test_runner_edits_land_where_expected():
+    out, _ = P.patch_text(RUNNER_EXCERPT, runtime_path="/opt/g4patches/tree_spec.py")
+    assert "_G4_TREE_RUNTIME = '/opt/g4patches/tree_spec.py'" in out
+    assert out.index('_g4_tree_hook("bind", self)') > out.index("self.speculator.load_model(self.model)")
+    assert out.index('_g4_tree_hook("inputs"') > out.index("self.prepare_attn(input_batch)")
+    assert '"sample", self, logits, input_batch, invalid_drafts\n            ) or self.rejection_sampler(' in out
+    assert out.index('_g4_tree_hook("compact"') > out.index("hidden_states, input_batch, grammar_output")
+    assert out.index('_g4_tree_hook("proposed"') < out.index("self.req_states.draft_tokens[input_batch.idx_mapping]")
+    assert '"draft_steps", self, input_batch, num_spec_tokens\n                    )\n                    or num_spec_tokens,' \
+        in out
+
+
+def test_runner_hooks_are_inert_without_env(monkeypatch):
+    """Execute the patched excerpt's loader: G4_TREE_BUDGETS unset -> runtime None, every hook returns None."""
+    monkeypatch.delenv(P.ENV, raising=False)
+    out, _ = P.patch_text(RUNNER_EXCERPT, runtime_path=str(PATCH_DIR / "tree_spec.py"))
+    ns = {"LoRAModelRunnerMixin": object}
+    exec(compile(out.replace("import torch\n", ""), "runner", "exec"), ns)
+    assert ns["_g4_tree_rt"]() is None and ns["_g4_tree_hook"]("sample", 1, 2, 3, 4) is None
+
+
+def test_attn_and_draft_edits_use_prior_patch_text():
+    out, _ = PA.patch_text(ATTN_EXCERPT)
+    pre = out.index("g4_tree = None  # g4bench:tree_attn")
+    assert pre < out.index("if attn_metadata.g4_pfa is not None:")
+    assert out.count("_g4_tree_rt().attn_run(") == 3  # pure early return, pfa early return, final return
+    assert out.rstrip().endswith("return output")
+    sp, _ = PD.patch_text(SPEC_EXCERPT)
+    assert sp.index('hook("fix_prefill"') < sp.index("if self.pcp_manager is not None:")
+    assert sp.count("_g4_tree_last_row()") == 3  # def + two guard alternatives
+
+
+def test_draft_graph_ks_mapping(monkeypatch):
+    out, _ = PG.patch_text(GRAPHS_EXCERPT)
+    ns = {"BatchExecutionDescriptor": object}
+    exec(compile(out, "graphs", "exec"), ns)
+    f = ns["_g4_tree_draft_ks"]
+    monkeypatch.delenv("G4_TREE_BUDGETS", raising=False)
+    assert f([0, 48, 48, 12, 8, 4]) == {0, 48, 12, 8, 4}
+    monkeypatch.setenv("G4_TREE_BUDGETS", "48")
+    assert f([0, 48, 48, 12, 8, 4]) == {0, 12, 8, 4}
+    monkeypatch.setenv("G4_TREE_DEPTH", "10")
+    assert f([0, 48, 8]) == {0, 10, 8}
+    assert f([0, 8]) == {0, 8}
+    assert ns["M"]().capture([0, 48, 8], {"full": ["d"]}) == {"full": [("d", 10), ("d", 8)]}
+
+
+@pytest.mark.skipif(not os.environ.get("G4_VLLM_SRC"), reason="set G4_VLLM_SRC to the pinned vllm package dir")
+def test_full_chain_on_upstream(tmp_path):
+    pkg = tmp_path / "vllm"
+    shutil.copytree(os.environ["G4_VLLM_SRC"], pkg)
+    for name in ("mtp_draft_prefill_last", "splitk_per_group", "prefill_attn_g4", "spec_stats", "tree_spec",
+                 "tree_attn", "tree_draft", "tree_draft_graphs"):
+        A.apply(name, pkg)
+
+
+# ------------------------------------------------------------------------------------------------ wiring
+def test_registered_in_experimental_image_after_their_prerequisites():
+    for name in (P.NAME, PA.NAME, PD.NAME, PG.NAME):
+        assert name in A.KNOWN and name in VLLM_PATCHES_EXP and name not in VLLM_PATCHES
+        mod = A.load_patch(name)
+        assert mod.MODULE == "vllm"
+    order = list(VLLM_PATCHES_EXP)
+    assert order.index("prefill_attn_g4") < order.index(PA.NAME)
+    assert order.index("mtp_draft_prefill_last") < order.index(PD.NAME)
+    assert order.index("spec_stats") < order.index(P.NAME)
+
+
+@pytest.mark.parametrize("name,n,k", [("vllm-0.33.0-v2-lead-tree1", 48, 4), ("vllm-0.33.0-v2-lead-tree1-k2", 24, 2)])
+def test_tree_configs_are_lead_plus_tree(name, n, k):
+    import json
+    e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    env = dict(e.env)
+    assert env.pop(P.ENV) == str(n) and env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
+    assert env["G4_DRAFT_PREFILL_LAST"] == "1" and env["G4_DRAFT_HEAD_Q"]
+    sc = lambda c: json.loads(next(a[1] for a in c.args if a[0] == "--speculative-config"))  # noqa: E731
+    s, b = sc(e), sc(base)
+    assert s["num_speculative_tokens"] == n and s["num_speculative_tokens_per_batch_size"][0] == [1, 2, n]
+    assert s["num_speculative_tokens_per_batch_size"][1:] == [[3, 4, 12]] + b["num_speculative_tokens_per_batch_size"][1:]
+    others = [a for a in e.args if a[0] != "--speculative-config"]
+    assert others == [a for a in base.args if a[0] != "--speculative-config"]
+    cfg = P.TreeConfig(e.env)
+    assert cfg.budgets == (n,) and cfg.k == {n: k} and cfg.depth == 12
+
+
+# ------------------------------------------------------------------------------------------------ config / shapes
+def test_tree_config_validation():
+    c = P.TreeConfig({P.ENV: "24, 48", "G4_TREE_SPLITS_GLOBAL": "4"})
+    assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "auto"}
+    assert c.min_split_tokens == 128 and c.log_every == 200
+    for bad in ("", "12", "50", "108", "x"):
+        with pytest.raises(ValueError):
+            P.TreeConfig({P.ENV: bad})
+    with pytest.raises(ValueError):
+        P.TreeConfig({P.ENV: "24", "G4_TREE_SPLITS_SLIDING": "0"})
+
+
+@pytest.mark.parametrize("k", [2, 4, 8])
+def test_leaf_template_matches_reference_semantics(k):
+    D = 12
+    par = P.leaf_template(D, k)
+    assert len(par) == 1 + D * k
+    t = KT.Tree(list(range(len(par))), par)        # validates topological order
+    assert t.depth[1:D + 1] == list(range(1, D + 1))
+    for d in range(1, D + 1):
+        sibs = [D + (d - 1) * (k - 1) + j + 1 for j in range(k - 1)]
+        assert all(par[s] == d - 1 and t.depth[s] == d and not t.children(s) for s in sibs)
+    depth, anc = P.depth_anc(par)
+    assert depth == t.depth and anc == KT.ancestor_mask_words(t)
+
+
+def test_step_rows_and_position_delta():
+    tm = {24: P.Shape(P.leaf_template(12, 2))}
+    chain = P.Shape(P.chain_parents(128))
+    dep, par, anc, delta = P.step_rows([1, 0, 1], [24, 0, 24], [25, 13, 20], tm, chain)
+    assert dep.shape == (58,) and anc.shape == (58, 4)
+    assert dep[:25].tolist() == tm[24].depth.tolist() and dep[25:38].tolist() == list(range(13))
+    assert dep[38:].tolist() == tm[24].depth[:20].tolist()          # truncated tree = node prefix
+    assert (delta[25:38] == 0).all() and delta[:13].tolist() == [0] * 13 and delta[13] == 13 - 1
+    assert par[25] == -1 and par[26] == 0
+    with pytest.raises(RuntimeError):
+        P.step_rows([1], [24], [26], tm, chain)
+
+
+# ------------------------------------------------------------------------------------------------ runtime host
+class _Buf:
+    def __init__(self, n=64):
+        self.positions = torch.arange(n, dtype=torch.int64) + 100
+        self.input_ids = torch.arange(n, dtype=torch.int32) + 1000
+
+
+def _runtime(budget="24"):
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: budget}))
+    mt, mr = 256, 8
+    rt.depth_b = torch.zeros(mt, dtype=torch.int32)
+    rt.parent_b = torch.full((mt,), -1, dtype=torch.int32)
+    rt.anc_b = torch.zeros((mt, 4), dtype=torch.int32)
+    rt.delta_b = torch.zeros(mt, dtype=torch.int64)
+    rt.slot_kind = np.zeros(mr, dtype=np.int8)
+    rt.slot_n = np.zeros(mr, dtype=np.int32)
+    rt.width = 25
+    rt.max_tree_reqs = 2
+    rt.bound = True
+    return rt
+
+
+def _batch(nd, idx, extra_q=()):
+    nd = np.asarray(list(nd) + [0] * len(extra_q), dtype=np.int32)
+    q = np.asarray([x + 1 for x in nd[:len(nd) - len(extra_q)]] + list(extra_q), dtype=np.int32)
+    return types.SimpleNamespace(num_reqs=len(nd), num_draft_tokens_per_req=nd, num_draft_tokens=int(nd.sum()),
+                                 idx_mapping_np=np.asarray(idx), num_scheduled_tokens=q)
+
+
+def test_inputs_routing_rows_and_positions():
+    rt = _runtime()
+    runner = types.SimpleNamespace(input_buffers=_Buf(128))
+    # chain-only step (counts 12, no tree slots): upstream
+    rt.inputs(runner, _batch([12], [0]))
+    assert rt.step is P.NOT_TREE
+    # tree slot 3 + chain slot 5 (both drafted), then a prefill
+    rt.slot_kind[3], rt.slot_n[3] = 1, 24
+    pos0 = runner.input_buffers.positions.clone()
+    rt.inputs(runner, _batch([24, 12], [3, 5], extra_q=[30]))
+    st = rt.step
+    assert isinstance(st, P.TreeStep) and st.n_tree == 2 and not st.pure and st.max_nodes == 25 and st.sample_tree
+    tmpl = rt.templates[24]
+    assert rt.depth_b[:25].tolist() == tmpl.depth.tolist() and rt.parent_b[:25].tolist() == tmpl.parent.tolist()
+    shift = torch.arange(25) - torch.from_numpy(tmpl.depth).long()
+    assert torch.equal(runner.input_buffers.positions[:25], pos0[:25] - shift)
+    assert torch.equal(runner.input_buffers.positions[25:], pos0[25:])  # chain + prefill rows untouched
+    assert rt.max_path == 13
+    # budget count without tree slot (graph consistency): routed, upstream sampler
+    rt.slot_kind[:] = 0
+    rt.inputs(runner, _batch([24], [1]))
+    assert isinstance(rt.step, P.TreeStep) and rt.step.pure and not rt.step.sample_tree
+    with pytest.raises(RuntimeError):
+        rt.slot_kind[2] = 1
+        rt.inputs(runner, _batch([0, 24], [4, 2]))  # drafts not leading the batch
+
+
+def test_attn_plan_capture_rule_and_draft_layers():
+    rt = _runtime("24,48")
+    md = types.SimpleNamespace(max_query_len=49, seq_lens=torch.zeros(3))
+    target, draft = types.SimpleNamespace(), types.SimpleNamespace(kv_sharing_target_layer_name="x")
+    rt.step = None
+    p = rt.attn_plan(None, target, md)
+    assert p.pure and p.n_tree == 3 and p.max_nodes == 49
+    assert rt.attn_plan(None, draft, md) is None
+    assert rt.attn_plan(None, target, types.SimpleNamespace(max_query_len=13, seq_lens=torch.zeros(3))) is None
+    rt.step = P.NOT_TREE
+    assert rt.attn_plan(None, target, md) is None
+
+
+def test_proposed_places_candidates_and_flags_slots():
+    rt = _runtime("24")
+    n, D = 2, 12
+    ids = torch.full((8, D, 8), -1, dtype=torch.int32)
+    ids[:n, :, 0] = torch.arange(D)[None, :] + 1           # rank 1 = chain
+    ids[:n, :, 1] = torch.arange(D)[None, :] + 500         # rank 2
+    ids[1, 3, 1] = -1                                       # missing candidate
+    rt.dstats = {"ids": ids}
+    rt.propose_tree, rt.propose_n = True, 24
+    draft = torch.zeros((n, 24), dtype=torch.int64)
+    draft[:, :D] = torch.arange(D) + 1
+    rt.proposed(None, types.SimpleNamespace(num_reqs=n, idx_mapping_np=np.array([4, 6])), draft, 24)
+    assert draft[0, D:].tolist() == list(range(500, 512))
+    assert draft[1, D + 3].item() == draft[1, 3].item()     # inert duplicate of the chain token
+    assert rt.slot_kind[[4, 6]].tolist() == [1, 1] and rt.slot_n[4] == 24
+    t = KT.Tree([0] + draft[0].tolist(), P.leaf_template(12, 2))  # distinct siblings -> valid tree
+    assert t.n == 25
+    rt.propose_tree = False
+    rt.proposed(None, types.SimpleNamespace(num_reqs=1, idx_mapping_np=np.array([4])), draft, 12)
+    assert rt.slot_kind[4] == 0
+
+
+def test_draft_steps_eligibility():
+    rt = _runtime("24")
+    temp = np.zeros(8, dtype=np.float32)
+    ss = types.SimpleNamespace(temperature=types.SimpleNamespace(np=temp), num_logprobs=np.full(8, -1))
+    runner = types.SimpleNamespace(sampler=types.SimpleNamespace(sampling_states=ss,
+                                                                 needs_logits_processing=np.zeros(8, bool)))
+    b = types.SimpleNamespace(num_reqs=2, idx_mapping_np=np.array([0, 1]), has_structured_output_reqs=False)
+    assert rt.draft_steps(runner, b, 12) is None and not rt.propose_tree
+    assert rt.draft_steps(runner, b, 24) == 12 and rt.propose_tree and rt.propose_n == 24
+    temp[1] = 0.7
+    assert rt.draft_steps(runner, b, 24) is None and not rt.propose_tree
+    temp[1] = 0.0
+    b3 = types.SimpleNamespace(num_reqs=3, idx_mapping_np=np.array([0, 1, 2]), has_structured_output_reqs=False)
+    assert rt.draft_steps(runner, b3, 24) is None
+
+
+def test_fix_prefill_points_draft_row_at_accepted_leaf():
+    rt = _runtime("24")
+    rt.verified_tree, rt.n_draft = True, 2
+    # request 0: tree, accepted path 0 -> 1 -> 14 (a sibling, a = 2); request 1: chain prefix a = 1; request 2:
+    # non-draft (prefill) row untouched
+    path = torch.zeros((3, 25), dtype=torch.int32)
+    path[0, :3] = torch.tensor([0, 1, 14])
+    path[1, :2] = torch.tensor([0, 1])
+    acc = torch.tensor([2, 1, 0], dtype=torch.int32)
+    ctx = torch.tensor([50, 70, 90], dtype=torch.int32)
+    rt.last = (path, acc, ctx)
+    qsl = torch.tensor([0, 25, 50, 80], dtype=torch.int32)
+    buf = _Buf(128)
+    lti = torch.tensor([0 + 2, 25 + 1, 79], dtype=torch.int64)   # upstream: q0 + query_len - num_rejected - 1
+    buf.input_ids[lti] = torch.tensor([7, 8, 9], dtype=torch.int32)  # bonus / next tokens written upstream
+    spec = types.SimpleNamespace(last_token_indices=lti, input_buffers=buf)
+    rt.fix_prefill(spec, types.SimpleNamespace(query_start_loc=qsl), 3)
+    assert lti.tolist() == [14, 26, 79]
+    assert buf.input_ids[14].item() == 7 and buf.input_ids[26].item() == 8 and buf.input_ids[79].item() == 9
+    assert buf.positions[14].item() == 52 and buf.positions[26].item() == 71
+
+
+# ------------------------------------------------------------------------------------------------ acceptance
+def test_accept_reference_matches_tree_walk_and_greedy_counts():
+    rnd = random.Random(3)
+    D, k = 12, 3
+    par = P.leaf_template(D, k)
+    reqs = []
+    for r in range(5):
+        T = len(par) if r != 3 else 20                      # one truncated tree
+        toks = [rnd.randrange(4) for _ in range(T)]
+        # distinct siblings: sibling j of chain depth d gets a token different from the chain token
+        for d in range(1, D + 1):
+            for j in range(k - 1):
+                i = D + (d - 1) * (k - 1) + j + 1
+                if i < T:
+                    toks[i] = 10 + j + (toks[d] % 1) * 0
+        argmax = [rnd.choice([toks[min(i + 1, T - 1)], 10, 11, 99]) for i in range(T)]
+        reqs.append((toks, argmax, T))
+    reqs.append(([5], [42], 1))                              # non-draft request (one logits row)
+    cu_l, cu_q, tok, am, prow = [0], [0], [], [], []
+    for toks, argmax, T in reqs:
+        cu_l.append(cu_l[-1] + T)
+        cu_q.append(cu_q[-1] + T)
+        tok += toks
+        am += argmax
+        prow += par[:T] if T > 1 else [-1]
+    sampled, ns, path, acc = P.accept_reference(am, tok, cu_l, cu_q, prow, 25)
+    for r, (toks, argmax, T) in enumerate(reqs):
+        t = KT.Tree(toks, par[:T] if T > 1 else [-1])
+        p_ref, out_ref = KT.accept_greedy(t, argmax)
+        a = len(p_ref) - 1
+        assert int(acc[r]) == a and int(ns[r]) == a + 1
+        assert sampled[r, :a + 1].tolist() == out_ref and path[r, :a + 1].tolist() == p_ref
+
+
+def test_leaf_tree_decoding_equals_greedy():
+    """End to end with the runtime's acceptance twin and leaf trees: emitted stream == plain greedy decoding."""
+    def target(prefix):
+        return (sum((i + 5) * x for i, x in enumerate(prefix[-5:])) * 40503 >> 3) % 9
+
+    D, k = 12, 3
+    par = P.leaf_template(D, k)
+    seq, steps = [1, 4, 2], 0
+    greedy = list(seq)
+    while len(greedy) < 150:
+        greedy.append(target(greedy))
+    while len(seq) < 150:
+        rnd = random.Random(len(seq))
+        root, committed = seq[-1], seq[:-1]
+        chain = []
+        for _ in range(D):  # imperfect draft: right 70 % of the time; rank 2 = the truth otherwise
+            truth = target(seq + chain)
+            chain.append(truth if rnd.random() < 0.7 else (truth + 1) % 9)
+        toks = [root] + chain
+        for d in range(1, D + 1):
+            truth = target(seq + chain[:d - 1])
+            cands = [x for x in [truth, (truth + 2) % 9, (truth + 3) % 9, (truth + 4) % 9] if x != chain[d - 1]]
+            toks += cands[:k - 1]
+        t = KT.Tree(toks, par)
+        am = [target(committed + [root] + t.path_tokens(i)) for i in range(t.n)]
+        sampled, ns, _, _ = P.accept_reference(am, toks, [0, t.n], [0, t.n], par, D + 2)
+        seq += sampled[0, :int(ns[0])].tolist()
+        steps += 1
+    assert seq[:150] == greedy[:150] and steps < 60
+
+
+# ------------------------------------------------------------------------------------------------ kernels
+def _fn_src(path, name):
+    tree = ast.parse(pathlib.Path(path).read_text(encoding="utf-8"))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.FunctionDef) and node.name == name:
+            return ast.dump(node)
+    raise AssertionError(f"{name} not in {path}")
+
+
+@pytest.mark.parametrize("name,src", [("_tree_attn_partial", "tree_verify_attn.py"),
+                                      ("_tree_attn_merge", "tree_verify_attn.py"),
+                                      ("_tree_kv_compact", "tree_kv_compact.py")])
+def test_runtime_kernels_are_verbatim_copies(name, src):
+    assert _fn_src(PATCH_DIR / "tree_spec.py", name) == _fn_src(KDIR / src, name)
+
+
+def test_runtime_launches_pass_exactly_the_kernel_parameters():
+    tree = ast.parse((PATCH_DIR / "tree_spec.py").read_text(encoding="utf-8"))
+    params = {n.name: [a.arg for a in n.args.args] for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)}
+    seen = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Subscript)
+                and isinstance(node.func.value, ast.Name) and node.func.value.id.startswith("_tree_")):
+            k = node.func.value.id
+            kw = [x.arg for x in node.keywords if x.arg not in ("num_warps", "num_stages")]
+            assert len(node.args) + len(kw) == len(params[k]) and params[k][len(node.args):] == kw, k
+            seen.add(k)
+    assert seen == {"_tree_attn_partial", "_tree_attn_merge", "_tree_kv_compact", "_tree_accept"}
+
+
+def test_runtime_variant_table_matches_kernel_lab():
+    TV = _load_kernel_mod("g4_tree_verify_attn_p", "tree_verify_attn.py")
+    lab = {**TV.GLOBAL_VARIANTS, **TV.SLIDING_VARIANTS}
+    assert set(lab) == set(P.VARIANTS)
+    for n, v in lab.items():
+        assert P.VARIANTS[n] == (v.block_m, v.block_n, v.block_d, v.block_dv, v.num_warps, v.num_stages)
+
+
+def test_auto_splits():
+    g = P.VARIANTS["g_m32_n32_d512"]
+    s = P.VARIANTS["s_m32_n32_d256"]
+    assert P.auto_splits(1, 1, 13, 16, 512, g, 188) == 16          # chain-sized: many splits (device min_per trims)
+    assert P.auto_splits(1, 1, 49, 16, 512, g, 188) == 16
+    assert P.auto_splits(2, 1, 49, 16, 512, g, 188) == 8
+    assert P.auto_splits(2, 8, 49, 2, 256, s, 188) == 8
+    assert P.auto_splits(64, 8, 49, 2, 256, s, 188) == 1

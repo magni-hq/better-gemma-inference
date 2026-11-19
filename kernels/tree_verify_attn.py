@@ -84,11 +84,11 @@ DEFAULT_SLIDING = "s_m32_n32_d256"
 
 
 if triton is not None:
-    @triton.jit(do_not_specialize=["num_splits"])
+    @triton.jit(do_not_specialize=["num_splits", "min_per"])
     def _tree_attn_partial(
         Q, K, V, BlockTable, SeqLens, CuQ, Depth, Anc,
         Out, PartAcc, PartM, PartL,
-        scale, num_splits,
+        scale, num_splits, min_per,
         stride_qt, stride_qh,
         stride_kb, stride_ks, stride_kh,
         stride_vb, stride_vs, stride_vh,
@@ -112,7 +112,7 @@ if triton is not None:
         q_start = tl.load(CuQ + r)
         n_nodes = tl.load(CuQ + r + 1) - q_start
         seq_len = tl.load(SeqLens + r)
-        ctx = seq_len - n_nodes
+        ctx = tl.maximum(seq_len - n_nodes, 0)  # clamp: CUDA-graph capture metadata has seq_lens = 1
         rows = n_nodes * G
         if mb * BLOCK_M >= rows:
             return
@@ -147,7 +147,7 @@ if triton is not None:
             t_end = n_nodes
         else:
             span = tl.maximum(hi - lo, 0)
-            per = (span + num_splits - 1) // num_splits
+            per = tl.maximum((span + num_splits - 1) // num_splits, min_per)  # short contexts: fewer splits
             per = ((per + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
             is_tree = split == num_splits
             c_start = tl.where(is_tree, hi, tl.minimum(lo + split * per, hi))
@@ -193,8 +193,8 @@ if triton is not None:
         # ---- tree nodes (ancestor bitmask); keys ctx + k, k in [0, n_nodes)
         for k0 in range(0, t_end, BLOCK_N):
             offs_k = k0 + tl.arange(0, BLOCK_N)
-            k_ok = offs_k < t_end
             j = ctx + offs_k
+            k_ok = (offs_k < t_end) & (j < seq_len)
             blk = tl.load(bt_row + j // BLOCK_SIZE, mask=k_ok, other=0).to(tl.int64)
             slot = (j % BLOCK_SIZE).to(tl.int64)
             k_off = blk * stride_kb + slot * stride_ks
@@ -229,7 +229,9 @@ if triton is not None:
             tl.store(o_ptr, o.to(Out.dtype.element_ty), mask=row_ok[:, None])
         else:
             pa = PartAcc + bh.to(tl.int64) * stride_pa_bh + split * stride_pa_s
-            tl.store(pa + offs_m[:, None] * stride_pa_r + offs_dv[None, :], acc, mask=row_ok[:, None])
+            # rows of an empty split (l == 0) skip the acc store; the merge skips their acc load
+            tl.store(pa + offs_m[:, None] * stride_pa_r + offs_dv[None, :], acc,
+                     mask=(row_ok & (l_i > 0.0))[:, None])
             pm = bh.to(tl.int64) * stride_pm_bh + split * stride_pm_s + offs_m
             ml_mask = row_ok & (dvb == 0)
             tl.store(PartM + pm, m_i, mask=ml_mask)
@@ -270,7 +272,7 @@ if triton is not None:
             l_s = tl.load(pl_base + s * stride_pm_s, mask=r_ok, other=0.0)
             w = tl.exp2((m_s - m_safe) * 1.4426950408889634)
             l_tot += l_s * w
-            acc += tl.load(pa_base + s * stride_pa_s, mask=r_ok[:, None], other=0.0) * w[:, None]
+            acc += tl.load(pa_base + s * stride_pa_s, mask=(r_ok & (l_s > 0.0))[:, None], other=0.0) * w[:, None]
         o = acc / tl.where(l_tot > 0.0, l_tot, 1.0)[:, None]
         node = tl.where(r_ok, offs_r // G, 0)
         g = offs_r % G
@@ -317,11 +319,14 @@ def alloc_workspace(num_reqs: int, num_kv_heads: int, num_splits: int, max_nodes
 
 
 def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale: float,
-                          window: int, max_nodes: int, num_splits: int, variant: Variant, workspace=None):
+                          window: int, max_nodes: int, num_splits: int, variant: Variant, workspace=None,
+                          min_split_tokens: int = 0):
     """q [rows, H, D]; key_cache / value_cache [num_blocks, block_size, KVH, D] (last dim contiguous);
     block_table [R, max_blocks] int32; seq_lens [R] int32 (= ctx + T_r); cu_q [R + 1] int32; depth [rows] int32;
     anc [rows, MASK_WORDS] int32; out [rows, H, D]. max_nodes >= every T_r (static per CUDA graph).
-    Requires window == 0 or window > max_nodes (tree keys always inside the window)."""
+    Requires window == 0 or window > max_nodes (tree keys always inside the window). min_split_tokens: SPLIT mode
+    uses at least this many context tokens per split (computed on the device from each request's context), so a
+    fixed, CUDA-graph-baked num_splits degrades to fewer active splits on short contexts."""
     rows_total, num_heads, head_dim = q.shape
     num_reqs = block_table.shape[0]
     block_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
@@ -348,7 +353,7 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     _tree_attn_partial[grid](
         q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc,
         out, pa, pm, pl,
-        float(scale), int(num_splits),
+        float(scale), int(num_splits), int(min_split_tokens),
         q.stride(0), q.stride(1),
         key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
@@ -377,14 +382,15 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     return out
 
 
-def split_ranges_py(ctx: int, min_depth: int, window: int, num_splits: int, block_n: int) -> list[tuple[int, int]]:
+def split_ranges_py(ctx: int, min_depth: int, window: int, num_splits: int, block_n: int,
+                    min_per: int = 0) -> list[tuple[int, int]]:
     """Python twin of the kernel's context split math (DIRECT: one range). Used by the CPU tests."""
     lo = max(ctx + min_depth - window + 1, 0) if window > 0 else 0
     hi = ctx
     if num_splits <= 1:
         return [(lo, hi)]
     span = max(hi - lo, 0)
-    per = cdiv(span, num_splits) if span else 0
+    per = max(cdiv(span, num_splits) if span else 0, min_per)
     per = cdiv(per, block_n) * block_n
     out = []
     for s in range(num_splits):

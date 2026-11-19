@@ -27,7 +27,10 @@ ALWAYS_ON_PATCHES: frozenset[str] = frozenset()
 VLLM_PATCH_PIP: tuple[str, ...] = ("nvidia-cublas==13.10.0.20",)
 # Experimental image: VLLM_PATCHES + patches still under evaluation (D-058).
 VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_tokenizer", "max3d_qlen",
-                                                     "mtp_draft_fp8", "prefill_gemm_tune", "spec_stats")
+                                                     "mtp_draft_fp8", "prefill_gemm_tune", "spec_stats",
+                                                     # tree speculation (order: after prefill_attn_g4 /
+                                                     # mtp_draft_prefill_last / spec_stats, whose text they anchor on)
+                                                     "tree_spec", "tree_attn", "tree_draft", "tree_draft_graphs")
 # Experimental image only: cuBLAS builds installed next to (not over) the image's own, selected per config through
 # ``G4_CUBLAS: "<version>"`` (runner -> cublas.resolve -> LD_PRELOAD). version -> (pip requirement, target dir).
 CUBLAS_SIDE: dict[str, tuple[str, str]] = {"13.10": ("nvidia-cublas==13.10.0.20", "/opt/cublas-13.10")}
