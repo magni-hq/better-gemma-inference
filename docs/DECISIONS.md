@@ -1015,3 +1015,9 @@ different greedy trajectory on the seed-0 random prompts (other GEMM algorithms 
 prefill), not a faster engine; the hoped-for prefill speed-up did not show in TTFT. Not adopted. The 1K × 64 screen was
 aborted by Modal queue delay. Consequence for every screen that changes numerics: single-seed throughput ratios carry
 ≈ ±4 % trajectory noise through acceptance; claims need held-out seeds (as D-096 did at 8K × 4: 1.40–1.46).
+
+**D-103 (2026-11-19) Held-out seeds at c = 1: the lead's gains hold, seed 0 was ≈ 1–3 % favourable.** Pairs
+`v2-lead-pfa4s` vs `mtp4` on seeds 1 and 2 (one pair each, gates clean): 1K × 1 1.532 / 1.512 (seed 0, `v2-dw8h-c16d10`,
+D-096: 1.553); 8K × 1 1.397 / 1.476 (seed 0 ≈ 1.437 × 1.036 ≈ 1.49). Three-seed means: 1K × 1 ≈ 1.53 → ≈ 286 tok/s
+(0.91 of Backboard's 314.1); 8K × 1 ≈ 1.45 → ≈ 232 tok/s (0.88 of 264.4). Seed-to-seed spread ≈ ±3 %; the final
+report averages seeds wherever available.
