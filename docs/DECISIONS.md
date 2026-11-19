@@ -914,3 +914,11 @@ With BF16 weights, activations and KV, the remaining 6–13 % at c = 16/64 is mo
 prefill FLOPs, both at hardware limits. The one large lever left is an FP8 KV cache (≈ half the attention bytes;
 estimated +8–12 % at c = 16/64 and more at 8K), which changes the target's numerics (KV quantization) and would need
 an owner decision because v1 claims "same model, same precision"; it also needs `prefill_attn_g4` to read FP8 KV.
+
+**D-093 (2026-11-19) Draft attention window 256: acceptance −10 %, net loss.** `G4_DRAFT_ATTN_WINDOW` (in
+`mtp_draft_fp8`) shrinks the draft's sliding-window attention layers so older KV tiles are skipped (target untouched).
+First run failed: windowing the head_dim-512 full-attention draft layer compiled a unified_attention variant needing
+116 KB shared memory (sm_120 limit 99 KB); full-attention draft layers are now left alone. Pairs `v2-dw8h-dwin256` vs
+`v2-lead-dw8h` (n = 2, gates clean): 1K × 16 0.944 / 0.959, 8K × 16 0.962 / 0.970; acceptance 5.95 → 5.36 (1K × 16),
+5.77 → 5.29 (8K × 16). The draft uses context beyond 256 tokens; the KV bytes saved do not pay for the lost acceptance.
+Not adopted; the switch stays (off). Next at c = 16: depth 10 at exactly 16 requests.
