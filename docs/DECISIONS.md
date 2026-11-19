@@ -1054,3 +1054,13 @@ The benchmark's own generations use only 941 distinct tokens (the model mostly e
 characters), so a subset fitted to them would cover ≈ 100 %, but that is fitting to the test set; not done. Neither
 switch is adopted. With D-105, the draft pass is near its practical floor for exact-output, per-kernel changes; what
 is left would need a single persistent kernel for the whole draft model.
+
+**D-107 (2026-11-19) Draft megakernel, first GPU run: works, 0.72× the composition.** Prototype `f0e09da` (subagent):
+one persistent Triton kernel, 188 CTAs × 8 warps, 22 phases / 21 software grid barriers, whole draft pass incl. INT4
+head + rescore. Byte floor at 1.46 TB/s: 209 µs (M 1, 1K) – 274 µs (M 4, 8K). Bench (`draft_megakernel_bench --quick`,
+`…-4240e7`): compiled in 4 s, no hang, counters reset, deterministic; M = 1: composition (serving kernels in one CUDA
+graph) 412 µs/pass vs megakernel 572 µs (1K), 414 vs 581 µs (8K). Barriers alone (no work) 104 µs (≈ 5 µs each);
+prefetch off 513 µs (L2 prefetch costs ≈ 60 µs); GEMV phases at 2–3× their byte floors (gate_up 30 vs 11.5 µs);
+220 registers, no spills, 33 KB shared. The bench's BF16-reference check disagrees equally with the composition and
+the megakernel (synthetic target embedding × normalizer 62), so it is being fixed. Iterating on barrier count and
+cost, GEMV bytes in flight, and prefetch.
