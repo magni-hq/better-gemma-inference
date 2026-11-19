@@ -1101,3 +1101,15 @@ almost the cost of one (memory-bound). The first segment of each server log is w
 compiled composition hit torch.compile's recompile limit, so no ratio). Correct throughout (no timeouts, counters
 reset, closer to the FP8 reference than the composition). Worth ≈ 1–3 % per step at c ≤ 2; parked while tree
 speculation (which changes the draft's batch shape) is built.
+
+**D-112 (2026-11-19) Tree speculation phase 1: kernels correct; verify cost sets where trees pay.** Design
+`docs/tree_spec_design.md`, kernels `kernels/tree_verify_attn.py`, `kernels/tree_kv_compact.py` (subagent, `548ac44`,
+`73c193f`). Bench (`…-tree_verify_attn_bench-99820d`): every variant within 0.0075 of the fp32 reference (both split
+modes, mixed batch with shuffled blocks); on a 13-node chain it matches vLLM's 3D / 2D kernels. Attention per forward
+(8 global + 40 sliding layers), tree kernel vs vLLM's 13-node chain (ms): 1K c1 — 13 nodes 1.09 vs 0.93, 32 nodes
+1.42, 64 nodes 1.69, 96 nodes 1.98; 8K c1 — 1.42 vs 1.36, 2.09, 3.51, 5.77; 1K c4 — 1.66 vs 1.74, 2.21, 3.86, 5.50;
+8K c4 — 3.15 vs 3.42, 5.32, 9.76, 14.89. Compaction (`…-tree_kv_compact_bench-11ab73`): bit-exact in NHD and HND,
+≈ 7–9 µs per step. Estimate at 1K c1 with 64 nodes: extra ≈ 0.75 ms attention + ≈ 0.8 ms GEMM rows + ≈ 0.3 ms LM head +
+≈ 0.5 ms draft rows ≈ +9–10 % per step against the simulated +13–19 % tokens → ≈ +3–9 % net; less at 8K, negative at c ≥ 4.
+Trees will be gated to c ≤ 2 (budget smaller at 8K) and a dynamic tree (more accepted tokens per node) is the target.
+Phase 2 (engine integration, milestone 1: chain + leaf siblings, no extra draft rows) starts.
