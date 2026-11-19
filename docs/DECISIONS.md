@@ -1113,3 +1113,13 @@ modes, mixed batch with shuffled blocks); on a 13-node chain it matches vLLM's 3
 ≈ 0.5 ms draft rows ≈ +9–10 % per step against the simulated +13–19 % tokens → ≈ +3–9 % net; less at 8K, negative at c ≥ 4.
 Trees will be gated to c ≤ 2 (budget smaller at 8K) and a dynamic tree (more accepted tokens per node) is the target.
 Phase 2 (engine integration, milestone 1: chain + leaf siblings, no extra draft rows) starts.
+
+**D-113 (2026-11-19) Tree speculation milestone 1 runs end to end; leaf siblings alone break even.** Patches
+`tree_spec`, `tree_attn`, `tree_draft`, `tree_draft_graphs` (subagent `3e8733a`, fix `dc850f5`: layer shapes from the
+attention layers, not the per-layer HF config). Smoke: starts, captures graphs, tree attention on both layer classes,
+compaction over 48 layers / 6 block tables; greedy gate 8/8 probes, divergences all near-ties (k = 4: 7 of 8; k = 2: 5
+of 8). Pairs vs `v2-lead-pfa4s` at 1K × 1 (n = 2): `v2-lead-tree1` (chain 12 + rank 2–4 leaves, 48 nodes) **0.973 / 0.972**,
+acceptance 7.92 vs 7.41, sibling accepted in 43 % of steps, step ≈ 26.6 vs 24.3 ms; `v2-lead-tree1-k2` (rank-2 leaves, 24
+nodes) **1.000 / 1.000**, acceptance 7.81, sibling 26 %, step ≈ 25.6 ms. Token gain matches the D-110 simulation for leaves
+(+5–7 %); the verify step costs ≈ +1.35 ms (24 nodes) / +2.4 ms (48 nodes), more than the attention bench alone (≈ +0.3 /
++0.6 ms). Next: profile a tree step, cut the verify overhead, then side chains (simulated +13–20 % tokens).
