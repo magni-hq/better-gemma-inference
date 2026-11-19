@@ -875,3 +875,13 @@ nothing); step 25.2 vs 24.9 ms. Gate clean. The 18 extra per-token activation-qu
 CUTLASS FP8 at M = 1 cost more than the halved weight read saves. Next form: weight-only FP8 (W8A16) — a Triton GEMV/
 small-M kernel that loads FP8 weights and converts in registers, no activation quant, one launch per linear like BF16;
 ideal saving ≈ 0.15 ms per draft pass (≈ 1.8 ms per depth-12 step, ≈ +7 % at 1K × 1).
+
+**D-089 (2026-11-19) W8A16 draft linears: +2.7 % at 1K × 1; hybrid fallback above 32 rows.** Kernel bench
+(`kernels/w8a16_gemv_bench.py`, `…-w8a16_gemv_bench-3066d0`, 18 draft linears, cold L2): per draft pass cuBLAS BF16 vs
+W8A16 µs — M 1: 268 / 166 (best swept tile 150); M 4–16: ≈ 261 / 178–187; M 32: 264 / 230; **M 64: 266 / 329**
+(loses). Deterministic, max rel err ≈ 0.002 vs the fp32 dequant reference (CUTLASS FP8×FP8: ≈ 0.025). Hot-L2 savings are
+far smaller (M 1: 129 / 106). Serving pair `v2-lead-dw8` vs `v2-lead` (1K × 1, n = 2): **B/A 1.028 / 1.027** (291 vs 283
+tok/s), acceptance 7.232 vs 7.208, gate clean; adopted for ≤ 32 draft rows. Because W8A16 loses at 64 rows,
+`G4_DRAFT_W8A16_MAX_M` keeps a BF16 copy (+ 295 MiB) and the new opaque op `g4w8a16::linear_hybrid` runs cuBLAS above
+that many rows (decided inside the op, so torch.compile does not branch on batch size and each captured graph keeps
+its kernel). Config `v2-lead-dw8h` (max 32). Article-normalized 1K × 1 now ≈ 231 × 1.153 × 1.027 ≈ 274 (Backboard 314.1).

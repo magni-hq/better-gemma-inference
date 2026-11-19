@@ -267,6 +267,36 @@ def get_op():
     return _OP
 
 
+_HYB = None
+
+
+def get_hybrid_op():
+    """``torch.ops.g4w8a16.linear_hybrid(x, q, s, w, max_m)`` (D-089): the W8A16 kernel for M <= max_m rows, cuBLAS BF16
+    (``F.linear(x, w)``) above, where the bench showed W8A16 losing (M = 64). The M test runs inside the opaque op, so
+    torch.compile never branches on the batch size and each captured CUDA graph bakes in the kernel for its size."""
+    global _HYB
+    if _HYB is not None:
+        return _HYB
+    ns = getattr(torch.ops, OP_NAMESPACE)
+    if hasattr(ns, "linear_hybrid"):
+        _HYB = ns.linear_hybrid
+        return _HYB
+    get_op()
+
+    @torch.library.custom_op(f"{OP_NAMESPACE}::linear_hybrid", mutates_args=())
+    def _hybrid(x: torch.Tensor, q: torch.Tensor, s: torch.Tensor, w: torch.Tensor, max_m: int) -> torch.Tensor:
+        if x.shape[0] > max_m:
+            return torch.nn.functional.linear(x, w)
+        return launch(x, q, s)
+
+    @_hybrid.register_fake
+    def _(x, q, s, w, max_m):
+        return fake_linear(x, q, s)
+
+    _HYB = ns.linear_hybrid
+    return _HYB
+
+
 def w8a16_linear(x2, q, s):
     """y = x2 @ (q * s)^T through the custom op (one kernel launch). x2 [M, K], q [N, K] fp8, s fp32."""
     return get_op()(x2, q, s)

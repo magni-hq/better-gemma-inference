@@ -220,11 +220,14 @@ def kernel_paths(runtime_path: str = RUNTIME_PATH) -> list[str]:
 
 _W8A16 = None       # the loaded kernel module
 _W8A16_OP = None    # torch.ops.g4w8a16.linear (set by load_kernel)
+_W8A16_HYB = None   # torch.ops.g4w8a16.linear_hybrid (set by load_kernel when W8A16_MAX_M > 0)
+# D-089: rows above which a w8a16 layer runs cuBLAS BF16 on a kept BF16 copy (0 = always W8A16, BF16 freed).
+W8A16_MAX_M = int(os.environ.get("G4_DRAFT_W8A16_MAX_M") or 0)
 
 
 def load_kernel(paths=None):
     """Import kernels/w8a16_gemv.py by path (once per process) and register its custom op. Raises if not found."""
-    global _W8A16, _W8A16_OP
+    global _W8A16, _W8A16_OP, _W8A16_HYB
     if _W8A16 is not None:
         return _W8A16
     import importlib.util
@@ -245,6 +248,8 @@ def load_kernel(paths=None):
             sys.modules.pop(KERNEL_MODULE, None)
             raise
     _W8A16_OP = mod.get_op()
+    if W8A16_MAX_M > 0:
+        _W8A16_HYB = mod.get_hybrid_op()
     _W8A16 = mod
     return mod
 
@@ -303,7 +308,7 @@ def _vllm_ops():
     return ops
 
 
-def fp8_linear(x, w_t, ws, bias, backend: str, out_dtype, ops=None):
+def fp8_linear(x, w_t, ws, bias, backend: str, out_dtype, ops=None, w_bf16=None):
     """y = x @ W^T (+ bias) with W ~= w_t^T * ws (w_t: FP8 [K, N] column-major, ws: fp32 [N, 1]); BF16/FP16 out."""
     shape = x.shape
     x2 = x.reshape(-1, shape[-1])
@@ -314,7 +319,10 @@ def fp8_linear(x, w_t, ws, bias, backend: str, out_dtype, ops=None):
         xq, xs = quantize_act(x2)
         out = torch._scaled_mm(xq, w_t, scale_a=xs, scale_b=ws.view(1, -1), bias=bias, out_dtype=out_dtype)
     elif backend == "w8a16":
-        out = _W8A16_OP(x2, w_t.t(), ws)          # one Triton launch; w_t.t() is the contiguous FP8 [N, K]
+        if w_bf16 is not None:                    # D-089: cuBLAS BF16 above W8A16_MAX_M rows (decided inside the op)
+            out = _W8A16_HYB(x2, w_t.t(), ws, w_bf16, W8A16_MAX_M)
+        else:
+            out = _W8A16_OP(x2, w_t.t(), ws)      # one Triton launch; w_t.t() is the contiguous FP8 [N, K]
         if out.dtype != out_dtype:
             out = out.to(out_dtype)
         if bias is not None:
@@ -337,7 +345,8 @@ class G4Fp8LinearMethod:
         self.backend, self.out_dtype, self.ops, self.orig = backend, out_dtype, ops, orig
 
     def apply(self, layer, x, bias=None):
-        return fp8_linear(x, layer.weight, layer.g4_weight_scale, bias, self.backend, self.out_dtype, self.ops)
+        return fp8_linear(x, layer.weight, layer.g4_weight_scale, bias, self.backend, self.out_dtype, self.ops,
+                          getattr(layer, "g4_weight_bf16", None))
 
     def process_weights_after_loading(self, layer) -> None:
         return None
@@ -418,7 +427,10 @@ def target_layers(model) -> list[tuple[str, object]]:
 
 
 def convert_layer(mod, q, s, method) -> None:
-    mod.weight = torch.nn.Parameter(q.t(), requires_grad=False)   # replaces (and frees) the BF16 weight
+    if method.backend == "w8a16" and W8A16_MAX_M > 0:
+        # D-089: keep the BF16 weight for batches above W8A16_MAX_M rows (cuBLAS wins there); +1x BF16 bytes.
+        mod.g4_weight_bf16 = torch.nn.Parameter(mod.weight.data, requires_grad=False)
+    mod.weight = torch.nn.Parameter(q.t(), requires_grad=False)   # replaces (and frees, unless kept) the BF16 weight
     mod.g4_weight_scale = torch.nn.Parameter(s, requires_grad=False)
     mod.quant_method = method
 
