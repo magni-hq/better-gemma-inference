@@ -892,3 +892,12 @@ its kernel). Config `v2-lead-dw8h` (max 32). Article-normalized 1K × 1 now ≈ 
 (v1 × product of same-GPU ratios): 1K × 1 ≈ 274 / 314.1, 1K × 4 ≈ 962 / 968.7, 1K × 16 ≈ 2 334 / 2 636.7 (dw8h untested),
 1K × 64 ≈ 3 910 / 4 246.7, 8K × 1 ≈ 235 / 264.4 (depth 10; dw8h untested), 8K × 4 ≈ 549 / 616.0, 8K × 16 ≈ 1 010 /
 1 138.5, 8K × 64 ≈ 1 256 / 1 333.8. Screens next: dw8h at 8K × 1 and 8K × 4.
+
+**D-091 (2026-11-19) dw8h at 8K: +3.7 % at 8K × 1, +2.6 % at 8K × 4; 8K × 4 p90 TTFT is a collision count.** Pairs vs
+`v2-lead` (n = 2, gates clean): 8K × 1 1.037 / 1.037 (230 vs 222 tok/s; at 8K depth 12 accepts 6.64 vs depth 10's
+6.45 but each pass costs more, so dw8h at 8K × 1 only matches `v2-int4-d10-m16`, ≈ 230 tok/s); 8K × 4 1.012 / 1.039
+(583–590 vs 568–576). 8K × 4 TTFT: steady-state median 545 ms for both configs, but p90 (≈ 5th-largest of 40, after
+three first-burst values of 1.06–2.05 s) is set by how many steady-state collisions (two 8K arrivals in one step, the
+second ≈ 1.03 s) a run happens to contain: 0 → ≈ 600 ms, 1 → ≈ 680 ms (`v2-lead`: 679 / 681), 2 → 1 027 / 1 096 ms
+(dw8h). Backboard's 565.8 ms implies a collision-free run. The article averages 8K × 4 over seeds 0, 1, 2 for every
+engine; the final confirmation will do the same, and TTFT verdicts need ≥ 3 runs per point.
