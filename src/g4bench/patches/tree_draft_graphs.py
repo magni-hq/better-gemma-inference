@@ -4,7 +4,8 @@ Target: ``vllm/v1/worker/gpu/spec_decode/target_dependent_ar/cudagraph_utils.py`
 With dynamic speculative decoding the draft's fused decode loop is captured once per draft count of the schedule
 (``capture``, line 72). A tree step's scheduled count is a node budget N (e.g. 48) but it runs D draft passes
 (G4_TREE_DEPTH, 12), so the capture set maps every tree budget to D (and drops the N-pass loops, which tree steps
-never run). Side-chain mode (``G4_TREE_SIDE`` > 0) keeps the budgets: those graphs run the side-chain loop.
+never run). Side-chain (``G4_TREE_SIDE`` > 0) and dynamic (``G4_TREE_DYN``) modes keep the budgets: those graphs
+run their multi-row loops.
 ``G4_TREE_BUDGETS`` unset: the helper returns ``set(dense_schedule)``, i.e. upstream behaviour.
 """
 
@@ -28,8 +29,9 @@ def _g4_tree_draft_ks(dense_schedule) -> set:
     raw = os.environ.get("G4_TREE_BUDGETS", "").strip()
     if not raw:
         return ks
-    if int(os.environ.get("G4_TREE_SIDE", "").strip() or 0) > 0:
-        return ks  # side chains: the budget itself selects the side-chain decode graphs
+    dyn = os.environ.get("G4_TREE_DYN", "").strip().lower() in ("1", "true", "on", "yes")
+    if dyn or int(os.environ.get("G4_TREE_SIDE", "").strip() or 0) > 0:
+        return ks  # side chains / dynamic tree: the budget itself selects their decode graphs
     budgets = {{int(x) for x in raw.split(",") if x.strip()}}
     depth = int(os.environ.get("G4_TREE_DEPTH", "").strip() or 12)
     return (ks - budgets) | ({{depth}} if ks & budgets else set())

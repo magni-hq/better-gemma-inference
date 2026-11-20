@@ -887,3 +887,164 @@ def test_side_rows_are_disjoint_per_pass():
                         b = P.side_row(d0, rho, L)
                         assert 1 <= b < B and b not in live
                         live[b] = (d0, rho)
+
+
+# ------------------------------------------------------------------------------------------------ dynamic tree
+class _FakeDynSpec(_FakeSpec):
+    """Like _FakeSpec, plus rescored logits / rank-1 probability in the stats buffers (val, p1)."""
+
+    def dist(self, path):
+        r = random.Random(hash(("d",) + path) & 0xFFFFFF)
+        toks = r.sample(range(100, 400), 8)
+        logits = sorted((r.gauss(0, 2.5) for _ in range(8)), reverse=True)
+        import math
+        p1 = 1.0 / sum(math.exp(x - logits[0]) for x in logits)  # softmax over the 8 shown (stand-in for 32)
+        return toks, logits, p1
+
+    def root(self, R):
+        for r in range(R):
+            self.hidden_states[r, 0] = 0
+            toks, logits, p1 = self.dist(())
+            self._write(r, 0, toks, logits, p1)
+            self.draft_tokens[r, 0] = toks[0]
+
+    def _write(self, i, j, toks, logits, p1):
+        st = self.rt.dstats
+        st["ids"][i, j, :] = torch.tensor(toks, dtype=torch.int32)
+        st["val"][i, j, :] = torch.tensor(logits)
+        st["p1"][i, j] = p1
+
+    def sample_draft(self, hs, ssp, idx, temp, seeds, step, logits):
+        j = int(step)
+        for i in range(hs.shape[0]):
+            self._write(i, j, *self.dist(self.paths[int(hs[i, 0])]))
+
+
+def _dyn_reference(spec, D, B, K, N):
+    """Independent EAGLE-2 reference with the runtime's conventions: candidate index order, score = cumulative
+    log-prob - 1e-5 * depth, frontier = top-B of the previous pass, tree = top-N by score sorted by (depth,
+    candidate index)."""
+    import math
+
+    def lps(path):
+        toks, logits, p1 = spec.dist(path)
+        return [(t, x - logits[0] + math.log(p1)) for t, x in zip(toks[:K], logits[:K])]
+
+    cands = []  # (tok, parent cand index or -1, score, depth, path)
+    for t, lp in lps(()):
+        cands.append((t, -1, lp - 1e-5, 1, (t,)))
+    front = sorted(range(K), key=lambda c: (-cands[c][2], c))[:B]
+    for step in range(1, D):
+        new = []
+        for c in front:
+            for t, lp in lps(cands[c][4]):
+                new.append(len(cands))
+                cands.append((t, c, cands[c][2] + lp - 1e-5, step + 1, cands[c][4] + (t,)))
+        front = sorted(new, key=lambda c: (-cands[c][2], c))[:B]
+    top = sorted(range(len(cands)), key=lambda c: (-cands[c][2], c))[:N]
+    top.sort(key=lambda c: (cands[c][3], c))
+    pos = {c: i + 1 for i, c in enumerate(top)}
+    return ([cands[c][0] for c in top], [pos.get(cands[c][1], 0) for c in top], [cands[c][3] for c in top])
+
+
+@pytest.mark.parametrize("B,K,N,R", [(4, 4, 48, 1), (3, 5, 40, 2), (4, 2, 24, 2)])
+def test_dynamic_tree_matches_eagle2_reference(B, K, N, R):
+    D = 12
+    env = {P.ENV: str(N), "G4_TREE_DYN": "1", "G4_TREE_BEAM": str(B), "G4_TREE_TOPK": str(K)}
+    rt = P.TreeRuntime(P.TreeConfig(env))
+    rt.bound, rt.propose_tree, rt.propose_n, rt.max_tree_reqs, rt.vocab = True, True, N, 2, 1000
+    rt.dstats = {"ids": torch.full((64, D, 8), -1, dtype=torch.int32),
+                 "val": torch.full((64, D, 8), float("-inf")), "p1": torch.full((64, D), float("nan"))}
+
+    class Runner:
+        max_num_reqs, max_num_tokens = 16, 256
+    rt._bind_dyn(Runner(), torch.device("cpu"), 63)
+    rt.slot_kind, rt.slot_n = np.zeros(16, dtype=np.int8), np.zeros(16, dtype=np.int32)
+    spec = _FakeDynSpec(rt)
+    spec.root(R)
+    spec.idx_mapping[:R] = torch.tensor([3 + r for r in range(R)])
+    batch = types.SimpleNamespace(seq_lens_cpu_upper_bound=torch.tensor([9] * R, dtype=torch.int32),
+                                  idx_mapping=torch.tensor([3 + r for r in range(R)]),
+                                  idx_mapping_np=np.array([3 + r for r in range(R)]), num_reqs=R)
+    rows = rt.side_expand(spec, batch, R, N)
+    assert rows == R * B
+    rt.side_decode(spec, rows, rows, None, None, None, None, N)
+    assert rt.side_restore(spec, rows) == R
+    rt.proposed(None, batch, spec.draft_tokens[:R], N)
+    ref_tok, ref_par, ref_dep = _dyn_reference(spec, D, B, K, N)
+    for r in range(R):
+        assert spec.draft_tokens[r, :N].tolist() == ref_tok
+        assert rt.sel_par[r, 1:N + 1].tolist() == ref_par and rt.sel_dep[r, 1:N + 1].tolist() == ref_dep
+        slot = 3 + r
+        par = rt.par_s[slot, :N + 1].tolist()
+        t = KT.Tree([0] + ref_tok, par)                 # valid: topological, distinct siblings
+        assert rt.dep_s[slot, :N + 1].tolist() == t.depth
+        assert [list(x) for x in rt.anc_s[slot, :N + 1].tolist()] == KT.ancestor_mask_words(t)
+        assert rt.slot_kind[slot] == 2 and rt.slot_n[slot] == N
+
+
+def test_dynamic_inputs_gather_rows_from_slots():
+    N, D = 24, 12
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(N), "G4_TREE_DYN": "1"}))
+    rt.bound, rt.max_tree_reqs = True, 2
+
+    class Runner:
+        max_num_reqs, max_num_tokens = 8, 256
+    rt._bind_dyn(Runner(), torch.device("cpu"), 30)
+    mt = 256
+    rt.depth_b = torch.zeros(mt, dtype=torch.int32)
+    rt.parent_b = torch.full((mt,), -1, dtype=torch.int32)
+    rt.anc_b = torch.zeros((mt, 4), dtype=torch.int32)
+    rt.slot_kind = np.zeros(8, dtype=np.int8)
+    rt.slot_n = np.zeros(8, dtype=np.int32)
+    rnd = random.Random(1)
+    t = KT.synthetic_tree(N + 1, depth=8, seed=rnd.randrange(100))
+    words = KT.ancestor_mask_words(t)
+    rt.par_s[5, :N + 1] = torch.tensor(t.parent, dtype=torch.int32)
+    rt.dep_s[5, :N + 1] = torch.tensor(t.depth, dtype=torch.int32)
+    rt.anc_s[5, :N + 1] = torch.tensor(words, dtype=torch.int32)
+    rt.slot_kind[5], rt.slot_n[5] = 2, N
+    runner = types.SimpleNamespace(input_buffers=_Buf(128))
+    pos0 = runner.input_buffers.positions.clone()
+    rt.inputs(runner, _batch([N, 12], [5, 2], extra_q=[7]))     # dynamic tree + a chain-drafted request + prefill
+    st = rt.step
+    assert st.sample_tree and st.n_tree == 2 and not st.pure and st.max_nodes == N + 1
+    assert rt.depth_b[:N + 1].tolist() == t.depth and rt.parent_b[:N + 1].tolist() == t.parent
+    assert rt.depth_b[N + 1:N + 14].tolist() == list(range(13))
+    assert rt.parent_b[N + 1:N + 14].tolist() == [-1] + list(range(12))
+    shift = torch.arange(N + 1) - torch.tensor(t.depth)
+    assert torch.equal(runner.input_buffers.positions[:N + 1], pos0[:N + 1] - shift)
+    assert torch.equal(runner.input_buffers.positions[N + 1:], pos0[N + 1:])
+    assert rt.max_path == 13
+
+
+def test_dynamic_config_and_graph_ks(monkeypatch):
+    c = P.TreeConfig({P.ENV: "48,32", "G4_TREE_DYN": "1", "G4_TREE_BEAM": "4", "G4_TREE_TOPK": "4"})
+    assert c.dyn and c.rows_per_req == 4 and c.cands == 4 + 11 * 16 and c.k == {32: 4, 48: 4}
+    for bad in ({"G4_TREE_SIDE": "2"}, {"G4_TREE_TOPK": "9"}, {"G4_TREE_BEAM": "0"}):
+        with pytest.raises(ValueError):
+            P.TreeConfig({P.ENV: "48", "G4_TREE_DYN": "1", **bad})
+    with pytest.raises(ValueError):
+        P.TreeConfig({P.ENV: "200", "G4_TREE_DYN": "1"})
+    out, _ = PG.patch_text(GRAPHS_EXCERPT)
+    ns = {"BatchExecutionDescriptor": object}
+    exec(compile(out, "graphs", "exec"), ns)
+    monkeypatch.setenv("G4_TREE_BUDGETS", "48")
+    monkeypatch.setenv("G4_TREE_DYN", "1")
+    assert ns["_g4_tree_draft_ks"]([0, 48, 12]) == {0, 48, 12}
+
+
+@pytest.mark.parametrize("name,n1,n2", [("vllm-0.33.0-v2-lead-tree4-dyn", 54, 40),
+                                       ("vllm-0.33.0-v2-lead-tree4-dyn-n64", 64, 45)])
+def test_tree4_dynamic_configs(name, n1, n2):
+    import json
+    e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    env = dict(e.env)
+    assert env.pop(P.ENV) == f"{n2},{n1}" and env.pop("G4_TREE_DYN") == "1" and env.pop("G4_TREE_BEAM") == "4"
+    assert env.pop("G4_TREE_TOPK") == "4" and env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
+    sc = json.loads(next(a[1] for a in e.args if a[0] == "--speculative-config"))
+    assert sc["num_speculative_tokens"] == n1
+    assert sc["num_speculative_tokens_per_batch_size"][:3] == [[1, 1, n1], [2, 2, n2], [3, 4, 12]]
+    cfg = P.TreeConfig(e.env)
+    assert cfg.dyn and cfg.budgets == (n2, n1) and cfg.rows_per_req == 4

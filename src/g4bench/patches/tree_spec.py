@@ -27,6 +27,14 @@ Env:
   G4_TREE_SIDE      L: side-chain length (Phase 3a); unset/0 = leaf mode.
   G4_TREE_SIBS      side mode: sibling ranks per chain node (2 .. sibs + 1), each with a side chain (default 1).
                     Draft rows per request B = 1 + sibs * L.
+  G4_TREE_DYN       1 = Phase 3b dynamic tree (EAGLE-2 style; excludes G4_TREE_SIDE): pass 0 (the root row) gives K
+                    candidates; each later pass expands the B best nodes created by the previous pass (cumulative
+                    draft log-prob from the head's exact rescored top logits: lp_k = val_k - val_1 + log p1 over its
+                    top-32 rescore) into K candidates each; the N best of all candidates (ancestor-closed: a child
+                    never outscores its parent; a tiny per-depth penalty breaks ties) form the tree. Selection, sort
+                    by depth, parent remap and ancestor bitmasks run inside the captured draft graph; the topology goes
+                    to per-request-slot device buffers that the next verify gathers on the device.
+  G4_TREE_BEAM / G4_TREE_TOPK   B rows per request (default 4) / K candidates per row (default 4, <= 8).
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
@@ -225,13 +233,28 @@ class TreeConfig:
         self.depth = int(env.get("G4_TREE_DEPTH", "").strip() or 12)
         self.side = int(env.get("G4_TREE_SIDE", "").strip() or 0)
         self.sibs = int(env.get("G4_TREE_SIBS", "").strip() or 1)  # side mode: sibling ranks 2 .. sibs + 1
+        self.dyn = env.get("G4_TREE_DYN", "").strip().lower() in ("1", "true", "on", "yes")
+        self.beam = int(env.get("G4_TREE_BEAM", "").strip() or 4)
+        self.topk = int(env.get("G4_TREE_TOPK", "").strip() or 4)
         self.budgets = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
         if not self.budgets:
             raise ValueError(f"{ENV} must list at least one draft-node budget")
         if self.side < 0 or self.side > 7:
             raise ValueError("G4_TREE_SIDE must be 0..7")
         self.k = {}
-        if self.side:
+        if self.dyn:
+            if self.side:
+                raise ValueError("G4_TREE_DYN and G4_TREE_SIDE are exclusive")
+            if not (1 <= self.beam <= 16 and 1 <= self.topk <= 8):
+                raise ValueError("G4_TREE_BEAM must be 1..16 and G4_TREE_TOPK 1..8")
+            self.rows_per_req = self.beam
+            self.cands = self.topk + (self.depth - 1) * self.beam * self.topk
+            for n in self.budgets:
+                if not (1 <= n <= self.cands) or n + 1 > MAX_NODES:
+                    raise ValueError(f"{ENV}: dynamic budget {n} must be in [1, {self.cands}] (K + (D - 1) B K) and "
+                                     f"N + 1 <= {MAX_NODES}")
+                self.k[n] = self.topk
+        elif self.side:
             if not 1 <= self.sibs <= 7:
                 raise ValueError("G4_TREE_SIBS must be 1..7")
             # chain row + one row per (sibling rank, side-chain slot); padded capture sizes carry the remainder
@@ -828,7 +851,10 @@ class TreeStep:
 class TreeRuntime:
     def __init__(self, cfg: TreeConfig | None = None):
         self.cfg = cfg or TreeConfig()
-        if self.cfg.side:
+        self.rows_mode = bool(self.cfg.side or self.cfg.dyn)
+        if self.cfg.dyn:
+            self.templates, self.sources = {}, {}
+        elif self.cfg.side:
             self.templates, self.sources = {}, {}
             for n in self.cfg.budgets:
                 par, src = side_template(self.cfg.depth, self.cfg.side, n, sibs=self.cfg.sibs)
@@ -886,7 +912,9 @@ class TreeRuntime:
             st = dhq.enable_stats(spec.current_draft_step, int(runner.max_num_reqs), self.cfg.depth, 8)
         self.dstats = st
         self.vocab = int(getattr(dhq, "V", 0) or getattr(runner, "vocab_size", 0) or 262144)
-        if self.cfg.side:
+        if self.cfg.dyn:
+            self._bind_dyn(runner, dev, steps)
+        if self.rows_mode:
             B = self.cfg.rows_per_req
             # (spec.supports_decode_metadata_update is configured later, in set_attn: checked per propose)
             if self.max_tree_reqs * B > min(int(runner.max_num_reqs), st["rows"]):
@@ -939,6 +967,42 @@ class TreeRuntime:
                     self.cfg.budgets, self.cfg.k, self.cfg.depth, self.cfg.side, self.max_tree_reqs,
                     sorted(chain_ks), self.cfg.variant, self.cfg.splits, self.cfg.min_split_tokens,
                     {k: v[0].numel() for k, v in self.ws.items()})
+
+    def _bind_dyn(self, runner, dev, steps) -> None:
+        """Persistent buffers of the dynamic tree (captured by the draft graphs / read by the verify gather)."""
+        mr, nb = int(runner.max_num_reqs), steps + 1
+        MR, B, C = self.max_tree_reqs, self.cfg.beam, self.cfg.cands
+        nmax = max(self.cfg.budgets)
+        self.nb = nb
+        i32 = dict(dtype=torch.int32, device=dev)
+        # per request slot (+ one virtual chain row at index mr) topology of the drafts it carries
+        self.par_s = torch.full((mr + 1, nb), -1, **i32)
+        self.dep_s = torch.zeros((mr + 1, nb), **i32)
+        self.anc_s = torch.zeros((mr + 1, nb, MASK_WORDS), **i32)
+        chain = Shape(chain_parents(nb))
+        self.par_s[mr] = torch.from_numpy(chain.parent).to(dev)
+        self.dep_s[mr] = torch.from_numpy(chain.depth).to(dev)
+        self.anc_s[mr] = torch.from_numpy(chain.anc).to(dev)
+        self.chain_slot = mr
+        self.cand_tok = torch.zeros((MR, C), dtype=torch.int64, device=dev)
+        self.cand_par = torch.zeros((MR, C), dtype=torch.int64, device=dev)
+        self.cand_score = torch.full((MR, C), float("-inf"), dtype=torch.float32, device=dev)
+        self.cand_dep = torch.ones((MR, C), dtype=torch.int64, device=dev)
+        self.row_score = torch.zeros(MR * B, dtype=torch.float32, device=dev)
+        self.row_node = torch.zeros(MR * B, dtype=torch.int64, device=dev)
+        self.sel_tok = torch.zeros((MR, nmax), dtype=torch.int64, device=dev)
+        self.sel_par = torch.full((MR, nmax + 1), -1, **i32)
+        self.sel_dep = torch.zeros((MR, nmax + 1), **i32)
+        self.sel_anc = torch.zeros((MR, nmax + 1, MASK_WORDS), **i32)
+        own = torch.zeros((nmax + 1, MASK_WORDS), dtype=torch.int64)
+        for i in range(nmax + 1):
+            own[i, i // 32] = 1 << (i % 32)
+        self.own_bits = own.to(dev)
+        self.flat_dev = torch.zeros(int(runner.max_num_tokens), dtype=torch.int64, device=dev)
+        self.flat_host = torch.zeros(int(runner.max_num_tokens), dtype=torch.int64)
+        if torch.device(dev).type == "cuda":
+            self.flat_host = self.flat_host.pin_memory()
+        self.flat_key = None
 
     def _shape(self, kind, R, max_nodes, group, kvh, hd):
         """(variant tuple, splits, min split tokens) for one launch shape; cached (host only, no device work)."""
@@ -1008,8 +1072,15 @@ class TreeRuntime:
         if int(qlen.max()) > MAX_NODES:
             raise RuntimeError(f"{NAME}: {int(qlen.max())} query rows > {MAX_NODES}")
         ns_ = self.slot_n[idx[:n_d]]
-        key = (kinds.tobytes(), ns_.tobytes(), qlen.tobytes())
         rows = int(qlen.sum())
+        if self.cfg.dyn:
+            self._inputs_dyn(runner, idx[:n_d], kinds, qlen, rows)
+            self.n_draft = n_d
+            self.max_path = int(max(self.cfg.depth + 1, int(qlen[kinds == 0].max()) if (kinds == 0).any() else 0))
+            self.step = TreeStep(n_tree=n_d, pure=n_d == n, max_nodes=int(qlen.max()),
+                                 sample_tree=bool(kinds.any()))
+            return
+        key = (kinds.tobytes(), ns_.tobytes(), qlen.tobytes())
         if key != self.rows_key:
             # Rows changed (batch composition / budget): one pinned non-blocking copy, then device-side splits.
             # Steady state (same requests' shapes step after step) skips this: the buffers already hold the rows.
@@ -1033,6 +1104,25 @@ class TreeRuntime:
             pos[:rows].sub_(self.delta_b[:rows])
         self.max_path = self.rows_max_path  # accepted path length bound (root + deepest node)
         self.step = TreeStep(n_tree=n_d, pure=n_d == n, max_nodes=int(qlen.max()), sample_tree=bool(kinds.any()))
+
+    def _inputs_dyn(self, runner, slots, kinds, qlen, rows) -> None:
+        """Dynamic trees: verify rows gathered on the device from the per-slot topology buffers (virtual chain row
+        for chain-drafted requests); the (slot, node) row index is restaged only when the batch shape changes."""
+        import numpy as np
+        key = (slots.tobytes(), kinds.tobytes(), qlen.tobytes())
+        if key != self.flat_key:
+            base = np.where(kinds > 0, slots, self.chain_slot).astype(np.int64) * self.nb
+            flat = np.concatenate([b + np.arange(int(t), dtype=np.int64) for b, t in zip(base, qlen)])
+            self.flat_host[:rows].numpy()[:] = flat
+            self.flat_dev[:rows].copy_(self.flat_host[:rows], non_blocking=True)
+            self.flat_key = key
+        f = self.flat_dev[:rows]
+        dep = self.dep_s.view(-1)[f]
+        self.depth_b[:rows].copy_(dep)
+        self.parent_b[:rows].copy_(self.par_s.view(-1)[f])
+        self.anc_b[:rows].copy_(self.anc_s.view(-1, MASK_WORDS)[f])
+        pos = runner.input_buffers.positions
+        pos[:rows].sub_(torch.remainder(f, self.nb) - dep.long())
 
     # ---------------------------------------------------------------------------------------------- attention
     def attn_plan(self, impl, layer, md):
@@ -1246,7 +1336,7 @@ class TreeRuntime:
             why = "logits processing (penalties / bias / min tokens ...)"
         elif getattr(input_batch, "has_structured_output_reqs", False):
             why = "structured output"
-        elif self.cfg.side and not getattr(runner.speculator, "supports_decode_metadata_update", False):
+        elif self.rows_mode and not getattr(runner.speculator, "supports_decode_metadata_update", False):
             why = "side chains need the fused draft decode loop (draft attention cannot update metadata in place)"
         if why is not None:
             # The scheduler already expects num_spec drafts and only depth-D draft loops exist (graphs / side
@@ -1259,7 +1349,7 @@ class TreeRuntime:
         self.propose_tree = True
         self.propose_n = int(num_spec)
         # leaf mode: D draft passes (graphs captured for D); side mode: the budget selects the side-chain graphs
-        return int(num_spec) if self.cfg.side else self.cfg.depth
+        return int(num_spec) if self.rows_mode else self.cfg.depth
 
     def proposed(self, runner, input_batch, draft_tokens, num_spec) -> None:
         n = int(input_batch.num_reqs)
@@ -1274,6 +1364,14 @@ class TreeRuntime:
         D, N = self.cfg.depth, self.propose_n
         if self.cfg.side:  # side_restore already wrote the N node tokens
             self.slot_kind[idx] = 1
+            self.slot_n[idx] = N
+            return
+        if self.cfg.dyn:  # side_restore wrote the tokens; the topology goes to the request slots (device)
+            sl = input_batch.idx_mapping[:n]
+            self.par_s[sl, :N + 1] = self.sel_par[:n, :N + 1]
+            self.dep_s[sl, :N + 1] = self.sel_dep[:n, :N + 1]
+            self.anc_s[sl, :N + 1] = self.sel_anc[:n, :N + 1]
+            self.slot_kind[idx] = 2
             self.slot_n[idx] = N
             return
         k = N // D
@@ -1310,7 +1408,8 @@ class TreeRuntime:
 
     # ---------------------------------------------------------------------------------------------- side chains
     def is_side_budget(self, k) -> bool:
-        return bool(self.cfg.side) and int(k or 0) in self.budget_set
+        """Budgets drafted with several rows per request (side chains or the dynamic tree)."""
+        return self.rows_mode and int(k or 0) in self.budget_set
 
     def side_expand(self, spec, input_batch, num_reqs, num_spec):
         """Inside propose, after prepare_decode_inputs: R requests -> R x B draft rows for passes 1..D-1 (row
@@ -1332,6 +1431,15 @@ class TreeRuntime:
         qsl = buf.query_start_loc
         qsl.copy_(torch.arange(qsl.shape[0], dtype=qsl.dtype, device=qsl.device).clamp_(max=rows))
         spec.sample_src_positions[:rows] = rep_(spec.sample_src_positions)
+        if self.cfg.dyn:
+            tok = self._dyn_expand(R)
+            buf.input_ids[:rows] = tok.reshape(-1).to(buf.input_ids.dtype)
+            spec.hidden_states[:rows] = rep_(spec.hidden_states)
+            for t in spec.block_tables.input_block_tables:
+                t[:rows] = rep_(t)
+            self.side_batch, self.side_ub = input_batch, input_batch.seq_lens_cpu_upper_bound
+            input_batch.seq_lens_cpu_upper_bound = self.side_ub[:R].repeat_interleave(B)
+            return rows
         chain1 = spec.draft_tokens[:R, 0]
         tok = chain1[:, None].expand(R, B).clone()
         for rho in range(1, self.cfg.sibs + 1):  # pass 1 starts the side chains of origin depth 1
@@ -1346,12 +1454,119 @@ class TreeRuntime:
         input_batch.seq_lens_cpu_upper_bound = self.side_ub[:R].repeat_interleave(B)
         return rows
 
+    # ---------------------------------------------------------------------------------------------- dynamic tree
+    DEPTH_EPS = 1e-5  # per-depth score penalty: a child strictly below its parent even when lp == 0
+
+    def _logprobs_at(self, rows, step, K):
+        """(token ids int64 [rows, K], draft log-probs fp32 [rows, K]) of pass `step` from the stats buffers;
+        missing candidates / NaN (capture) -> id 0, log-prob -inf."""
+        st = self.dstats
+        ids = st["ids"][:rows, step, :K].long()
+        val = st["val"][:rows, step, :K]
+        p1 = st["p1"][:rows, step]
+        lp = val - val[:, :1] + torch.log(p1)[:, None]
+        bad = (ids < 0) | (ids >= self.vocab) | torch.isnan(lp)
+        return torch.where(bad, 0, ids), torch.where(bad, float("-inf"), lp)
+
+    def _dyn_expand(self, R):
+        """Pass 0 (root row r) -> candidates 0..K-1 (node ids 1..K, parent root, depth 1); pass-1 rows = the B
+        best of them. Returns the pass-1 input tokens [R, B]."""
+        K, B = self.cfg.topk, self.cfg.beam
+        tok, lp = self._logprobs_at(R, 0, K)
+        score = lp - self.DEPTH_EPS
+        self.cand_tok[:R, :K] = tok
+        self.cand_par[:R, :K] = 0
+        self.cand_score[:R, :K] = score
+        self.cand_dep[:R, :K] = 1
+        if B <= K:
+            val, sel = torch.topk(score, B, dim=1)
+        else:  # more rows than candidates: duplicate the best (their children get -inf below)
+            val, sel = torch.topk(score, K, dim=1)
+            val = torch.cat([val, torch.full((R, B - K), float("-inf"), device=val.device)], 1)
+            sel = torch.cat([sel, sel[:, :1].expand(R, B - K)], 1)
+        self.row_score[:R * B] = val.reshape(-1)
+        self.row_node[:R * B] = (sel + 1).reshape(-1)
+        return tok.gather(1, sel)
+
+    def _dyn_decode(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                    cg_mode, N) -> None:
+        """Passes 1..D-1 over R x B rows (captured as the draft decode graph for budget N), then the N best
+        candidates -> sorted-by-depth tree (tokens, parent indices, depths, ancestor bitmasks) in the sel_* buffers."""
+        D, B, K = self.cfg.depth, self.cfg.beam, self.cfg.topk
+        idx_mapping = spec.idx_mapping[:num_rows]
+        positions = spec.input_buffers.positions[:num_rows]
+        query_start_loc = spec.input_buffers.query_start_loc[: num_rows + 1]
+        R = min(num_rows // B, self.max_tree_reqs, self.dstats["ids"].shape[0] // B)
+        for step in range(1, D):
+            if attn_metadata is not None and step == 1:
+                spec.block_tables.compute_slot_mappings(idx_mapping, query_start_loc, positions, num_tokens_padded)
+                spec._update_draft_decode_metadata(attn_metadata, num_rows)
+            spec.current_draft_step.fill_(step)
+            spec._prepare_eplb_forward(num_rows)
+            last_h, h = spec._run_model(num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                                        cg_mode)
+            spec.sample_draft(last_h[:num_rows], spec.sample_src_positions[:num_rows], idx_mapping,
+                              spec.temperature, spec.seeds, spec.current_draft_step, spec.draft_logits)
+            if R == 0:
+                continue
+            tok, lp = self._logprobs_at(R * B, step, K)
+            score = (self.row_score[:R * B, None] + lp - self.DEPTH_EPS).view(R, B * K)
+            o = K + (step - 1) * B * K
+            self.cand_tok[:R, o:o + B * K] = tok.view(R, B * K)
+            self.cand_par[:R, o:o + B * K] = self.row_node[:R * B, None].expand(R * B, K).reshape(R, B * K)
+            self.cand_score[:R, o:o + B * K] = score
+            self.cand_dep[:R, o:o + B * K] = step + 1
+            if step == D - 1:
+                continue
+            val, sel = torch.topk(score, B, dim=1)                      # next frontier rows
+            spec.input_buffers.input_ids[:R * B] = tok.view(R, B * K).gather(1, sel).reshape(-1).to(
+                spec.input_buffers.input_ids.dtype)
+            parent_row = torch.div(sel, K, rounding_mode="floor")
+            hv = h[:R * B].view(R, B, h.shape[-1])
+            spec.hidden_states[:R * B] = hv.gather(1, parent_row[:, :, None].expand(R, B, h.shape[-1])).reshape(
+                R * B, -1)
+            self.row_score[:R * B] = val.reshape(-1)
+            self.row_node[:R * B] = (sel + o + 1).reshape(-1)
+        if R:
+            self._dyn_select(R, N)
+
+    def _dyn_select(self, R, N) -> None:
+        C = self.cfg.cands
+        score = self.cand_score[:R, :C]
+        _, top = torch.topk(score, N, dim=1)                             # candidate indices (node id - 1)
+        dep = self.cand_dep[:R, :C].gather(1, top)
+        order = torch.argsort(dep * (2 * C) + top, dim=1)                # by depth, then candidate index
+        top = top.gather(1, order)
+        dep = dep.gather(1, order)
+        tok = self.cand_tok[:R, :C].gather(1, top)
+        par_id = self.cand_par[:R, :C].gather(1, top)                    # 0 = root
+        pos_of = torch.zeros((R, C + 1), dtype=torch.int64, device=score.device)
+        pos_of.scatter_(1, top + 1, torch.arange(1, N + 1, device=score.device).expand(R, N))
+        par = pos_of.gather(1, par_id)                                   # new parent index (root = 0)
+        self.sel_tok[:R, :N] = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
+        self.sel_par[:R, 0] = -1
+        self.sel_par[:R, 1:N + 1] = par.to(torch.int32)
+        self.sel_dep[:R, 0] = 0
+        self.sel_dep[:R, 1:N + 1] = dep.to(torch.int32)
+        own = self.own_bits[:N + 1]
+        anc = own[None].expand(R, N + 1, MASK_WORDS).clone() * 0
+        anc[:, 0] = own[0]
+        idx = torch.cat([torch.zeros((R, 1), dtype=torch.int64, device=score.device), par], 1)
+        depth = torch.cat([torch.zeros((R, 1), dtype=torch.int64, device=score.device), dep], 1)
+        for d in range(1, self.cfg.depth + 1):                          # parents are final one level earlier
+            cand = anc.gather(1, idx[:, :, None].expand(R, N + 1, MASK_WORDS)) | own[None]
+            anc = torch.where((depth == d)[:, :, None], cand, anc)
+        self.sel_anc[:R, :N + 1] = torch.where(anc >= 2 ** 31, anc - 2 ** 32, anc).to(torch.int32)
+
     def side_decode(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
                     cg_mode, num_speculative_steps) -> None:
         """Replaces the fused draft decode loop for side-chain budgets (also what the draft decode graphs capture):
         passes 1..D-1 over num_rows = R x B rows; after pass j the next inputs are row 0 <- (top-1, own hidden),
         the rows starting side chains at pass j + 1 (side_row(j + 1, rho)) <- (chain row's rank-(rho + 1)
         candidate, chain row's hidden), other rows <- (own top-1, own hidden). Candidates land in the draft-head stats buffers [row, pass, rank]."""
+        if self.cfg.dyn:
+            return self._dyn_decode(spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings,
+                                    num_tokens_across_dp, cg_mode, num_speculative_steps)
         D, L, B = self.cfg.depth, self.cfg.side, self.cfg.rows_per_req
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]
@@ -1397,6 +1612,11 @@ class TreeRuntime:
             return num_reqs
         self.side_R = None
         N, B = self.propose_n, self.cfg.rows_per_req
+        if self.cfg.dyn:
+            spec.draft_tokens[:R, :N] = self.sel_tok[:R, :N]
+            self.side_batch.seq_lens_cpu_upper_bound = self.side_ub
+            self.side_batch = self.side_ub = None
+            return R
         dev = spec.draft_tokens.device
         key = (N, str(dev))
         tab = self.side_idx.get(key)
