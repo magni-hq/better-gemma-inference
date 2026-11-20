@@ -1166,3 +1166,11 @@ B = K = 4, 54 nodes) 1.069 / 1.078**, acceptance 8.86; **`v2-lead-tree4-dyn-n64`
 8.91. At the same 54 nodes and draft cost the dynamic tree beats the static side-chain tree (1.041, D-116). Article-
 normalized 1K × 1 ≈ 286 × 1.109 ≈ 317 tok/s vs Backboard's 314.1 (level). The batch was interrupted by a local app crash
 after these pairs; the shared-read A/B, 8K × 1 with context gating and concurrency 2 are requeued one at a time.
+
+**D-119 (2026-11-20) Dynamic tree across workloads; shared draft reads rejected.** Pairs (n = 2, one Modal client at a
+time after the crash; two orphaned apps from the interrupted batch were stopped and the ledger reconciled):
+`v2-lead-tree4-dyn-n64` vs `v2-lead-pfa4s` — 8K × 1 **0.998 / 0.994** (context gating at 3072 turns trees off: no cost);
+1K × 2 (`lowconc`) **1.057 / 1.054**; 8K × 2 1.029 / 1.028. `v2-lead-tree4-dyn-dattn` vs `v2-lead-tree4-dyn` at 1K × 1:
+0.982 / 0.981 — routing the draft's rows through the tree kernel is slower than vLLM's unified_attention re-reading from
+L2; not adopted. Open: trees at c = 3–4 with a smaller budget (1K × 4 is a benchmark point), and a small tree
+(≈ 25 nodes) at long context instead of none.
