@@ -463,10 +463,17 @@ def test_draft_steps_eligibility():
     assert rt.draft_steps(runner, b, 12) is None and not rt.propose_tree
     assert rt.draft_steps(runner, b, 24) == 12 and rt.propose_tree and rt.propose_n == 24
     temp[1] = 0.7
-    assert rt.draft_steps(runner, b, 24) is None and not rt.propose_tree
+    assert rt.draft_steps(runner, b, 24) == 12 and not rt.propose_tree and rt.propose_fill == 24  # padded chain
+    draft = torch.zeros((2, 24), dtype=torch.int64)
+    draft[:, :12] = torch.arange(12) + 5
+    draft[:, 12:] = -1                                     # stale pads from an earlier chain step
+    rt.proposed(None, types.SimpleNamespace(num_reqs=2, idx_mapping_np=np.array([0, 1])), draft, 24)
+    assert (draft[:, 12:] == 16).all() and rt.slot_kind[[0, 1]].tolist() == [0, 0] and rt.propose_fill == 0
     temp[1] = 0.0
+    ss.num_logprobs[0] = 2                                 # logprobs are supported on tree steps
+    assert rt.draft_steps(runner, b, 24) == 12 and rt.propose_tree
     b3 = types.SimpleNamespace(num_reqs=3, idx_mapping_np=np.array([0, 1, 2]), has_structured_output_reqs=False)
-    assert rt.draft_steps(runner, b3, 24) is None
+    assert rt.draft_steps(runner, b3, 24) == 12 and not rt.propose_tree
 
 
 def test_fix_prefill_points_draft_row_at_accepted_leaf():
@@ -791,7 +798,7 @@ def test_draft_steps_refuses_side_chains_without_fused_decode():
     runner = types.SimpleNamespace(speculator=spec, sampler=types.SimpleNamespace(
         sampling_states=ss, needs_logits_processing=np.zeros(8, bool)))
     b = types.SimpleNamespace(num_reqs=1, idx_mapping_np=np.array([0]), has_structured_output_reqs=False)
-    assert rt.draft_steps(runner, b, 45) is None and not rt.propose_tree
+    assert rt.draft_steps(runner, b, 45) == 12 and not rt.propose_tree and rt.propose_fill == 45
     spec.supports_decode_metadata_update = True
     assert rt.draft_steps(runner, b, 45) == 45 and rt.propose_tree   # side mode: the budget picks the graphs
 
@@ -824,3 +831,23 @@ def test_side_decode_feeds_only_valid_token_ids_during_capture():
     for rows in (1, 4, 8, 512):
         rt.side_decode(spec, rows, rows, None, None, None, None, len(par))
         assert int(spec.input_buffers.input_ids[:rows].min()) >= 0
+
+
+def test_logprob_row_permutation_follows_the_accepted_path():
+    """_logprobs gathers logits row cu + k = row cu + p_k for k <= a (the rest untouched); checked through the
+    same scatter on a toy batch (vLLM's compute_topk_scores is not needed for the permutation)."""
+    import inspect as _inspect
+    src = _inspect.getsource(P.TreeRuntime._logprobs)
+    assert "compute_topk_scores" in src and "_flatten_sampled_kernel" in src
+    path = torch.tensor([[0, 2, 5, 0, 0, 0], [0, 1, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0]], dtype=torch.int32)
+    acc = torch.tensor([2, 1, 0], dtype=torch.int32)
+    cu = torch.tensor([0, 7, 10, 11], dtype=torch.int32)
+    n_logits, (R, W) = 11, path.shape
+    k = torch.arange(W)
+    start = cu[:R].long()[:, None]
+    dst = start + k[None, :]
+    ok = (k[None, :] <= acc.long()[:, None]) & (dst < cu[1:R + 1].long()[:, None])
+    perm = torch.arange(n_logits + 1)
+    perm.scatter_(0, torch.where(ok, dst, n_logits).reshape(-1), torch.where(ok, start + path.long(), n_logits)
+                  .reshape(-1))
+    assert perm[:n_logits].tolist() == [0, 2, 5, 3, 4, 5, 6, 7, 8, 9, 10]

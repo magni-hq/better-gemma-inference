@@ -833,6 +833,7 @@ class TreeRuntime:
         self.last = None            # (path, acc, ctx) of the step just verified with the tree sampler
         self.verified_tree = False
         self.propose_tree = False
+        self.propose_fill = 0
         self.propose_n = 0
         self.bound = False
         self.compactor_cache = None
@@ -922,7 +923,7 @@ class TreeRuntime:
                          "hist": torch.zeros(self.width, dtype=torch.int64, device=dev)}
         self.bound = True
         logger.info("g4bench tree_spec: budgets %s (k %s, depth %d, side %d) at batch sizes <= %d; chain counts "
-                    "%s; attention variants %s, splits %s, min split tokens %d; workspace floats %s",
+                    "%s; attention variants %s, splits %s, min split tokens %s; workspace floats %s",
                     self.cfg.budgets, self.cfg.k, self.cfg.depth, self.cfg.side, self.max_tree_reqs,
                     sorted(chain_ks), self.cfg.variant, self.cfg.splits, self.cfg.min_split_tokens,
                     {k: v[0].numel() for k, v in self.ws.items()})
@@ -1108,8 +1109,37 @@ class TreeRuntime:
         self.last = (path, acc.to(torch.int32).contiguous(), ctx.contiguous())
         self.verified_tree = True
         self._count(path, acc)
-        return SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=None, num_nans=num_nans,
+        logprobs = self._logprobs(sampler, logits, input_batch, sampled, num_sampled, path, acc)
+        return SamplerOutput(sampled_token_ids=sampled, logprobs_tensors=logprobs, num_nans=num_nans,
                              num_sampled=num_sampled, num_rejected=num_rejected)
+
+    def _logprobs(self, sampler, logits, input_batch, sampled, num_sampled, path, acc):
+        """Top-k logprobs of the emitted tokens, in the rejection sampler's format: logits row cu + k of request r
+        must be the one that emitted token k, i.e. the logits of path node p_k (a chain has p_k = k). Permute the
+        rows (one gather, only when a request asked for logprobs), then the same flatten + compute_topk_scores."""
+        from vllm.v1.worker.gpu.sample.states import NO_LOGPROBS
+        k_max = sampler.sampling_states.max_num_logprobs(input_batch.idx_mapping_np)
+        if k_max == NO_LOGPROBS:
+            return None
+        from vllm.v1.worker.gpu.sample.logprob import compute_topk_scores
+        from vllm.v1.worker.gpu.spec_decode.rejection_sampler import _flatten_sampled_kernel
+        n_logits = logits.shape[0]
+        R, W = path.shape
+        cu = input_batch.cu_num_logits
+        dev = logits.device
+        k = torch.arange(W, device=dev)
+        start = cu[:R].long()[:, None]
+        dst = start + k[None, :]
+        ok = (k[None, :] <= acc.long()[:, None]) & (dst < cu[1:R + 1].long()[:, None])
+        perm = torch.arange(n_logits + 1, device=dev)
+        perm.scatter_(0, torch.where(ok, dst, n_logits).reshape(-1), torch.where(ok, start + path.long(), n_logits)
+                      .reshape(-1))
+        rows = logits[perm[:n_logits]]
+        flat = torch.zeros(n_logits, dtype=sampled.dtype, device=dev)
+        _flatten_sampled_kernel[(R,)](flat, sampled, sampled.stride(0), num_sampled, cu, num_warps=1)
+        cu_gen = input_batch.cu_num_logits_np.tolist() if n_logits != R else None
+        return compute_topk_scores(rows, k_max, flat, cu_gen,
+                                   logits_mode=sampler.logprobs_mode in ("raw_logits", "processed_logits"))
 
     def _count(self, path, acc) -> None:
         nd = self.n_draft
@@ -1188,6 +1218,7 @@ class TreeRuntime:
     def draft_steps(self, runner, input_batch, num_spec):
         import numpy as np
         self.propose_tree = False
+        self.propose_fill = 0
         if int(num_spec or 0) not in self.budget_set:
             return None
         n = int(input_batch.num_reqs)
@@ -1201,16 +1232,18 @@ class TreeRuntime:
             why = "non-greedy request"
         elif np.any(sampler.needs_logits_processing[idx]):
             why = "logits processing (penalties / bias / min tokens ...)"
-        elif np.any(ss.num_logprobs[idx] >= 0):
-            why = "logprobs requested"
         elif getattr(input_batch, "has_structured_output_reqs", False):
             why = "structured output"
         elif self.cfg.side and not getattr(runner.speculator, "supports_decode_metadata_update", False):
             why = "side chains need the fused draft decode loop (draft attention cannot update metadata in place)"
         if why is not None:
-            _once(logging.WARNING, ("ineligible", why.split()[0]), "%s: tree budget %d but %s; upstream %d-deep chain "
-                  "for such steps", NAME, int(num_spec), why, int(num_spec))
-            return None
+            # The scheduler already expects num_spec drafts and only depth-D draft loops exist (graphs / side
+            # loop): draft the D-deep chain and pad columns D..N-1 with valid ids (verified as a chain by the
+            # upstream rejection sampler; a pad accepted there is still a correct target token).
+            _once(logging.WARNING, ("ineligible", why.split()[0]), "%s: tree budget %d but %s; %d-deep chain padded "
+                  "to %d drafts for such steps", NAME, int(num_spec), why, self.cfg.depth, int(num_spec))
+            self.propose_fill = int(num_spec)
+            return self.cfg.depth
         self.propose_tree = True
         self.propose_n = int(num_spec)
         # leaf mode: D draft passes (graphs captured for D); side mode: the budget selects the side-chain graphs
@@ -1221,6 +1254,10 @@ class TreeRuntime:
         idx = input_batch.idx_mapping_np[:n]
         if not self.propose_tree:
             self.slot_kind[idx] = 0
+            if self.propose_fill:  # D-deep chain fallback: valid pad ids (the chain's last token) in D..N-1
+                D, N = self.cfg.depth, self.propose_fill
+                draft_tokens[:n, D:N] = draft_tokens[:n, D - 1:D]
+                self.propose_fill = 0
             return
         D, N = self.cfg.depth, self.propose_n
         if self.cfg.side:  # side_restore already wrote the N node tokens
