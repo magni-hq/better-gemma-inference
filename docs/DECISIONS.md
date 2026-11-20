@@ -1149,3 +1149,10 @@ probes, 4 identical + 4 near-ties. Pairs vs `v2-lead-pfa4s` at 1K × 1 (n = 2): 
 acceptance 8.13 vs 7.41, step ≈ 25.8 vs 24.3 ms. (The two A runs differ in acceptance, 7.15 vs 7.41, on different GPUs —
 greedy trajectories depend on the GPU's reduction order; each ratio is same-GPU.) Article-normalized 1K × 1 ≈ 286 × 1.04
 ≈ 297 tok/s (0.95 of Backboard's 314.1). Next: 8K × 1 and 1K × 2, longer side chains (node cap 64), dynamic trees.
+
+**D-117 (2026-11-20) Side-chain trees lose at 8K × 1; trees need context-length gating.** Pair `v2-lead-tree2` vs
+`v2-lead-pfa4s` at 8K × 1 (n = 2, gate clean): **0.939 / 0.939**, acceptance 7.66 (`…-f444`) — the 8K tree attention
+(≈ 3.1 ms per forward at 54 nodes vs ≈ 1.36 ms for the chain, D-112 / sweep `…-11f5c0`) outweighs the acceptance gain.
+Trees will switch off above a context-length threshold (`G4_TREE_MAX_CTX`, requested from the subagent), falling back
+to the padded 12-chain. The 1K × 2 screen did not run (the shared matrix has no concurrency 2); `configs/matrix/lowconc.yaml`
+adds 1K / 8K × 2.
