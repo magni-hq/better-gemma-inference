@@ -25,6 +25,8 @@ Env:
                     them proposes a tree instead of an N-deep chain. Other counts (the chain entries of the table)
                     run upstream code.
   G4_TREE_SIDE      L: side-chain length (Phase 3a); unset/0 = leaf mode.
+  G4_TREE_SIBS      side mode: sibling ranks per chain node (2 .. sibs + 1), each with a side chain (default 1).
+                    Draft rows per request B = 1 + sibs * L.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
@@ -222,6 +224,7 @@ class TreeConfig:
         raw = env.get(ENV, "").strip()
         self.depth = int(env.get("G4_TREE_DEPTH", "").strip() or 12)
         self.side = int(env.get("G4_TREE_SIDE", "").strip() or 0)
+        self.sibs = int(env.get("G4_TREE_SIBS", "").strip() or 1)  # side mode: sibling ranks 2 .. sibs + 1
         self.budgets = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
         if not self.budgets:
             raise ValueError(f"{ENV} must list at least one draft-node budget")
@@ -229,13 +232,16 @@ class TreeConfig:
             raise ValueError("G4_TREE_SIDE must be 0..7")
         self.k = {}
         if self.side:
-            self.rows_per_req = 1 << self.side.bit_length()  # next power of two >= 1 + L
-            full = len(side_template(self.depth, self.side)[0])
+            if not 1 <= self.sibs <= 7:
+                raise ValueError("G4_TREE_SIBS must be 1..7")
+            # chain row + one row per (sibling rank, side-chain slot); padded capture sizes carry the remainder
+            self.rows_per_req = 1 + self.sibs * self.side
+            full = len(side_template(self.depth, self.side, sibs=self.sibs)[0])
             for n in self.budgets:
                 if not (self.depth < n <= full) or n + 1 > MAX_NODES:
                     raise ValueError(f"{ENV}: side-chain budget {n} must be in ({self.depth}, {full}] (D = "
-                                     f"{self.depth}, L = {self.side}) and N + 1 <= {MAX_NODES}")
-                self.k[n] = 2
+                                     f"{self.depth}, L = {self.side}, sibs = {self.sibs}) and N + 1 <= {MAX_NODES}")
+                self.k[n] = self.sibs + 1
         else:
             self.rows_per_req = 1
             for n in self.budgets:
@@ -266,27 +272,33 @@ def leaf_template(depth: int, k: int) -> list[int]:
     return parent
 
 
-def side_template(depth: int, side: int, max_draft_nodes: int | None = None):
-    """Phase 3a shape: chain 1..D (top-1), then breadth-first by depth the rank-2 sibling of chain node d0 - 1
-    (depth d0) and its top-1 side chain (d0, s) at depth d0 + s, s = 1..L, cut at depth D and at max_draft_nodes.
-    Returns (parents of the draft nodes 1..N as a list for nodes 1..N, sources): source of draft node i =
-    (draft pass that produces it, row within the request's rows, candidate rank index 0 / 1). Pass 0 is the root
-    row (row 0); in pass j >= 1 row 0 is the chain row and the side chain of origin d0 sits in row
-    ((d0 - 1) % L) + 1 during passes d0 .. d0 + L - 1."""
+def side_row(d0: int, rho: int, side: int) -> int:
+    """Draft row (within a request's rows) holding the side chain of origin depth d0 under the rank-(rho + 1)
+    sibling during passes d0 .. d0 + L - 1: 1 + (rho - 1) * L + ((d0 - 1) % L)."""
+    return 1 + (rho - 1) * side + (d0 - 1) % side
+
+
+def side_template(depth: int, side: int, max_draft_nodes: int | None = None, sibs: int = 1):
+    """Phase 3a shape: chain 1..D (top-1), then breadth-first by depth the rank-2 .. rank-(sibs + 1) siblings of
+    chain node d0 - 1 (depth d0), each with a top-1 side chain (d0, rho, s) at depth d0 + s, s = 1..L, cut at depth
+    D and at max_draft_nodes. Returns (parents of the draft nodes 1..N, sources): source of draft node i = (draft
+    pass that produces it, row within the request's rows, candidate rank index). Pass 0 is the root row (row 0);
+    in pass j >= 1 row 0 is the chain row and side chain (d0, rho) sits in row side_row(d0, rho, L)."""
     parent = [d - 1 for d in range(1, depth + 1)]
     src = [(d - 1, 0, 0) for d in range(1, depth + 1)]
-    order = sorted((d0 + s, d0, s) for d0 in range(1, depth + 1) for s in range(side + 1) if d0 + s <= depth)
+    order = sorted((d0 + s, d0, rho, s) for d0 in range(1, depth + 1) for rho in range(1, sibs + 1)
+                   for s in range(side + 1) if d0 + s <= depth)
     index = {}
-    for _, d0, s in order:
+    for _, d0, rho, s in order:
         if max_draft_nodes is not None and len(parent) >= max_draft_nodes:
             break
         if s == 0:
             parent.append(d0 - 1)
-            src.append((d0 - 1, 0, 1))
+            src.append((d0 - 1, 0, rho))
         else:
-            parent.append(index[(d0, s - 1)])
-            src.append((d0 + s - 1, (d0 - 1) % side + 1, 0))
-        index[(d0, s)] = len(parent)  # node index (root = 0)
+            parent.append(index[(d0, rho, s - 1)])
+            src.append((d0 + s - 1, side_row(d0, rho, side), 0))
+        index[(d0, rho, s)] = len(parent)  # node index (root = 0)
     if max_draft_nodes is not None:
         parent, src = parent[:max_draft_nodes], src[:max_draft_nodes]
     return parent, src
@@ -672,11 +684,11 @@ DEFAULT_SPLITS = {"global": "table", "sliding": "table"}
 # (layer type, requests) -> [(max nodes, variant, splits, min split tokens)], first bucket with nodes <= max wins;
 # beyond the last bucket / more requests: the G4_TREE_ATTN_* variant (or the m32 default) and the auto rule.
 SHAPE_TABLE = {
-    ("global", 1): [(25, "g_m32_n32_d512", 8, 64), (45, "g_m16_n32_d512", 8, 128), (64, "g_m16_n32_d512", 16, 64)],
+    ("global", 1): [(25, "g_m32_n32_d512", 8, 64), (45, "g_m16_n32_d512", 8, 128), (72, "g_m16_n32_d512", 16, 64)],
     ("global", 2): [(25, "g_m16_n32_d512", 16, 64), (45, "g_m32_n32_d512", 4, 128),
-                    (64, "g_m32_n32_d512", 16, 128)],
-    ("sliding", 1): [(25, "s_m16_n32_d256", 4, 64), (45, "s_m16_n32_d256", 4, 128), (64, "s_m16_n32_d256", 4, 64)],
-    ("sliding", 2): [(25, "s_m16_n32_d256", 4, 64), (64, "s_m64_n32_d256", 4, 64)],
+                    (72, "g_m32_n32_d512", 16, 128)],
+    ("sliding", 1): [(25, "s_m16_n32_d256", 4, 64), (45, "s_m16_n32_d256", 4, 128), (72, "s_m16_n32_d256", 4, 64)],
+    ("sliding", 2): [(25, "s_m16_n32_d256", 4, 64), (72, "s_m64_n32_d256", 4, 64)],
 }
 
 
@@ -819,7 +831,7 @@ class TreeRuntime:
         if self.cfg.side:
             self.templates, self.sources = {}, {}
             for n in self.cfg.budgets:
-                par, src = side_template(self.cfg.depth, self.cfg.side, n)
+                par, src = side_template(self.cfg.depth, self.cfg.side, n, sibs=self.cfg.sibs)
                 self.templates[n] = Shape([-1] + par)
                 self.sources[n] = src
         else:
@@ -1321,9 +1333,10 @@ class TreeRuntime:
         qsl.copy_(torch.arange(qsl.shape[0], dtype=qsl.dtype, device=qsl.device).clamp_(max=rows))
         spec.sample_src_positions[:rows] = rep_(spec.sample_src_positions)
         chain1 = spec.draft_tokens[:R, 0]
-        top2 = self.dstats["ids"][:R, 0, 1].to(chain1.dtype)
         tok = chain1[:, None].expand(R, B).clone()
-        tok[:, 1] = torch.where(top2 >= 0, top2, chain1)
+        for rho in range(1, self.cfg.sibs + 1):  # pass 1 starts the side chains of origin depth 1
+            cand = self.dstats["ids"][:R, 0, rho].to(chain1.dtype)
+            tok[:, side_row(1, rho, self.cfg.side)] = torch.where(cand >= 0, cand, chain1)
         tok = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
         buf.input_ids[:rows] = tok.reshape(-1).to(buf.input_ids.dtype)
         spec.hidden_states[:rows] = rep_(spec.hidden_states)
@@ -1337,8 +1350,8 @@ class TreeRuntime:
                     cg_mode, num_speculative_steps) -> None:
         """Replaces the fused draft decode loop for side-chain budgets (also what the draft decode graphs capture):
         passes 1..D-1 over num_rows = R x B rows; after pass j the next inputs are row 0 <- (top-1, own hidden),
-        the row starting a side chain at pass j + 1 (b = j % L + 1) <- (chain row's top-2, chain row's hidden),
-        other rows <- (own top-1, own hidden). Candidates land in the draft-head stats buffers [row, pass, rank]."""
+        the rows starting side chains at pass j + 1 (side_row(j + 1, rho)) <- (chain row's rank-(rho + 1)
+        candidate, chain row's hidden), other rows <- (own top-1, own hidden). Candidates land in the draft-head stats buffers [row, pass, rank]."""
         D, L, B = self.cfg.depth, self.cfg.side, self.cfg.rows_per_req
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]
@@ -1359,10 +1372,12 @@ class TreeRuntime:
                               spec.temperature, spec.seeds, spec.current_draft_step, spec.draft_logits)
             if step == D - 1 or R == 0:
                 continue
-            bs = step % L + 1
-            top = ids[:R * B, step, :2].view(R, B, 2)
+            S = self.cfg.sibs
+            top = ids[:R * B, step, :S + 1].view(R, B, S + 1)
             tok = top[:, :, 0].clone()
-            tok[:, bs] = top[:, 0, 1]
+            starts = [side_row(step + 1, rho, L) for rho in range(1, S + 1)]  # side chains of origin step + 1
+            for rho, bs in enumerate(starts, start=1):
+                tok[:, bs] = top[:, 0, rho]
             # every id that reaches the draft embedding must be valid: -1 (no candidate, e.g. untouched stats rows
             # during capture / warmup) -> the row-0 top-1, and failing that token 0
             tok = torch.where(tok >= 0, tok, top[:, :1, 0].expand(R, B))
@@ -1370,7 +1385,8 @@ class TreeRuntime:
             spec.input_buffers.input_ids[:R * B] = tok.reshape(-1).to(spec.input_buffers.input_ids.dtype)
             hv = h[:R * B].view(R, B, h.shape[-1])
             nh = hv.clone()
-            nh[:, bs] = hv[:, 0]
+            for bs in starts:
+                nh[:, bs] = hv[:, 0]
             spec.hidden_states[:R * B] = nh.reshape(R * B, -1)
 
     def side_restore(self, spec, num_reqs):

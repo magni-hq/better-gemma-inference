@@ -294,7 +294,7 @@ def test_registered_in_experimental_image_after_their_prerequisites():
                                          ("vllm-0.33.0-v2-lead-tree1-k2", 24, 2, 0),
                                          ("vllm-0.33.0-v2-lead-tree2", 54, 2, 3),
                                          ("vllm-0.33.0-v2-lead-tree2-l2", 45, 2, 2)])
-def test_tree_configs_are_lead_plus_tree(name, n, k, side):
+def test_tree_configs_are_lead_plus_tree(name, n, k, side):  # one budget at 1-2 requests
     import json
     e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
     assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
@@ -653,7 +653,7 @@ def test_side_template_matches_static_template_and_row_rotation(L):
     trunc, _ = P.side_template(D, L, 30)
     assert trunc == par[:30]
     c = P.TreeConfig({P.ENV: str(len(par)), "G4_TREE_SIDE": str(L)})
-    assert c.rows_per_req == 1 << L.bit_length() and c.rows_per_req >= L + 1
+    assert c.rows_per_req == 1 + L
     with pytest.raises(ValueError):
         P.TreeConfig({P.ENV: str(len(par) + 1), "G4_TREE_SIDE": str(L)})
 
@@ -670,7 +670,7 @@ class _FakeSpec:
         self.hidden_states = torch.zeros(64, hidden)
         self.idx_mapping = torch.zeros(64, dtype=torch.int64)
         self.sample_src_positions = torch.zeros(64, dtype=torch.int64)
-        self.draft_tokens = torch.zeros(64, 64, dtype=torch.int64)
+        self.draft_tokens = torch.zeros(64, 128, dtype=torch.int64)
         self.current_draft_step = torch.zeros((), dtype=torch.int64)
         self.block_tables = types.SimpleNamespace(input_block_tables=[torch.arange(64 * 3).view(64, 3).int()],
                                                   compute_slot_mappings=lambda *a: None)
@@ -712,14 +712,15 @@ class _FakeSpec:
             self.rt.dstats["ids"][i, j, :] = torch.tensor(self.topk(self.paths[int(hs[i, 0])]), dtype=torch.int32)
 
 
-@pytest.mark.parametrize("L,R", [(2, 1), (3, 2), (1, 2)])
-def test_side_chain_draft_rows_build_the_template_tree(L, R):
+@pytest.mark.parametrize("L,R,S", [(2, 1, 1), (3, 2, 1), (1, 2, 1), (4, 1, 1), (2, 2, 2), (3, 1, 3)])
+def test_side_chain_draft_rows_build_the_template_tree(L, R, S):
     """side_expand -> side_decode -> side_restore on a fake recurrent draft must give exactly the tree whose node i
     is the rank-r candidate of the draft distribution after its parent path (r from the template)."""
     D = 12
-    par, src = P.side_template(D, L)
-    N = len(par)
-    rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(N), "G4_TREE_SIDE": str(L)}))
+    par, src = P.side_template(D, L, sibs=S)
+    N = min(len(par), 127)
+    par, src = par[:N], src[:N]
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(N), "G4_TREE_SIDE": str(L), "G4_TREE_SIBS": str(S)}))
     rt.bound, rt.propose_tree, rt.propose_n, rt.max_tree_reqs = True, True, N, 2
     rt.dstats = {"ids": torch.full((64, D, 8), -1, dtype=torch.int32)}
     rt.side_idx = {}
@@ -851,3 +852,38 @@ def test_logprob_row_permutation_follows_the_accepted_path():
     perm.scatter_(0, torch.where(ok, dst, n_logits).reshape(-1), torch.where(ok, start + path.long(), n_logits)
                   .reshape(-1))
     assert perm[:n_logits].tolist() == [0, 2, 5, 3, 4, 5, 6, 7, 8, 9, 10]
+
+
+@pytest.mark.parametrize("name,L,S,n1,n2", [("vllm-0.33.0-v2-lead-tree3-l4", 4, 1, 62, 45),
+                                          ("vllm-0.33.0-v2-lead-tree3-s2l2", 2, 2, 64, 45)])
+def test_tree3_configs_bigger_static_trees_per_batch_size(name, L, S, n1, n2):
+    import json
+    e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    env = dict(e.env)
+    assert env.pop(P.ENV) == f"{n2},{n1}" and env.pop("G4_TREE_SIDE") == str(L) and env.pop("G4_TREE_SIBS") == str(S)
+    assert env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
+    sc = json.loads(next(a[1] for a in e.args if a[0] == "--speculative-config"))
+    assert sc["num_speculative_tokens"] == n1
+    assert sc["num_speculative_tokens_per_batch_size"][:3] == [[1, 1, n1], [2, 2, n2], [3, 4, 12]]
+    cfg = P.TreeConfig(e.env)
+    assert cfg.budgets == (n2, n1) and cfg.rows_per_req == 1 + S * L and n1 + 1 <= 65
+    full = len(P.side_template(12, L, sibs=S)[0])
+    assert n1 == min(full, 64)
+    rt = P.TreeRuntime(cfg)
+    for n in (n1, n2):  # truncated shapes stay valid trees, depth <= 12
+        t = KT.Tree(list(range(n + 1)), rt.templates[n].parent.tolist())
+        assert max(t.depth) <= 12 and t.n == n + 1
+
+
+def test_side_rows_are_disjoint_per_pass():
+    for L, S in ((2, 2), (4, 1), (3, 3)):
+        B = 1 + S * L
+        for j in range(1, 12):
+            live = {}
+            for d0 in range(1, 13):
+                if d0 <= j <= d0 + L - 1:
+                    for rho in range(1, S + 1):
+                        b = P.side_row(d0, rho, L)
+                        assert 1 <= b < B and b not in live
+                        live[b] = (d0, rho)
