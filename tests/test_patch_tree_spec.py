@@ -1130,3 +1130,74 @@ def test_context_gating_tells_the_scheduler_a_chain_or_a_tree_prefix():
         P.TreeConfig({P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MID_CTX": "4000", "G4_TREE_MID_BUDGET": "25"})
     with pytest.raises(ValueError):
         P.TreeConfig({P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MID_CTX": "2000", "G4_TREE_MID_BUDGET": "8"})
+
+
+class Gemma4Speculator:  # bind() checks the speculator class name
+    def __init__(self, D):
+        self.current_draft_step = torch.zeros((), dtype=torch.int64)
+        self.supports_decode_metadata_update = True
+        self.draft_attn_layer_names = set()
+
+        class Head:
+            V = 1000
+            stats = None
+
+            def enable_stats(hd, step, rows, depth, topn):
+                hd.stats = {"step": step, "rows": rows, "depth": depth, "topn": topn,
+                            "ids": torch.full((rows, depth, topn), -1, dtype=torch.int32),
+                            "val": torch.full((rows, depth, topn), float("-inf")),
+                            "p1": torch.full((rows, depth), float("nan"))}
+                return hd.stats
+        self.model = types.SimpleNamespace(_g4_dhq=Head())
+
+
+@pytest.mark.parametrize("env", [
+    {P.ENV: "48"},                                                                  # leaf
+    {P.ENV: "24,48"},                                                               # leaf, two budgets
+    {P.ENV: "54", "G4_TREE_SIDE": "3"},                                             # side
+    {P.ENV: "45,64", "G4_TREE_SIDE": "2", "G4_TREE_SIBS": "2"},                     # side, siblings
+    {P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_DRAFT_ATTN": "1"},                  # side + draft attention
+    {P.ENV: "40,54", "G4_TREE_DYN": "1"},                                           # dynamic
+    {P.ENV: "45,64", "G4_TREE_DYN": "1", "G4_TREE_DRAFT_ATTN": "1"},                # dynamic + draft attention
+    {P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MID_CTX": "2048", "G4_TREE_MID_BUDGET": "25",
+     "G4_TREE_SPLITS_GLOBAL": "auto", "G4_TREE_ATTN_SLIDING": "s_m64_n32_d256"},    # gating + overrides
+])
+def test_bind_runs_for_every_mode_on_a_fake_runner(env, monkeypatch):
+    monkeypatch.setenv("G4_DRAFT_PREFILL_LAST", "1")
+    budgets = sorted(int(x) for x in env[P.ENV].split(","))
+    table = ([[1, 1, budgets[-1]], [2, 2, budgets[0]]] if len(budgets) > 1 else [[1, 2, budgets[0]]])
+    table += [[3, 4, 12], [5, 4096, 4]]
+    runner = types.SimpleNamespace(
+        speculator=Gemma4Speculator(12), device=torch.device("cpu"), num_speculative_steps=budgets[-1],
+        max_num_reqs=16, max_num_tokens=512, vocab_size=1000,
+        vllm_config=types.SimpleNamespace(speculative_config=types.SimpleNamespace(
+            num_speculative_tokens_per_batch_size=table)),
+        compilation_config=types.SimpleNamespace(static_forward_context={}))
+    import logging
+
+    class Fmt(logging.Handler):  # format every record, as vLLM's handlers do (a bad %-arg raises there)
+        def emit(self, record):
+            record.getMessage()
+    h = Fmt()
+    h.handleError = lambda record: (_ for _ in ()).throw(RuntimeError("log formatting failed"))
+    P.logger.addHandler(h)
+    old_level = P.logger.level
+    P.logger.setLevel(logging.INFO)
+    try:
+        rt = P.TreeRuntime(P.TreeConfig(env))
+        rt.hook("bind", runner)
+    finally:
+        P.logger.removeHandler(h)
+        P.logger.setLevel(old_level)
+    assert rt.bound and rt.max_tree_reqs == 2 and rt.depth_b.numel() == 512
+    assert rt.dstats["depth"] == 12 and rt.vocab == 1000
+    if rt.cfg.dyn:
+        assert rt.par_s.shape == (17, budgets[-1] + 1) and rt.sel_tok.shape == (2, budgets[-1])
+    if rt.rows_mode and rt.cfg.draft_attn:
+        assert rt.draft_cu[2].tolist() == [0, rt.cfg.rows_per_req, 2 * rt.cfg.rows_per_req]
+    for kind in ("global", "sliding"):  # every launch shape a step can bake resolves
+        kvh, hd, hq = rt.shapes[kind]
+        for r in (1, 2):
+            for n in range(2, budgets[-1] + 2):
+                var, sp, mp = rt._shape(kind, r, n, hq // kvh, kvh, hd)
+                assert sp >= 1 and mp >= 1

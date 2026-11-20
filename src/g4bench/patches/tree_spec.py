@@ -942,6 +942,8 @@ class TreeRuntime:
         if os.environ.get("G4_DRAFT_PREFILL_LAST", "").strip() != "1":
             raise RuntimeError(f"{NAME}: {ENV} needs G4_DRAFT_PREFILL_LAST=1 (draft first row from the accepted leaf)")
         spec = runner.speculator
+        dev = runner.device
+        cuda = torch.device(dev).type == "cuda"
         if spec is None or type(spec).__name__ != "Gemma4Speculator":
             raise RuntimeError(f"{NAME}: {ENV} needs the Gemma 4 MTP speculator, got {type(spec).__name__}")
         steps = int(runner.num_speculative_steps)
@@ -979,7 +981,6 @@ class TreeRuntime:
             if self.max_tree_reqs * B > min(int(runner.max_num_reqs), st["rows"]):
                 raise RuntimeError(f"{NAME}: {self.max_tree_reqs} requests x {B} draft rows > max_num_reqs")
             self.side_idx = {}
-        dev = runner.device
         mt = int(runner.max_num_tokens)
         self.depth_b = torch.zeros(mt, dtype=torch.int32, device=dev)
         self.parent_b = torch.full((mt,), -1, dtype=torch.int32, device=dev)
@@ -988,7 +989,7 @@ class TreeRuntime:
         self.width = steps + 1
         self.slot_kind = np.zeros(int(runner.max_num_reqs), dtype=np.int8)
         self.slot_n = np.zeros(int(runner.max_num_reqs), dtype=np.int32)
-        self.sms = torch.cuda.get_device_properties(dev).multi_processor_count
+        self.sms = torch.cuda.get_device_properties(dev).multi_processor_count if cuda else 188
         # Target attention shapes per layer type, read from the attention layers themselves (Gemma 4's HF config
         # makes head counts / head dims per-layer attributes; global config reads raise in transformers 5.x).
         self.shapes, H = layer_shapes(runner.compilation_config.static_forward_context)
@@ -1013,7 +1014,9 @@ class TreeRuntime:
                                  torch.empty(need_ml, dtype=torch.float32, device=dev),
                                  torch.zeros(need_cnt, dtype=torch.int32, device=dev))
         # host -> device staging for the per-step tree rows (pinned: the copy never blocks the host)
-        self.stage_host = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32).pin_memory()
+        self.stage_host = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32)
+        if cuda:
+            self.stage_host = self.stage_host.pin_memory()
         self.stage_dev = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32, device=dev)
         self.rows_key = None
         self.counters = {"acc": torch.zeros((), dtype=torch.int64, device=dev),
