@@ -21,6 +21,7 @@ from g4bench.patches import apply as A
 from g4bench.patches import tree_attn as PA
 from g4bench.patches import tree_draft as PD
 from g4bench.patches import tree_draft_graphs as PG
+from g4bench.patches import tree_target_graphs as PT
 from g4bench.patches import tree_spec as P
 
 torch = pytest.importorskip("torch")
@@ -267,10 +268,10 @@ def test_draft_graph_ks_mapping(monkeypatch):
     assert f([0, 48, 48, 12, 8, 4]) == {0, 12, 8, 4}
     monkeypatch.setenv("G4_TREE_DEPTH", "10")
     assert f([0, 48, 8]) == {0, 10, 8}
-    assert f([0, 8]) == {0, 8}
+    assert f([0, 8]) == {0, 8, 10}                      # D is always captured (chain fallback)
     assert ns["M"]().capture([0, 48, 8], {"full": ["d"]}) == {"full": [("d", 10), ("d", 8)]}
-    monkeypatch.setenv("G4_TREE_SIDE", "3")  # side chains: the budget selects the side-chain graphs
-    assert f([0, 54, 12, 8]) == {0, 54, 12, 8}
+    monkeypatch.setenv("G4_TREE_SIDE", "3")  # side chains: the budget selects the side-chain graphs, plus D
+    assert f([0, 54, 12, 8]) == {0, 54, 12, 8, 10}
 
 
 @pytest.mark.skipif(not os.environ.get("G4_VLLM_SRC"), reason="set G4_VLLM_SRC to the pinned vllm package dir")
@@ -284,7 +285,7 @@ def test_full_chain_on_upstream(tmp_path):
 
 # ------------------------------------------------------------------------------------------------ wiring
 def test_registered_in_experimental_image_after_their_prerequisites():
-    for name in (P.NAME, PA.NAME, PD.NAME, PG.NAME):
+    for name in (P.NAME, PA.NAME, PD.NAME, PG.NAME, PT.NAME):
         assert name in A.KNOWN and name in VLLM_PATCHES_EXP and name not in VLLM_PATCHES
         mod = A.load_patch(name)
         assert mod.MODULE == "vllm"
@@ -301,7 +302,7 @@ def test_registered_in_experimental_image_after_their_prerequisites():
 def test_tree_configs_are_lead_plus_tree(name, n, k, side):  # one budget at 1-2 requests
     import json
     e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
-    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME, PT.NAME]
     env = dict(e.env)
     assert env.pop(P.ENV) == str(n) and env.pop("G4_TREE_DEPTH") == "12"
     assert env.pop("G4_TREE_SIDE", "0") == str(side) and env == dict(base.env)
@@ -863,7 +864,7 @@ def test_logprob_row_permutation_follows_the_accepted_path():
 def test_tree3_configs_bigger_static_trees_per_batch_size(name, L, S, n1, n2):
     import json
     e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
-    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME, PT.NAME]
     env = dict(e.env)
     assert env.pop(P.ENV) == f"{n2},{n1}" and env.pop("G4_TREE_SIDE") == str(L) and env.pop("G4_TREE_SIBS") == str(S)
     assert env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
@@ -1036,6 +1037,7 @@ def test_dynamic_config_and_graph_ks(monkeypatch):
     monkeypatch.setenv("G4_TREE_BUDGETS", "48")
     monkeypatch.setenv("G4_TREE_DYN", "1")
     assert ns["_g4_tree_draft_ks"]([0, 48, 12]) == {0, 48, 12}
+    assert ns["_g4_tree_draft_ks"]([0, 64, 45, 25, 8]) == {0, 64, 45, 25, 8, 12}   # tree5-c4n25: D added
 
 
 @pytest.mark.parametrize("name,n1,n2", [("vllm-0.33.0-v2-lead-tree4-dyn", 54, 40),
@@ -1043,7 +1045,7 @@ def test_dynamic_config_and_graph_ks(monkeypatch):
 def test_tree4_dynamic_configs(name, n1, n2):
     import json
     e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-pfa4s")
-    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME]
+    assert e.raw["image_patches"] == base.raw["image_patches"] + [P.NAME, PA.NAME, PD.NAME, PG.NAME, PT.NAME]
     env = dict(e.env)
     assert env.pop(P.ENV) == f"{n2},{n1}" and env.pop("G4_TREE_DYN") == "1" and env.pop("G4_TREE_BEAM") == "4"
     assert env.pop("G4_TREE_TOPK") == "4" and env.pop("G4_TREE_DEPTH") == "12" and env == dict(base.env)
@@ -1249,3 +1251,37 @@ def test_mid_context_proposes_the_mid_budget_tree_when_it_is_a_budget():
     rt2.bound, rt2.max_tree_reqs = True, 2
     b.seq_lens_cpu_upper_bound = torch.tensor([8300], dtype=torch.int32)
     assert rt2.draft_steps(runner, b, 64) == 64 and rt2.handler_count(runner, 64) == 30
+
+
+TARGET_GRAPHS_EXCERPT = '''from typing import NamedTuple
+
+
+class AttentionState(NamedTuple):
+    x: int
+
+
+class M:
+    def lens(self, dense_schedule, num_new_sampled_tokens_per_step=1):
+        if True:
+            decode_query_lens = sorted(
+                {
+                    num_spec + num_new_sampled_tokens_per_step
+                    for num_spec in dense_schedule[1:]
+                }
+            )
+        return decode_query_lens
+'''
+
+
+def test_target_graphs_capture_the_chain_fallback_q_len(monkeypatch):
+    out, changed = PT.patch_text(TARGET_GRAPHS_EXCERPT)
+    assert changed and PT.patch_text(out) == (out, False)
+    ns = {}
+    exec(compile(out, "cgu", "exec"), ns)
+    sched = [0, 64, 45, 25, 25, 8, 8]                   # tree5-c4n25: no 12 in the table
+    monkeypatch.delenv("G4_TREE_BUDGETS", raising=False)
+    assert ns["M"]().lens(sched) == [9, 26, 46, 65]     # upstream
+    monkeypatch.setenv("G4_TREE_BUDGETS", "25,45,64")
+    monkeypatch.delenv("G4_TREE_DEPTH", raising=False)
+    assert ns["M"]().lens(sched) == [9, 13, 26, 46, 65]  # + the D-chain verify q_len
+    assert PT.NAME in A.KNOWN and PT.NAME in VLLM_PATCHES_EXP and A.load_patch(PT.NAME).RELPATH == PT.RELPATH
