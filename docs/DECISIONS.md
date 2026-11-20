@@ -1156,3 +1156,13 @@ greedy trajectories depend on the GPU's reduction order; each ratio is same-GPU.
 Trees will switch off above a context-length threshold (`G4_TREE_MAX_CTX`, requested from the subagent), falling back
 to the padded 12-chain. The 1K × 2 screen did not run (the shared matrix has no concurrency 2); `configs/matrix/lowconc.yaml`
 adds 1K / 8K × 2.
+
+**D-118 (2026-11-20) Dynamic trees: +11 % at 1K × 1; bigger static trees do not help.** Build `2f6e2ea` (bind fix on top
+of context gating `101c369`). Gates (`backboard-repro-shared`, 1K × 1): all six new configs pass (8/8 probes, near-ties
+only): tree3-l4 (3 identical / 5 near-tie), tree3-s2l2 (4 / 4), tree4-dyn (4 / 4), tree4-dyn-n64 (4 / 4), tree2-dattn (4 / 4),
+tree4-dyn-dattn (4 / 4). Pairs vs `v2-lead-pfa4s` at 1K × 1 (n = 2): `v2-lead-tree3-l4` (static, L = 4, 62 nodes) 1.004 /
+1.005; `v2-lead-tree3-s2l2` (static, 2 siblings × L = 2, 64 nodes) 0.990 / 0.989; **`v2-lead-tree4-dyn` (EAGLE-2-style,
+B = K = 4, 54 nodes) 1.069 / 1.078**, acceptance 8.86; **`v2-lead-tree4-dyn-n64` (64 nodes) 1.112 / 1.106**, acceptance
+8.91. At the same 54 nodes and draft cost the dynamic tree beats the static side-chain tree (1.041, D-116). Article-
+normalized 1K × 1 ≈ 286 × 1.109 ≈ 317 tok/s vs Backboard's 314.1 (level). The batch was interrupted by a local app crash
+after these pairs; the shared-read A/B, 8K × 1 with context gating and concurrency 2 are requeued one at a time.
