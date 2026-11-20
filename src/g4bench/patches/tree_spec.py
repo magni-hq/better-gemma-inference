@@ -35,6 +35,10 @@ Env:
                     by depth, parent remap and ancestor bitmasks run inside the captured draft graph; the topology goes
                     to per-request-slot device buffers that the next verify gathers on the device.
   G4_TREE_BEAM / G4_TREE_TOPK   B rows per request (default 4) / K candidates per row (default 4, <= 8).
+  G4_TREE_MAX_CTX   context gate (default 3072): a propose whose batch has a request with more tokens than this drafts
+                    the D-chain and tells the scheduler D drafts, so the next verify is vLLM's plain chain.
+  G4_TREE_MID_CTX / G4_TREE_MID_BUDGET   optional: above MID_CTX (and <= MAX_CTX) the scheduler is told
+                    min(N, MID_BUDGET) drafts - a prefix of the tree, verified as the smaller tree.
   G4_TREE_DRAFT_ATTN  1 = the draft's attention in multi-row passes runs the tree kernel without tree keys (rows of a
                     request at position p over [0, p], K/V read once per request); unset = vLLM's kernel per row.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
@@ -173,8 +177,27 @@ STEPS_NEW = f"""\
 PROPOSED_ANCHOR = """\
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
 """
+
+# How many drafts per request the scheduler is told about (its next verify width): the chain depth for a fallback
+# step (long context, ineligible request) so the next verify is a plain chain on vLLM's kernel, a tree prefix for the
+# mid-context budget, else unchanged.
+HANDLER_ANCHOR = """\
+            self.draft_tokens_handler.set_draft_tokens(
+                input_batch, draft_tokens[:, :num_spec_tokens]
+            )
+"""
 PROPOSED_ADD = f"""\
             _g4_tree_hook("proposed", self, input_batch, draft_tokens, num_spec_tokens)  {MARKER}
+"""
+
+
+HANDLER_NEW = f"""\
+            self.draft_tokens_handler.set_draft_tokens(
+                input_batch,
+                draft_tokens[  {MARKER}
+                    :, : _g4_tree_hook("handler_count", self, num_spec_tokens) or num_spec_tokens
+                ],
+            )
 """
 
 
@@ -190,7 +213,8 @@ def edits(runtime_path: str = RUNTIME_PATH) -> tuple[tuple[str, str], ...]:
             (SAMPLE_ANCHOR, SAMPLE_NEW),
             (COMPACT_ANCHOR, COMPACT_ANCHOR + COMPACT_ADD),
             (STEPS_ANCHOR, STEPS_NEW),
-            (PROPOSED_ANCHOR, PROPOSED_ADD + PROPOSED_ANCHOR))
+            (PROPOSED_ANCHOR, PROPOSED_ADD + PROPOSED_ANCHOR),
+            (HANDLER_ANCHOR, HANDLER_NEW))
 
 
 class PatchError(RuntimeError):
@@ -241,6 +265,15 @@ class TreeConfig:
         # route the draft's multi-row passes (side chains / dynamic tree) through the tree kernel: the B rows of a
         # request read its K/V once instead of B times through unified_attention
         self.draft_attn = env.get("G4_TREE_DRAFT_ATTN", "").strip().lower() in ("1", "true", "on", "yes")
+        # context gating (tokens in the request before the step, max over the batch): above max_ctx the step drafts
+        # the D-chain and tells the scheduler D drafts (the next verify is vLLM's chain); above mid_ctx (if set) the
+        # scheduler is told mid_budget drafts: a prefix of the tree (every mode's node order is topological)
+        self.max_ctx = int(env.get("G4_TREE_MAX_CTX", "").strip() or 3072)
+        self.mid_ctx = int(env.get("G4_TREE_MID_CTX", "").strip() or 0)
+        self.mid_budget = int(env.get("G4_TREE_MID_BUDGET", "").strip() or 0)
+        if self.mid_ctx and not (self.depth < self.mid_budget and self.mid_ctx < self.max_ctx):
+            raise ValueError("G4_TREE_MID_CTX needs G4_TREE_MID_BUDGET > G4_TREE_DEPTH and G4_TREE_MID_CTX < "
+                             "G4_TREE_MAX_CTX")
         self.budgets = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
         if not self.budgets:
             raise ValueError(f"{ENV} must list at least one draft-node budget")
@@ -888,6 +921,8 @@ class TreeRuntime:
         self.verified_tree = False
         self.propose_tree = False
         self.propose_fill = 0
+        self.handler_n = None
+        self.ctx_fallbacks = 0
         self.propose_n = 0
         self.bound = False
         self.compactor_cache = None
@@ -1311,7 +1346,7 @@ class TreeRuntime:
             reqs = max(int(c["reqs"]), 1)
             hist = c["hist"].tolist()
             logger.info("g4bench tree_spec: %s", {
-                "tree_steps": self.tree_steps, "request_steps": reqs,
+                "tree_steps": self.tree_steps, "request_steps": reqs, "context_fallbacks": self.ctx_fallbacks,
                 "mean_accepted": round(int(c["acc"]) / reqs, 4),
                 "sibling_accept_rate": round(int(c["sib"]) / reqs, 4),
                 "accepted_hist": hist[:max([0] + [i for i, x in enumerate(hist) if x]) + 1]})
@@ -1373,6 +1408,7 @@ class TreeRuntime:
         import numpy as np
         self.propose_tree = False
         self.propose_fill = 0
+        self.handler_n = None
         if int(num_spec or 0) not in self.budget_set:
             return None
         n = int(input_batch.num_reqs)
@@ -1390,18 +1426,37 @@ class TreeRuntime:
             why = "structured output"
         elif self.rows_mode and not getattr(runner.speculator, "supports_decode_metadata_update", False):
             why = "side chains need the fused draft decode loop (draft attention cannot update metadata in place)"
+        ctx = self._batch_ctx(input_batch, n)
+        if why is None and ctx > self.cfg.max_ctx:
+            why = f"context {ctx} > G4_TREE_MAX_CTX {self.cfg.max_ctx}"
+            self.ctx_fallbacks += 1
         if why is not None:
             # The scheduler already expects num_spec drafts and only depth-D draft loops exist (graphs / side
             # loop): draft the D-deep chain and pad columns D..N-1 with valid ids (verified as a chain by the
             # upstream rejection sampler; a pad accepted there is still a correct target token).
-            _once(logging.WARNING, ("ineligible", why.split()[0]), "%s: tree budget %d but %s; %d-deep chain padded "
-                  "to %d drafts for such steps", NAME, int(num_spec), why, self.cfg.depth, int(num_spec))
+            _once(logging.INFO if why.startswith("context") else logging.WARNING, ("ineligible", why.split()[0]),
+                  "%s: tree budget %d but %s; %d-deep chain for such steps (the scheduler is told %d drafts)", NAME,
+                  int(num_spec), why, self.cfg.depth, self.cfg.depth)
             self.propose_fill = int(num_spec)
+            self.handler_n = self.cfg.depth  # the scheduler sees D drafts: the next verify is a plain chain
             return self.cfg.depth
+        if self.cfg.mid_ctx and ctx > self.cfg.mid_ctx and self.cfg.mid_budget < int(num_spec):
+            self.handler_n = self.cfg.mid_budget  # a prefix of the tree (topological order) for the next verify
         self.propose_tree = True
         self.propose_n = int(num_spec)
         # leaf mode: D draft passes (graphs captured for D); side mode: the budget selects the side-chain graphs
         return int(num_spec) if self.rows_mode else self.cfg.depth
+
+    @staticmethod
+    def _batch_ctx(input_batch, n) -> int:
+        """Longest request of the batch (tokens incl. this step; host values only, no device sync)."""
+        ub = getattr(input_batch, "seq_lens_cpu_upper_bound", None)
+        if ub is None or n == 0:
+            return 0
+        return int(ub[:n].max())
+
+    def handler_count(self, runner, num_spec):
+        return self.handler_n if num_spec and self.handler_n else None
 
     def proposed(self, runner, input_batch, draft_tokens, num_spec) -> None:
         n = int(input_batch.num_reqs)
@@ -1728,6 +1783,8 @@ class TreeRuntime:
             return self.draft_steps(*args)
         if event == "proposed":
             return self.proposed(*args)
+        if event == "handler_count":
+            return self.handler_count(*args)
         if event == "fix_prefill":
             return self.fix_prefill(*args)
         if event == "side_expand":

@@ -92,6 +92,9 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     dp_sync_state=None,
                 )
             self.req_states.draft_tokens[input_batch.idx_mapping] = draft_tokens
+            self.draft_tokens_handler.set_draft_tokens(
+                input_batch, draft_tokens[:, :num_spec_tokens]
+            )
         return sampler_output
 '''
 
@@ -226,6 +229,7 @@ def test_runner_edits_land_where_expected():
     assert out.index('_g4_tree_hook("proposed"') < out.index("self.req_states.draft_tokens[input_batch.idx_mapping]")
     assert '"draft_steps", self, input_batch, num_spec_tokens\n                    )\n                    or num_spec_tokens,' \
         in out
+    assert '_g4_tree_hook("handler_count", self, num_spec_tokens) or num_spec_tokens' in out
 
 
 def test_runner_hooks_are_inert_without_env(monkeypatch):
@@ -1091,3 +1095,38 @@ def test_draft_attention_configs(name, base_name):
     assert env.pop("G4_TREE_DRAFT_ATTN") == "1" and env == dict(base.env)
     assert e.args == base.args and e.raw["image_patches"] == base.raw["image_patches"]
     assert P.TreeConfig(e.env).draft_attn
+
+
+def test_context_gating_tells_the_scheduler_a_chain_or_a_tree_prefix():
+    env = {P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MAX_CTX": "3072", "G4_TREE_MID_CTX": "2048",
+           "G4_TREE_MID_BUDGET": "25"}
+    rt = P.TreeRuntime(P.TreeConfig(env))
+    rt.bound, rt.max_tree_reqs = True, 2
+    rt.slot_kind, rt.slot_n = np.zeros(8, dtype=np.int8), np.zeros(8, dtype=np.int32)
+    temp = np.zeros(8, dtype=np.float32)
+    ss = types.SimpleNamespace(temperature=types.SimpleNamespace(np=temp), num_logprobs=np.full(8, -1))
+    runner = types.SimpleNamespace(speculator=types.SimpleNamespace(supports_decode_metadata_update=True),
+                                   sampler=types.SimpleNamespace(sampling_states=ss,
+                                                                 needs_logits_processing=np.zeros(8, bool)))
+
+    def batch(*ctx):
+        return types.SimpleNamespace(num_reqs=len(ctx), idx_mapping_np=np.arange(len(ctx)),
+                                     has_structured_output_reqs=False,
+                                     seq_lens_cpu_upper_bound=torch.tensor(ctx, dtype=torch.int32))
+    assert rt.draft_steps(runner, batch(1100), 54) == 54 and rt.propose_tree
+    assert rt.handler_count(runner, 54) is None                     # short context: the full tree
+    assert rt.draft_steps(runner, batch(1100, 2500), 54) == 54 and rt.propose_tree
+    assert rt.handler_count(runner, 54) == 25                       # mid context: a 25-draft prefix
+    assert rt.draft_steps(runner, batch(900, 8300), 54) == 12 and not rt.propose_tree
+    assert rt.handler_count(runner, 54) == 12 and rt.ctx_fallbacks == 1   # long context: plain chain next step
+    assert rt.draft_steps(runner, batch(8300), 12) is None and rt.handler_count(runner, 12) is None  # chain budgets
+    assert rt.handler_count(runner, 0) is None
+    tm = rt.templates[54]
+    pre = KT.Tree(list(range(26)), tm.parent[:26].tolist())        # the prefix is itself a valid tree
+    assert pre.n == 26
+    for leaf_or_dyn in ({P.ENV: "48"}, {P.ENV: "48", "G4_TREE_DYN": "1"}):
+        assert P.TreeConfig(leaf_or_dyn).max_ctx == 3072 and P.TreeConfig(leaf_or_dyn).mid_ctx == 0
+    with pytest.raises(ValueError):
+        P.TreeConfig({P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MID_CTX": "4000", "G4_TREE_MID_BUDGET": "25"})
+    with pytest.raises(ValueError):
+        P.TreeConfig({P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_MID_CTX": "2000", "G4_TREE_MID_BUDGET": "8"})
