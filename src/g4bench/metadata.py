@@ -31,6 +31,8 @@ ENV_ALLOWLIST = (
     "G4_PREFILL_GEMM_MAX_M", "G4_PREFILL_GEMM_TUNE_MS", "G4_PREFILL_GEMM_TUNE_ITERS",  # prefill_gemm_tune
     "G4_PREFILL_GEMM_TUNE_FILE",
     "G4_SPEC_STATS", "G4_SPEC_STATS_EVERY",  # spec_stats: acceptance / draft-candidate statistics (measurement)
+    "G4_STAGGER_FINISH", "G4_STAGGER_FINISH_LOG_EVERY", "G4_STAGGER_FINISH_MIN_KEEP",  # D-101 closed-loop
+    "G4_STAGGER_FINISH_MAX_DEPTH",  # stagger_finish (benchmark-specific)
 )
 
 NVSMI_FIELDS = (

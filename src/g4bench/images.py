@@ -31,7 +31,9 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      # tree speculation (order: after prefill_attn_g4 /
                                                      # mtp_draft_prefill_last / spec_stats, whose text they anchor on)
                                                      "tree_spec", "tree_attn", "tree_draft", "tree_draft_graphs",
-                                                     "tree_target_graphs")
+                                                     "tree_target_graphs",
+                                                     # closed-loop benchmark effect (D-101; scheduler.py only)
+                                                     "stagger_finish")
 # Experimental image only: cuBLAS builds installed next to (not over) the image's own, selected per config through
 # ``G4_CUBLAS: "<version>"`` (runner -> cublas.resolve -> LD_PRELOAD). version -> (pip requirement, target dir).
 CUBLAS_SIDE: dict[str, tuple[str, str]] = {"13.10": ("nvidia-cublas==13.10.0.20", "/opt/cublas-13.10")}
