@@ -1140,3 +1140,12 @@ all near-ties (identical prefix 0.53). Profile: GPU idle back to 1.3 %; target G
 attention 37.8 µs × 48 ≈ 1.8 ms per step vs ≈ 0.9 ms for the chain kernel — split tuning next. Side chains (`3983ad2`,
 `G4_TREE_SIDE`: rank-2 sibling + top-1 side chain of length L at every depth, cut at depth 12 → 54 nodes for L = 3,
 45 for L = 2; 4 draft rows per pass at c = 1) are screened next.
+
+**D-116 (2026-11-20) Tree side chains: +4.1 % at 1K × 1.** Side chains (`3983ad2`) plus fixes `f800adf` (fused-decode
+check moved to propose time), `25bf417` (valid draft ids during graph capture, attention table per shape), `10efa10`
+(ineligible tree-budget steps draft the padded 12-chain; logprobs supported on tree steps). Gate (`…-ae50`): 8/8
+probes, 4 identical + 4 near-ties. Pairs vs `v2-lead-pfa4s` at 1K × 1 (n = 2): **`v2-lead-tree2` (L = 3, 54 nodes) 1.041 /
+1.042**, acceptance 8.08 vs 7.15, step ≈ 26.5 vs 24.5 ms; `v2-lead-tree2-l2` (L = 2, 45 nodes) 1.029 / 1.030,
+acceptance 8.13 vs 7.41, step ≈ 25.8 vs 24.3 ms. (The two A runs differ in acceptance, 7.15 vs 7.41, on different GPUs —
+greedy trajectories depend on the GPU's reduction order; each ratio is same-GPU.) Article-normalized 1K × 1 ≈ 286 × 1.04
+≈ 297 tok/s (0.95 of Backboard's 314.1). Next: 8K × 1 and 1K × 2, longer side chains (node cap 64), dynamic trees.
