@@ -226,6 +226,29 @@ def numerics(ua, layer, args, dev, sms):
                 row["error"] = repr(e)[:400]
             rows.append(row)
             log(row)
+    # context-only rows (draft passes routed through the kernel): 4 rows per request at position p = ctx - 1,
+    # no tree keys -> each row = plain decode attention over [0, p] (window by position)
+    dr_trees = [TS.Tree([0, 1, 2, 3], [-1, 0, 0, 0]) for _ in range(3)]
+    b2, q2 = tree_inputs(dr_trees, ctxs, H, D, dev)
+    b2["depth"].fill_(-1)
+    b2["anc"].zero_()
+    ref2 = TV.reference_tree_attention(q2, pool.k, pool.v, pool.bt[0], b2["seq_lens"], b2["cu_q"], b2["depth"],
+                                       b2["anc"], SCALE, W)
+    for v in variants_for(layer, args)[:2]:
+        for ns in (1, 4):
+            row = {"check": "numerics_context_only", "layer": layer, "impl": f"tree:{v.name}", "splits": ns}
+            try:
+                out = torch.full_like(q2, float("nan"))
+                ws = TV.alloc_workspace(3, KVH, ns, 4, H // KVH, D, v, dev)
+                TV.tree_verify_attention(q2, pool.k, pool.v, pool.bt[0], b2["seq_lens"], b2["cu_q"], b2["depth"],
+                                         b2["anc"], out, SCALE, W, 4, ns, v, ws, 64, has_tree=False)
+                torch.cuda.synchronize()
+                row["max_abs_vs_ref"] = float((out.float() - ref2).abs().nan_to_num(nan=1e9).max())
+                row["ok"] = row["max_abs_vs_ref"] < TOL
+            except Exception as e:  # noqa: BLE001
+                row["error"] = repr(e)[:400]
+            rows.append(row)
+            log(row)
     # chain: tree kernel vs vLLM vs causal reference
     R, ql = 2, 13
     chain = [TS.chain_tree(5, list(range(100, 112))) for _ in range(R)]

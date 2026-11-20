@@ -309,3 +309,16 @@ requests, the lead's 12-chain at 3-4.
   (the chain row's hidden state), other rows continue their side chains; `side_restore` gathers the N node tokens
   from the draft-head stats buffers ([row, pass, rank] per the template's source table). Configs
   `vllm-0.33.0-v2-lead-tree2` (L = 3) and `-tree2-l2` (L = 2).
+
+## 15. Bigger static trees, dynamic tree (Phase 3b), draft rows through the tree kernel
+
+* `G4_TREE_SIBS` = S: rank-2..S+1 siblings per chain node, each with a side chain of L; 1 + S·L draft rows per
+  request (the padded capture size carries the remainder). Per-batch-size budgets truncate one shape breadth-first.
+* `G4_TREE_DYN`: EAGLE-2-style. Pass 0 (root row) gives K candidates; each later pass expands the B best nodes of
+  the previous pass into K candidates each (score = cumulative draft log-prob, lp_k = val_k − val_1 + log p1 from the
+  head's exact rescored logits, minus 1e-5 per depth so a child never ties its parent); the N best candidates, sorted
+  by depth with remapped parents and level-built ancestor masks, are selected inside the captured draft graph and
+  written to per-request-slot topology buffers; the next verify gathers rows / positions from them on the device.
+* `G4_TREE_DRAFT_ATTN`: inside multi-row draft loops, the draft's attention runs `tree_verify_attention` with
+  `has_tree=False` (one tree of B nodes per request, depth −1, seq_len p + 1 + B → context [0, p], K/V read once per
+  request) instead of vLLM's kernel per pseudo-request row.

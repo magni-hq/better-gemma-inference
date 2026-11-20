@@ -441,3 +441,24 @@ def test_triton_launches_pass_exactly_the_kernel_parameters(fname, kernels):
             kw = [x.arg for x in c.keywords if x.arg not in ("num_warps", "num_stages")]
             assert len(c.args) + len(kw) == len(params), (k, len(c.args), kw)
             assert params[len(c.args):] == kw, (k, params[len(c.args):], kw)
+
+
+def test_reference_context_only_rows_equal_decode_at_position_p():
+    """Draft rows through the kernel (has_tree=False): T rows of a request with depth -1, no ancestor bits and
+    seq_len = ctx + T attend exactly to [0, ctx) at position ctx - 1 (window by position) - plain decode."""
+    rnd = random.Random(31)
+    trees = [TS.Tree([0, 1, 2, 3], [-1, 0, 0, 0]) for _ in range(2)]
+    for window in (0, 6):
+        q, kc, vc, bt, b = _paged_batch(rnd, trees, [9, 20], 4, 2, 16, bs=4, seed=window + 3)
+        b["depth"].fill_(-1)
+        b["anc"].zero_()
+        out = TV.reference_tree_attention(q, kc, vc, bt, b["seq_lens"], b["cu_q"], b["depth"], b["anc"], 1.0, window)
+        for r, ctx in enumerate([9, 20]):
+            k, v = TV.gather_request_kv(kc, vc, bt[r], ctx)
+            keys = [j for j in range(ctx) if window == 0 or (ctx - 1) - j < window]
+            for i in range(4):
+                row = 4 * r + i
+                for h in range(4):
+                    kk, vv = k[keys, h // 2].float(), v[keys, h // 2].float()
+                    p = torch.softmax(kk @ q[row, h].float(), dim=0)
+                    assert torch.allclose(out[row, h], p @ vv, atol=1e-5)

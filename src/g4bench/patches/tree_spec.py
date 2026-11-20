@@ -35,6 +35,8 @@ Env:
                     by depth, parent remap and ancestor bitmasks run inside the captured draft graph; the topology goes
                     to per-request-slot device buffers that the next verify gathers on the device.
   G4_TREE_BEAM / G4_TREE_TOPK   B rows per request (default 4) / K candidates per row (default 4, <= 8).
+  G4_TREE_DRAFT_ATTN  1 = the draft's attention in multi-row passes runs the tree kernel without tree keys (rows of a
+                    request at position p over [0, p], K/V read once per request); unset = vLLM's kernel per row.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
@@ -236,6 +238,9 @@ class TreeConfig:
         self.dyn = env.get("G4_TREE_DYN", "").strip().lower() in ("1", "true", "on", "yes")
         self.beam = int(env.get("G4_TREE_BEAM", "").strip() or 4)
         self.topk = int(env.get("G4_TREE_TOPK", "").strip() or 4)
+        # route the draft's multi-row passes (side chains / dynamic tree) through the tree kernel: the B rows of a
+        # request read its K/V once instead of B times through unified_attention
+        self.draft_attn = env.get("G4_TREE_DRAFT_ATTN", "").strip().lower() in ("1", "true", "on", "yes")
         self.budgets = tuple(sorted({int(x) for x in raw.split(",") if x.strip()}))
         if not self.budgets:
             raise ValueError(f"{ENV} must list at least one draft-node budget")
@@ -440,7 +445,7 @@ if triton is not None:
         KVH: tl.constexpr, G: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_SIZE: tl.constexpr,
         WINDOW: tl.constexpr, DIRECT: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_DV: tl.constexpr,
-        NUM_DV_BLOCKS: tl.constexpr, Q_IN_REGS: tl.constexpr,
+        NUM_DV_BLOCKS: tl.constexpr, Q_IN_REGS: tl.constexpr, HAS_TREE: tl.constexpr,
     ):
         pid0 = tl.program_id(0)      # (row block, dv block): adjacent programs share K/V tiles through L2
         split = tl.program_id(1)
@@ -494,6 +499,8 @@ if triton is not None:
             c_start = tl.where(is_tree, hi, tl.minimum(lo + split * per, hi))
             c_end = tl.where(is_tree, hi, tl.minimum(c_start + per, hi))
             t_end = tl.where(is_tree, n_nodes, 0)
+        if not HAS_TREE:  # context-only rows (draft passes): no tree keys at all
+            t_end = t_end * 0
 
         m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -757,7 +764,7 @@ def auto_splits(num_reqs: int, kvh: int, max_nodes: int, group: int, head_dim: i
 
 
 def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale, window,
-                          max_nodes, num_splits, var, ws, min_split_tokens):
+                          max_nodes, num_splits, var, ws, min_split_tokens, has_tree=True):
     """Launcher (same contract as kernels/tree_verify_attn.tree_verify_attention; var = VARIANTS tuple; ws =
     (part_acc, part_m, part_l, counters) for SPLIT mode). One launch: SPLIT merges in the last-arriving split."""
     bm, bn, bd, bdv, warps, stages = var
@@ -790,7 +797,7 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
         KVH=num_kv_heads, G=group, HEAD_DIM=head_dim, BLOCK_SIZE=block_size,
         WINDOW=int(window), DIRECT=direct,
         BLOCK_M=bm, BLOCK_N=bn, BLOCK_D=bd, BLOCK_DV=bdv,
-        NUM_DV_BLOCKS=n_dv, Q_IN_REGS=bd == head_dim,
+        NUM_DV_BLOCKS=n_dv, Q_IN_REGS=bd == head_dim, HAS_TREE=bool(has_tree),
         num_warps=warps, num_stages=stages,
     )
     return out
@@ -837,6 +844,15 @@ class _NotTree:
 NOT_TREE = _NotTree()
 
 
+class DraftPlan:
+    """Attention plan of a draft layer inside a multi-row draft loop (rows grouped per request)."""
+    __slots__ = ("rows",)
+    pure = True
+
+    def __init__(self, rows: int):
+        self.rows = rows
+
+
 class TreeStep:
     __slots__ = ("n_tree", "pure", "max_nodes", "sample_tree")
 
@@ -878,6 +894,7 @@ class TreeRuntime:
         self.shape_cfg: dict = {}
         self.ws: dict = {}
         self.sms = 0
+        self.draft_group = 0        # B while a multi-row draft loop runs (its attention calls are grouped)
         self.vocab = 262144
         self.max_tree_reqs = 0
         self.counters = None
@@ -914,6 +931,13 @@ class TreeRuntime:
         self.vocab = int(getattr(dhq, "V", 0) or getattr(runner, "vocab_size", 0) or 262144)
         if self.cfg.dyn:
             self._bind_dyn(runner, dev, steps)
+        if self.rows_mode and self.cfg.draft_attn:
+            B = self.cfg.rows_per_req
+            n = self.max_tree_reqs * B
+            self.draft_cu = {r: torch.arange(r + 1, dtype=torch.int32, device=dev) * B
+                             for r in range(1, self.max_tree_reqs + 1)}
+            self.draft_depth = torch.full((n,), -1, dtype=torch.int32, device=dev)
+            self.draft_anc = torch.zeros((n, MASK_WORDS), dtype=torch.int32, device=dev)
         if self.rows_mode:
             B = self.cfg.rows_per_req
             # (spec.supports_decode_metadata_update is configured later, in set_attn: checked per propose)
@@ -1127,7 +1151,10 @@ class TreeRuntime:
     # ---------------------------------------------------------------------------------------------- attention
     def attn_plan(self, impl, layer, md):
         if getattr(layer, "kv_sharing_target_layer_name", None):
-            return None  # draft (Q-only, KV-shared) layers: never
+            # draft (Q-only, KV-shared) layers: only inside a multi-row draft loop, and only when enabled
+            if self.draft_group and self.cfg.draft_attn:
+                return DraftPlan(self.draft_group)
+            return None
         st = self.step
         if st is NOT_TREE:
             return None
@@ -1141,6 +1168,8 @@ class TreeRuntime:
     def attn_run(self, plan, impl, query, key_cache, value_cache, output, md) -> None:
         q = query if query.dim() == 3 else query.view(query.shape[0], -1, key_cache.shape[-1])
         out = output if output.dim() == 3 else output.view(output.shape[0], q.shape[1], q.shape[2])
+        if isinstance(plan, DraftPlan):
+            return self._draft_attn(plan, impl, q, key_cache, value_cache, out, md)
         head_dim = q.shape[2]
         kvh = key_cache.shape[2]
         group = q.shape[1] // kvh
@@ -1172,6 +1201,29 @@ class TreeRuntime:
         tree_verify_attention(q, key_cache, value_cache, md.block_table[:R], md.seq_lens[:R],
                               md.query_start_loc[:R + 1], self.depth_b, self.anc_b, out, impl.scale, window,
                               plan.max_nodes, s, var, ws, min_split)
+
+    def _draft_attn(self, plan, impl, q, key_cache, value_cache, out, md) -> None:
+        """Draft rows r * B + b (b < B) of request r: one tree of B nodes with no tree keys; seq_len p + 1 + B so
+        the kernel's context is [0, p + 1) and depth -1 puts every row at position p. Rows past R * B (CUDA-graph
+        padding of a multi-row batch) are not computed (they are never read)."""
+        B = plan.rows
+        R = min(int(md.seq_lens.shape[0]) // B, self.max_tree_reqs)
+        if R == 0:
+            return
+        head_dim = q.shape[2]
+        kvh = key_cache.shape[2]
+        group = q.shape[1] // kvh
+        sw = getattr(impl, "sliding_window", (-1, -1))
+        window = int(sw[0]) + 1 if sw is not None and sw[0] >= 0 else 0
+        kind = "sliding" if window else "global"
+        var, sp, min_split = self._shape(kind, R, B, group, kvh, head_dim)
+        ws = self._workspace(kind, R, B, group, kvh, head_dim, var, sp) if sp > 1 else None
+        if ws is None:
+            sp = 1
+        seq = md.seq_lens[:R * B:B] + B
+        tree_verify_attention(q, key_cache, value_cache, md.block_table[:R * B:B], seq, self.draft_cu[R],
+                              self.draft_depth, self.draft_anc, out, impl.scale, window, B, sp, var, ws, min_split,
+                              has_tree=False)
 
     # ---------------------------------------------------------------------------------------------- sampling
     def sample(self, runner, logits, input_batch, invalid_drafts):
@@ -1493,6 +1545,16 @@ class TreeRuntime:
         """Passes 1..D-1 over R x B rows (captured as the draft decode graph for budget N), then the N best
         candidates -> sorted-by-depth tree (tokens, parent indices, depths, ancestor bitmasks) in the sel_* buffers."""
         D, B, K = self.cfg.depth, self.cfg.beam, self.cfg.topk
+        self.draft_group = B
+        try:
+            self._dyn_loop(spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                           cg_mode, N)
+        finally:
+            self.draft_group = 0
+
+    def _dyn_loop(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                  cg_mode, N) -> None:
+        D, B, K = self.cfg.depth, self.cfg.beam, self.cfg.topk
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]
         query_start_loc = spec.input_buffers.query_start_loc[: num_rows + 1]
@@ -1563,10 +1625,20 @@ class TreeRuntime:
         """Replaces the fused draft decode loop for side-chain budgets (also what the draft decode graphs capture):
         passes 1..D-1 over num_rows = R x B rows; after pass j the next inputs are row 0 <- (top-1, own hidden),
         the rows starting side chains at pass j + 1 (side_row(j + 1, rho)) <- (chain row's rank-(rho + 1)
-        candidate, chain row's hidden), other rows <- (own top-1, own hidden). Candidates land in the draft-head stats buffers [row, pass, rank]."""
+        candidate, chain row's hidden), other rows <- (own top-1, own hidden). Candidates land in the draft-head
+        stats buffers [row, pass, rank]."""
         if self.cfg.dyn:
             return self._dyn_decode(spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings,
                                     num_tokens_across_dp, cg_mode, num_speculative_steps)
+        self.draft_group = self.cfg.rows_per_req
+        try:
+            self._side_loop(spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                            cg_mode)
+        finally:
+            self.draft_group = 0
+
+    def _side_loop(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
+                   cg_mode) -> None:
         D, L, B = self.cfg.depth, self.cfg.side, self.cfg.rows_per_req
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]

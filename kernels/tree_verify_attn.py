@@ -108,7 +108,7 @@ if triton is not None:
         KVH: tl.constexpr, G: tl.constexpr, HEAD_DIM: tl.constexpr, BLOCK_SIZE: tl.constexpr,
         WINDOW: tl.constexpr, DIRECT: tl.constexpr,
         BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_D: tl.constexpr, BLOCK_DV: tl.constexpr,
-        NUM_DV_BLOCKS: tl.constexpr, Q_IN_REGS: tl.constexpr,
+        NUM_DV_BLOCKS: tl.constexpr, Q_IN_REGS: tl.constexpr, HAS_TREE: tl.constexpr,
     ):
         pid0 = tl.program_id(0)      # (row block, dv block): adjacent programs share K/V tiles through L2
         split = tl.program_id(1)
@@ -162,6 +162,8 @@ if triton is not None:
             c_start = tl.where(is_tree, hi, tl.minimum(lo + split * per, hi))
             c_end = tl.where(is_tree, hi, tl.minimum(c_start + per, hi))
             t_end = tl.where(is_tree, n_nodes, 0)
+        if not HAS_TREE:  # context-only rows (draft passes): no tree keys at all
+            t_end = t_end * 0
 
         m_i = tl.full([BLOCK_M], float("-inf"), dtype=tl.float32)
         l_i = tl.zeros([BLOCK_M], dtype=tl.float32)
@@ -314,14 +316,15 @@ def alloc_workspace(num_reqs: int, num_kv_heads: int, num_splits: int, max_nodes
 
 def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale: float,
                           window: int, max_nodes: int, num_splits: int, variant: Variant, workspace=None,
-                          min_split_tokens: int = 0):
+                          min_split_tokens: int = 0, has_tree: bool = True):
     """q [rows, H, D]; key_cache / value_cache [num_blocks, block_size, KVH, D] (last dim contiguous);
     block_table [R, max_blocks] int32; seq_lens [R] int32 (= ctx + T_r); cu_q [R + 1] int32; depth [rows] int32;
     anc [rows, MASK_WORDS] int32; out [rows, H, D]. max_nodes >= every T_r (static per CUDA graph).
     Requires window == 0 or window > max_nodes (tree keys always inside the window). min_split_tokens: SPLIT mode
     uses at least this many context tokens per split (computed on the device from each request's context), so a
     fixed, CUDA-graph-baked num_splits degrades to fewer active splits on short contexts. One launch in both modes
-    (SPLIT merges in the last-arriving split program)."""
+    (SPLIT merges in the last-arriving split program). has_tree=False: context keys only (the draft's rows: T rows
+    of a request at position ctx + depth with depth = -1 read [0, ctx), K/V once for all of them)."""
     rows_total, num_heads, head_dim = q.shape
     num_reqs = block_table.shape[0]
     block_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
@@ -358,7 +361,7 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
         KVH=num_kv_heads, G=group, HEAD_DIM=head_dim, BLOCK_SIZE=block_size,
         WINDOW=int(window), DIRECT=direct,
         BLOCK_M=variant.block_m, BLOCK_N=variant.block_n, BLOCK_D=variant.block_d, BLOCK_DV=variant.block_dv,
-        NUM_DV_BLOCKS=n_dv, Q_IN_REGS=variant.block_d == head_dim,
+        NUM_DV_BLOCKS=n_dv, Q_IN_REGS=variant.block_d == head_dim, HAS_TREE=bool(has_tree),
         num_warps=variant.num_warps, num_stages=variant.num_stages,
     )
     return out

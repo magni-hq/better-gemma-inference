@@ -1048,3 +1048,46 @@ def test_tree4_dynamic_configs(name, n1, n2):
     assert sc["num_speculative_tokens_per_batch_size"][:3] == [[1, 1, n1], [2, 2, n2], [3, 4, 12]]
     cfg = P.TreeConfig(e.env)
     assert cfg.dyn and cfg.budgets == (n2, n1) and cfg.rows_per_req == 4
+
+
+def test_draft_rows_route_through_tree_kernel_only_inside_multi_row_loops(monkeypatch):
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: "54", "G4_TREE_SIDE": "3", "G4_TREE_DRAFT_ATTN": "1"}))
+    rt.bound, rt.max_tree_reqs, rt.sms, rt.shape_cfg = True, 2, 188, {}
+    draft = types.SimpleNamespace(kv_sharing_target_layer_name="model.layers.5.self_attn.attn")
+    md = types.SimpleNamespace(max_query_len=1, seq_lens=torch.tensor([41, 41, 41, 41, 77, 77, 77, 77],
+                                                                        dtype=torch.int32),
+                               block_table=torch.arange(8 * 3, dtype=torch.int32).view(8, 3))
+    assert rt.attn_plan(None, draft, md) is None                 # outside a multi-row loop: vLLM kernel
+    rt.draft_group = 4
+    plan = rt.attn_plan(None, draft, md)
+    assert isinstance(plan, P.DraftPlan) and plan.pure and plan.rows == 4
+    rt.cfg.draft_attn = False
+    assert rt.attn_plan(None, draft, md) is None                 # switch off: vLLM kernel
+    rt.cfg.draft_attn = True
+    rt.draft_cu = {1: torch.tensor([0, 4], dtype=torch.int32), 2: torch.tensor([0, 4, 8], dtype=torch.int32)}
+    rt.draft_depth = torch.full((8,), -1, dtype=torch.int32)
+    rt.draft_anc = torch.zeros((8, 4), dtype=torch.int32)
+    seen = {}
+
+    def fake(q, kc, vc, bt, seq, cu, depth, anc, out, scale, window, max_nodes, sp, var, ws, min_split, has_tree):
+        seen.update(bt=bt.clone(), seq=seq.clone(), cu=cu, window=window, max_nodes=max_nodes, has_tree=has_tree,
+                    sp=sp)
+    monkeypatch.setattr(P, "tree_verify_attention", fake)
+    impl = types.SimpleNamespace(sliding_window=(1023, 0), scale=1.0)
+    q = torch.zeros(8, 16, 256)
+    kc = torch.zeros(10, 16, 8, 256)
+    rt.attn_run(plan, impl, q, kc, kc, torch.zeros(8, 16, 256), md)
+    assert seen["bt"].tolist() == [[0, 1, 2], [12, 13, 14]]        # one block-table row per request
+    assert seen["seq"].tolist() == [45, 81]                      # p + 1 + B: kernel context = [0, p]
+    assert seen["cu"].tolist() == [0, 4, 8] and seen["max_nodes"] == 4 and seen["has_tree"] is False
+    assert seen["window"] == 1024 and seen["sp"] == 1             # no workspace in this test -> DIRECT
+
+
+@pytest.mark.parametrize("name,base_name", [("vllm-0.33.0-v2-lead-tree2-dattn", "vllm-0.33.0-v2-lead-tree2"),
+                                            ("vllm-0.33.0-v2-lead-tree4-dyn-dattn", "vllm-0.33.0-v2-lead-tree4-dyn")])
+def test_draft_attention_configs(name, base_name):
+    e, base = EngineConfig.load(name), EngineConfig.load(base_name)
+    env = dict(e.env)
+    assert env.pop("G4_TREE_DRAFT_ATTN") == "1" and env == dict(base.env)
+    assert e.args == base.args and e.raw["image_patches"] == base.raw["image_patches"]
+    assert P.TreeConfig(e.env).draft_attn
