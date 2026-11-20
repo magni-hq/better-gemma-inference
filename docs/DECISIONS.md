@@ -1174,3 +1174,11 @@ time after the crash; two orphaned apps from the interrupted batch were stopped 
 0.982 / 0.981 — routing the draft's rows through the tree kernel is slower than vLLM's unified_attention re-reading from
 L2; not adopted. Open: trees at c = 3–4 with a smaller budget (1K × 4 is a benchmark point), and a small tree
 (≈ 25 nodes) at long context instead of none.
+
+**D-120 (2026-11-20) Trees at c = 3–4: +1.5 % at 1K × 4; no tree at long context.** `abf2379` (mid-context budgets
+select their own top-N dynamic tree; tree batch cap from the table). Gates pass (8/8 probes, near-ties only). Pairs vs
+`v2-lead-pfa4s` (n = 2, one client at a time): `v2-lead-tree5-c4n25` (dynamic tree 64 / 45 / 25 nodes at 1 / 2 / 3–4
+requests, chain above 3072 tokens) at 1K × 4 **1.019 / 1.011**; `v2-lead-tree5-c4n32` 1.000 / 1.002; `v2-lead-tree5-long`
+(25-node tree above 3072 tokens instead of the chain) at 8K × 1 0.989 / 0.988 — long contexts stay on the chain.
+**Lead = `v2-lead-tree5-c4n25`.** Estimated article-normalized vs Backboard: 1K × 1 ≈ 1.01, 1K × 4 ≈ 1.01; other points as
+D-096/D-103/D-100. A full re-confirmation of the lead at all 8 workloads follows.
