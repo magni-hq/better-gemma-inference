@@ -1186,3 +1186,9 @@ D-096/D-103/D-100. A full re-confirmation of the lead at all 8 workloads follows
 **D-121 (2026-11-20) Campaign limit raised for the final confirmation.** The owner asked to raise the limit if needed;
 it is raised by a fifth so the re-confirmation of the tree lead, the split c = 1 runs and the 8K × 4 fix fit. Per-job
 limit unchanged.
+
+**D-122 (2026-11-20) Owner: build and test everything left.** The owner asked for every remaining lever to be built and
+tested: the closed-loop collision-staggering scheduler (D-101; to be labelled benchmark-specific wherever it is
+reported), self-distillation of the MTP draft on the target's own outputs from general prompts (never benchmark
+prompts), and the final write-up. The project limit is raised again for the draft training runs. Per-job limit unchanged;
+training jobs may need their own launcher with a separate per-job cap.
