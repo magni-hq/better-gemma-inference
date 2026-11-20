@@ -221,6 +221,7 @@ def _run_script(spec: dict) -> dict:
     (out / "stdout.txt").write_text(so, encoding="utf-8")
     (out / "stderr.txt").write_text(se, encoding="utf-8")
     res_vol.commit()
+    hf_vol.commit()  # scripts may write large outputs to /cache (e.g. src/g4bench/distill), never to $G4_OUT_DIR
     return {"run_id": run_id, "rc": rc, "stdout_tail": so[-6000:], "stderr_tail": se[-3000:],
             "files": collect_run_files(root, run_id)}
 
