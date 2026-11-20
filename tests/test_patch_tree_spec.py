@@ -318,7 +318,7 @@ def test_tree_configs_are_lead_plus_tree(name, n, k, side):
 def test_tree_config_validation():
     c = P.TreeConfig({P.ENV: "24, 48", "G4_TREE_SPLITS_GLOBAL": "4"})
     assert c.budgets == (24, 48) and c.k == {24: 2, 48: 4} and c.splits == {"global": "4", "sliding": "table"}
-    assert c.min_split_tokens == 128 and c.log_every == 200
+    assert c.min_split_tokens is None and c.log_every == 200
     for bad in ("", "12", "50", "108", "x"):
         with pytest.raises(ValueError):
             P.TreeConfig({P.ENV: bad})
@@ -713,7 +713,7 @@ def test_side_chain_draft_rows_build_the_template_tree(L, R):
     par, src = P.side_template(D, L)
     N = len(par)
     rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(N), "G4_TREE_SIDE": str(L)}))
-    rt.bound, rt.propose_tree, rt.propose_n = True, True, N
+    rt.bound, rt.propose_tree, rt.propose_n, rt.max_tree_reqs = True, True, N, 2
     rt.dstats = {"ids": torch.full((64, D, 8), -1, dtype=torch.int32)}
     rt.side_idx = {}
     B = rt.cfg.rows_per_req
@@ -753,19 +753,23 @@ def test_shape_table_lookup_overrides_and_workspace_views():
     rt = P.TreeRuntime(P.TreeConfig({P.ENV: "48"}))
     rt.sms, rt.shape_cfg = 188, {}
     g, s_ = P.VARIANTS["g_m16_n32_d512"], P.VARIANTS["s_m64_n32_d256"]
-    assert rt._shape("global", 1, 49, 16, 1, 512) == (g, 16)
-    assert rt._shape("global", 1, 13, 16, 1, 512) == (P.VARIANTS["g_m32_n32_d512"], 8)
-    assert rt._shape("sliding", 2, 49, 2, 8, 256) == (s_, 4)
-    assert rt._shape("sliding", 1, 55, 2, 8, 256) == (P.VARIANTS["s_m16_n32_d256"], 4)
-    v, sp = rt._shape("global", 3, 49, 16, 1, 512)        # beyond the table: default variant, auto splits
-    assert v == P.VARIANTS["g_m32_n32_d512"] and sp == P.auto_splits(3, 1, 49, 16, 512, v, 188)
-    for name in P.SHAPE_TABLE.values():
-        for _, var, _ in name:
-            assert var in P.VARIANTS
+    assert rt._shape("global", 1, 49, 16, 1, 512) == (g, 16, 64)
+    assert rt._shape("global", 1, 13, 16, 1, 512) == (P.VARIANTS["g_m32_n32_d512"], 8, 64)
+    assert rt._shape("sliding", 2, 49, 2, 8, 256) == (s_, 4, 64)
+    assert rt._shape("sliding", 1, 45, 2, 8, 256) == (P.VARIANTS["s_m16_n32_d256"], 4, 128)
+    v, sp, mp = rt._shape("global", 3, 49, 16, 1, 512)    # beyond the table: default variant, auto splits
+    assert v == P.VARIANTS["g_m32_n32_d512"] and sp == P.auto_splits(3, 1, 49, 16, 512, v, 188) and mp == 128
+    for entries in P.SHAPE_TABLE.values():
+        assert [e[0] for e in entries] == sorted(e[0] for e in entries)
+        for _, var, sp, mp in entries:
+            assert var in P.VARIANTS and sp >= 1 and mp >= 32
     rt2 = P.TreeRuntime(P.TreeConfig({P.ENV: "48", "G4_TREE_ATTN_SLIDING": "s_m128_n32_d256_dv128",
                                       "G4_TREE_SPLITS_SLIDING": "8"}))
     rt2.sms, rt2.shape_cfg = 188, {}
-    assert rt2._shape("sliding", 1, 49, 2, 8, 256) == (P.VARIANTS["s_m128_n32_d256_dv128"], 8)
+    assert rt2._shape("sliding", 1, 49, 2, 8, 256) == (P.VARIANTS["s_m128_n32_d256_dv128"], 8, 64)
+    rt3 = P.TreeRuntime(P.TreeConfig({P.ENV: "48", "G4_TREE_MIN_SPLIT_TOKENS": "256"}))
+    rt3.sms = 188
+    assert rt3._shape("global", 1, 49, 16, 1, 512)[2] == 256
     with pytest.raises(ValueError):
         P.TreeRuntime(P.TreeConfig({P.ENV: "48", "G4_TREE_ATTN_GLOBAL": "s_m16_n32_d256"}))._shape(
             "global", 1, 49, 16, 1, 512)
@@ -790,3 +794,33 @@ def test_draft_steps_refuses_side_chains_without_fused_decode():
     assert rt.draft_steps(runner, b, 45) is None and not rt.propose_tree
     spec.supports_decode_metadata_update = True
     assert rt.draft_steps(runner, b, 45) == 45 and rt.propose_tree   # side mode: the budget picks the graphs
+
+
+def test_side_decode_feeds_only_valid_token_ids_during_capture():
+    """Capture / warmup run side_decode with dummy rows (up to 512, beyond the stats buffer) and stats ids that are
+    still -1: every id written to the draft input must be a valid vocab id, and nothing may index past the
+    stats buffer."""
+    L, D = 3, 12
+    par, _ = P.side_template(D, L)
+    rt = P.TreeRuntime(P.TreeConfig({P.ENV: str(len(par)), "G4_TREE_SIDE": str(L)}))
+    rt.bound, rt.max_tree_reqs, rt.vocab = True, 2, 1000
+    rt.dstats = {"ids": torch.full((16, D, 8), -1, dtype=torch.int32)}
+
+    class S(_FakeSpec):
+        def _run_model(self, num_tokens, md, sm, ntad, mode):
+            assert int(self.input_buffers.input_ids[:num_tokens].min()) >= 0
+            return torch.zeros(num_tokens, 4), torch.zeros(num_tokens, 4)
+
+        def sample_draft(self, hs, *a):
+            pass  # stats untouched: still -1
+
+    spec = S(rt)
+    spec.input_buffers.input_ids = torch.zeros(600, dtype=torch.int32)
+    spec.hidden_states = torch.zeros(600, 4)
+    spec.idx_mapping = torch.zeros(600, dtype=torch.int64)
+    spec.sample_src_positions = torch.zeros(600, dtype=torch.int64)
+    spec.input_buffers.positions = torch.zeros(600, dtype=torch.int64)
+    spec.input_buffers.query_start_loc = torch.arange(601, dtype=torch.int32)
+    for rows in (1, 4, 8, 512):
+        rt.side_decode(spec, rows, rows, None, None, None, None, len(par))
+        assert int(spec.input_buffers.input_ids[:rows].min()) >= 0

@@ -251,7 +251,8 @@ class TreeConfig:
         for kind, v in self.splits.items():
             if v not in ("auto", "table") and int(v) < 1:
                 raise ValueError(f"G4_TREE_SPLITS_{kind.upper()} must be 'table', 'auto' or >= 1")
-        self.min_split_tokens = int(env.get("G4_TREE_MIN_SPLIT_TOKENS", "").strip() or 128)
+        raw_min = env.get("G4_TREE_MIN_SPLIT_TOKENS", "").strip()
+        self.min_split_tokens = int(raw_min) if raw_min else None  # None: per-shape table, else 128
         self.log_every = int(env.get("G4_TREE_LOG_EVERY", "").strip() or 200)
 
 
@@ -663,17 +664,19 @@ MAX_SPLITS = 16
 # >= 2 x SMs, up to 16 splits) plus a separate merge kernel cost 31 + 15 us per layer at 49 nodes; the Phase 1 bench
 # (results/kernels/*tree_verify_attn_bench*) has sliding best at 4 splits and global improving up to ~8.
 DEFAULT_SPLITS = {"global": "table", "sliding": "table"}
-# Per-shape defaults (variant, splits) from the split sweep results/kernels/20261119T235033Z-tree_verify_attn_bench-
-# bddd4d (min split tokens 128): the entry minimising cold us at 1K + 8K context (splits are baked into the CUDA
-# graphs per (requests, nodes), so one choice must serve every context; the device-side min_per adapts). Key:
-# (layer type, requests) -> [(max nodes, variant, splits)], first bucket with nodes <= max wins; beyond the last
-# bucket / more requests: G4_TREE_ATTN_* variant and the auto split rule.
+# Per-shape defaults (variant, splits, min split tokens) from the split sweeps
+# results/kernels/20261119T235033Z-tree_verify_attn_bench-bddd4d (min split tokens 128) and
+# results/kernels/20261120T000013Z-tree_verify_attn_bench-11f5c0 (64; adds the Q-in-registers dv-split variants,
+# none of which won): the entry minimising cold us at 1K + 8K context (splits are baked into the CUDA graphs per
+# (requests, nodes), so one choice serves every context; the device-side min split tokens adapts it). Key:
+# (layer type, requests) -> [(max nodes, variant, splits, min split tokens)], first bucket with nodes <= max wins;
+# beyond the last bucket / more requests: the G4_TREE_ATTN_* variant (or the m32 default) and the auto rule.
 SHAPE_TABLE = {
-    ("global", 1): [(25, "g_m32_n32_d512", 8), (45, "g_m16_n32_d512", 8), (49, "g_m16_n32_d512", 16),
-                    (64, "g_m32_n32_d512", 16)],
-    ("global", 2): [(25, "g_m16_n32_d512", 16), (45, "g_m32_n32_d512", 4), (64, "g_m32_n32_d512", 16)],
-    ("sliding", 1): [(64, "s_m16_n32_d256", 4)],
-    ("sliding", 2): [(25, "s_m16_n32_d256", 4), (64, "s_m64_n32_d256", 4)],
+    ("global", 1): [(25, "g_m32_n32_d512", 8, 64), (45, "g_m16_n32_d512", 8, 128), (64, "g_m16_n32_d512", 16, 64)],
+    ("global", 2): [(25, "g_m16_n32_d512", 16, 64), (45, "g_m32_n32_d512", 4, 128),
+                    (64, "g_m32_n32_d512", 16, 128)],
+    ("sliding", 1): [(25, "s_m16_n32_d256", 4, 64), (45, "s_m16_n32_d256", 4, 128), (64, "s_m16_n32_d256", 4, 64)],
+    ("sliding", 2): [(25, "s_m16_n32_d256", 4, 64), (64, "s_m64_n32_d256", 4, 64)],
 }
 
 
@@ -836,6 +839,8 @@ class TreeRuntime:
         self.shape_cfg: dict = {}
         self.ws: dict = {}
         self.sms = 0
+        self.vocab = 262144
+        self.max_tree_reqs = 0
         self.counters = None
         self.tree_steps = 0
         self.checked: set = set()
@@ -867,6 +872,7 @@ class TreeRuntime:
         if st is None or st["depth"] < self.cfg.depth or st["topn"] < kmax or st["rows"] < runner.max_num_reqs:
             st = dhq.enable_stats(spec.current_draft_step, int(runner.max_num_reqs), self.cfg.depth, 8)
         self.dstats = st
+        self.vocab = int(getattr(dhq, "V", 0) or getattr(runner, "vocab_size", 0) or 262144)
         if self.cfg.side:
             B = self.cfg.rows_per_req
             # (spec.supports_decode_metadata_update is configured later, in set_attn: checked per propose)
@@ -894,7 +900,7 @@ class TreeRuntime:
             need_acc = need_ml = need_cnt = 0
             for r in range(1, self.max_tree_reqs + 1):
                 for n in range(2, nmax + 1):
-                    var, sp = self._shape(kind, r, n, group, kvh, hd)
+                    var, sp, _ = self._shape(kind, r, n, group, kvh, hd)
                     if sp > 1:
                         rp = rows_padded(n, group, var[0])
                         need_acc = max(need_acc, r * kvh * (sp + 1) * rp * hd)
@@ -922,7 +928,7 @@ class TreeRuntime:
                     {k: v[0].numel() for k, v in self.ws.items()})
 
     def _shape(self, kind, R, max_nodes, group, kvh, hd):
-        """(variant tuple, splits) for one launch shape; cached (host only, no device work)."""
+        """(variant tuple, splits, min split tokens) for one launch shape; cached (host only, no device work)."""
         key = (kind, R, max_nodes)
         hit = self.shape_cfg.get(key)
         if hit is not None:
@@ -937,8 +943,11 @@ class TreeRuntime:
         if sp == "table":
             sp = str(row[2]) if row is not None else "auto"
         s_ = int(sp) if sp != "auto" else auto_splits(R, kvh, max_nodes, group, hd, var, self.sms)
-        self.shape_cfg[key] = (var, s_)
-        return var, s_
+        mp = self.cfg.min_split_tokens
+        if mp is None:
+            mp = row[3] if row is not None else 128
+        self.shape_cfg[key] = (var, s_, mp)
+        return var, s_, mp
 
     def _workspace(self, kind, R, max_nodes, group, kvh, hd, var, sp):
         """SPLIT-mode views into the flat per-kind buffers, or None (DIRECT) if they would not fit."""
@@ -1053,13 +1062,13 @@ class TreeRuntime:
             logger.info("g4bench tree_spec: tree verify attention on %s layers (head_dim %d, %d KV heads, window %d)",
                         kind, head_dim, kvh, window)
         R = int(md.seq_lens.shape[0]) if plan.pure else plan.n_tree
-        var, s = self._shape(kind, R, plan.max_nodes, group, kvh, head_dim)
+        var, s, min_split = self._shape(kind, R, plan.max_nodes, group, kvh, head_dim)
         ws = self._workspace(kind, R, plan.max_nodes, group, kvh, head_dim, var, s) if s > 1 else None
         if ws is None:
             s = 1
         tree_verify_attention(q, key_cache, value_cache, md.block_table[:R], md.seq_lens[:R],
                               md.query_start_loc[:R + 1], self.depth_b, self.anc_b, out, impl.scale, window,
-                              plan.max_nodes, s, var, ws, self.cfg.min_split_tokens)
+                              plan.max_nodes, s, var, ws, min_split)
 
     # ---------------------------------------------------------------------------------------------- sampling
     def sample(self, runner, logits, input_batch, invalid_drafts):
@@ -1278,6 +1287,7 @@ class TreeRuntime:
         top2 = self.dstats["ids"][:R, 0, 1].to(chain1.dtype)
         tok = chain1[:, None].expand(R, B).clone()
         tok[:, 1] = torch.where(top2 >= 0, top2, chain1)
+        tok = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
         buf.input_ids[:rows] = tok.reshape(-1).to(buf.input_ids.dtype)
         spec.hidden_states[:rows] = rep_(spec.hidden_states)
         for t in spec.block_tables.input_block_tables:
@@ -1296,7 +1306,9 @@ class TreeRuntime:
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]
         query_start_loc = spec.input_buffers.query_start_loc[: num_rows + 1]
-        R = num_rows // B
+        # Only real side-chain batches (<= max tree requests) need transitions; capture also runs this with up to
+        # 512 dummy rows, beyond the stats buffer.
+        R = min(num_rows // B, self.max_tree_reqs, self.dstats["ids"].shape[0] // B)
         ids = self.dstats["ids"]
         for step in range(1, D):
             if attn_metadata is not None and step == 1:
@@ -1314,7 +1326,10 @@ class TreeRuntime:
             top = ids[:R * B, step, :2].view(R, B, 2)
             tok = top[:, :, 0].clone()
             tok[:, bs] = top[:, 0, 1]
+            # every id that reaches the draft embedding must be valid: -1 (no candidate, e.g. untouched stats rows
+            # during capture / warmup) -> the row-0 top-1, and failing that token 0
             tok = torch.where(tok >= 0, tok, top[:, :1, 0].expand(R, B))
+            tok = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
             spec.input_buffers.input_ids[:R * B] = tok.reshape(-1).to(spec.input_buffers.input_ids.dtype)
             hv = h[:R * B].view(R, B, h.shape[-1])
             nh = hv.clone()
@@ -1342,7 +1357,8 @@ class TreeRuntime:
         ids = self.dstats["ids"]
         tok = ids[row, step[None, :].expand_as(row), rank[None, :].expand_as(row)].to(spec.draft_tokens.dtype)
         top1 = ids[row, step[None, :].expand_as(row), 0].to(spec.draft_tokens.dtype)
-        spec.draft_tokens[:R, :N] = torch.where(tok >= 0, tok, top1)  # missing candidate -> inert duplicate
+        tok = torch.where(tok >= 0, tok, top1)  # missing candidate -> inert duplicate
+        spec.draft_tokens[:R, :N] = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
         self.side_batch.seq_lens_cpu_upper_bound = self.side_ub
         self.side_batch = self.side_ub = None
         return R
