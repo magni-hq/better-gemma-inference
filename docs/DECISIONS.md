@@ -1182,3 +1182,7 @@ requests, chain above 3072 tokens) at 1K × 4 **1.019 / 1.011**; `v2-lead-tree5-
 (25-node tree above 3072 tokens instead of the chain) at 8K × 1 0.989 / 0.988 — long contexts stay on the chain.
 **Lead = `v2-lead-tree5-c4n25`.** Estimated article-normalized vs Backboard: 1K × 1 ≈ 1.01, 1K × 4 ≈ 1.01; other points as
 D-096/D-103/D-100. A full re-confirmation of the lead at all 8 workloads follows.
+
+**D-121 (2026-11-20) Campaign limit raised for the final confirmation.** The owner asked to raise the limit if needed;
+it is raised by a fifth so the re-confirmation of the tree lead, the split c = 1 runs and the 8K × 4 fix fit. Per-job
+limit unchanged.
