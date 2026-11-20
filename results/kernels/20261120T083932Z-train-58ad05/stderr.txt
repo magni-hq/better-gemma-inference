@@ -1,0 +1,67 @@
+
+Fetching 9 files:   0%|          | 0/9 [00:00<?, ?it/s]
+Fetching 9 files: 100%|██████████| 9/9 [00:00<00:00, 618.57it/s]
+
+Loading weights:   0%|          | 0/677 [00:00<?, ?it/s]
+Loading weights:   3%|▎         | 20/677 [00:00<00:03, 184.25it/s]
+Loading weights:   7%|▋         | 50/677 [00:00<00:02, 235.12it/s]
+Loading weights:  12%|█▏        | 81/677 [00:00<00:02, 253.65it/s]
+Loading weights:  20%|██        | 136/677 [00:00<00:01, 355.06it/s]
+Loading weights:  25%|██▌       | 172/677 [00:00<00:01, 269.57it/s]
+Loading weights:  30%|███       | 206/677 [00:00<00:01, 287.86it/s]
+Loading weights:  35%|███▌      | 237/677 [00:00<00:01, 284.45it/s]
+Loading weights:  40%|███▉      | 268/677 [00:00<00:01, 291.49it/s]
+Loading weights:  45%|████▌     | 305/677 [00:01<00:01, 312.44it/s]
+Loading weights:  50%|████▉     | 338/677 [00:01<00:01, 301.02it/s]
+Loading weights:  55%|█████▍    | 369/677 [00:01<00:01, 288.30it/s]
+Loading weights:  61%|██████    | 414/677 [00:01<00:00, 313.96it/s]
+Loading weights:  66%|██████▌   | 446/677 [00:01<00:00, 273.75it/s]
+Loading weights:  70%|███████   | 475/677 [00:01<00:00, 263.29it/s]
+Loading weights:  74%|███████▍  | 502/677 [00:01<00:00, 252.92it/s]
+Loading weights:  80%|████████  | 543/677 [00:01<00:00, 284.18it/s]
+Loading weights:  84%|████████▍ | 572/677 [00:02<00:00, 266.82it/s]
+Loading weights:  89%|████████▉ | 603/677 [00:02<00:00, 271.62it/s]
+Loading weights: 100%|██████████| 677/677 [00:02<00:00, 313.99it/s]
+
+Fetching 7 files:   0%|          | 0/7 [00:00<?, ?it/s]
+Fetching 7 files: 100%|██████████| 7/7 [00:00<00:00, 906.65it/s]
+
+Loading weights:   0%|          | 0/48 [00:00<?, ?it/s]
+Loading weights:   2%|▏         | 1/48 [00:00<00:08,  5.41it/s]
+Loading weights: 100%|██████████| 48/48 [00:00<00:00, 252.99it/s]
+[W1120 08:40:11.059207762 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 1073741824 bytes (free: 200474624, total: 102038896640).
+[W1120 08:40:11.061290726 CUDACachingAllocator.cpp:3934] memory allocation failed with OOM on device 0 while trying to allocate 1073741824 bytes (free: 200474624, total: 102038896640).
+Traceback (most recent call last):
+  File "/repo/src/g4bench/distill/train.py", line 494, in <module>
+    main()
+  File "/repo/src/g4bench/distill/train.py", line 490, in main
+    {"eval": cmd_eval, "train": cmd_train, "export": cmd_export}[a.cmd](a)
+  File "/repo/src/g4bench/distill/train.py", line 381, in cmd_train
+    loss, stats, _, _ = unroll(d, head, lm, tgt_head, ids, lens, plens, a.steps, train=True, kl_w=a.kl,
+                        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/repo/src/g4bench/distill/train.py", line 226, in unroll
+    lo, kl, am = chunked_loss(hrows, head, labels, tl, kl_w)
+                 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/repo/src/g4bench/distill/train.py", line 172, in chunked_loss
+    lo, kl, a = checkpoint(_chunk_loss, h[sl], head, labels[sl], None if tlogp is None else tlogp[sl], kl_w,
+                ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/_compile.py", line 54, in inner
+    return disable_fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/_dynamo/eval_frame.py", line 1548, in _fn
+    return fn(*args, **kwargs)
+           ^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/utils/checkpoint.py", line 606, in checkpoint
+    return _checkpoint_impl(
+           ^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.12/dist-packages/torch/utils/checkpoint.py", line 681, in _checkpoint_impl
+    gen.throw(e)
+  File "/usr/local/lib/python3.12/dist-packages/torch/utils/checkpoint.py", line 1988, in _checkpoint_without_reentrant_generator_impl
+    yield
+  File "/usr/local/lib/python3.12/dist-packages/torch/utils/checkpoint.py", line 678, in _checkpoint_impl
+    ret = function(*args, **kwargs)
+          ^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/repo/src/g4bench/distill/train.py", line 162, in _chunk_loss
+    kl = (tl.exp() * (tl - logq)).sum(-1)
+                      ~~~^~~~~~
+torch.OutOfMemoryError: CUDA out of memory. Tried to allocate 1024.00 MiB. GPU 0 has a total capacity of 95.03 GiB of which 191.19 MiB is free. Process 1 has 94.84 GiB memory in use. Of the allocated memory 93.28 GiB is allocated by PyTorch, and 887.31 MiB is reserved by PyTorch but unallocated. If reserved but unallocated memory is large try setting PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True to avoid fragmentation.  See documentation for Memory Management  (https://docs.pytorch.org/docs/stable/notes/cuda.html#optimizing-memory-usage-with-pytorch-cuda-alloc-conf)
