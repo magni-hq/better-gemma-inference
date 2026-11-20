@@ -37,8 +37,9 @@ Env:
   G4_TREE_BEAM / G4_TREE_TOPK   B rows per request (default 4) / K candidates per row (default 4, <= 8).
   G4_TREE_MAX_CTX   context gate (default 3072): a propose whose batch has a request with more tokens than this drafts
                     the D-chain and tells the scheduler D drafts, so the next verify is vLLM's plain chain.
-  G4_TREE_MID_CTX / G4_TREE_MID_BUDGET   optional: above MID_CTX (and <= MAX_CTX) the scheduler is told
-                    min(N, MID_BUDGET) drafts - a prefix of the tree, verified as the smaller tree.
+  G4_TREE_MID_CTX / G4_TREE_MID_BUDGET   optional: above MID_CTX (and <= MAX_CTX) the next verify uses
+                    min(N, MID_BUDGET) drafts: if MID_BUDGET is itself a budget the step proposes that tree (dynamic:
+                    the best MID_BUDGET nodes; its draft graphs exist), else a prefix of the N-node tree.
   G4_TREE_DRAFT_ATTN  1 = the draft's attention in multi-row passes runs the tree kernel without tree keys (rows of a
                     request at position p over [0, p], K/V read once per request); unset = vLLM's kernel per row.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
@@ -1444,7 +1445,12 @@ class TreeRuntime:
             self.handler_n = self.cfg.depth  # the scheduler sees D drafts: the next verify is a plain chain
             return self.cfg.depth
         if self.cfg.mid_ctx and ctx > self.cfg.mid_ctx and self.cfg.mid_budget < int(num_spec):
-            self.handler_n = self.cfg.mid_budget  # a prefix of the tree (topological order) for the next verify
+            self.handler_n = self.cfg.mid_budget
+            if self.cfg.mid_budget in self.budget_set:
+                # propose as that budget: its own tree (the dynamic selection picks the best mid_budget nodes) and
+                # its captured draft graphs; the scheduler is told the same count
+                num_spec = self.cfg.mid_budget
+            # else: the scheduler is told mid_budget drafts = a prefix of the tree (topological order)
         self.propose_tree = True
         self.propose_n = int(num_spec)
         # leaf mode: D draft passes (graphs captured for D); side mode: the budget selects the side-chain graphs

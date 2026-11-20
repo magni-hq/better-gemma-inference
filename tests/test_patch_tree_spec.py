@@ -1201,3 +1201,51 @@ def test_bind_runs_for_every_mode_on_a_fake_runner(env, monkeypatch):
             for n in range(2, budgets[-1] + 2):
                 var, sp, mp = rt._shape(kind, r, n, hq // kvh, kvh, hd)
                 assert sp >= 1 and mp >= 1
+
+
+@pytest.mark.parametrize("name,n3,long_ctx", [("vllm-0.33.0-v2-lead-tree5-c4n25", 25, False),
+                                             ("vllm-0.33.0-v2-lead-tree5-c4n32", 32, False),
+                                             ("vllm-0.33.0-v2-lead-tree5-long", 25, True)])
+def test_tree5_configs(name, n3, long_ctx):
+    import json
+    e, base = EngineConfig.load(name), EngineConfig.load("vllm-0.33.0-v2-lead-tree4-dyn-n64")
+    env = dict(e.env)
+    assert env.pop(P.ENV) == f"{n3},45,64"
+    if long_ctx:
+        assert env.pop("G4_TREE_MAX_CTX") == "1048576" and env.pop("G4_TREE_MID_CTX") == "3072"
+        assert env.pop("G4_TREE_MID_BUDGET") == str(n3)
+    base_env = dict(base.env)
+    base_env.pop(P.ENV)
+    assert env == base_env and e.raw["image_patches"] == base.raw["image_patches"]
+    sc = json.loads(next(a[1] for a in e.args if a[0] == "--speculative-config"))
+    assert sc["num_speculative_tokens"] == 64
+    assert sc["num_speculative_tokens_per_batch_size"][:4] == [[1, 1, 64], [2, 2, 45], [3, 4, n3], [5, 15, 8]]
+    cfg = P.TreeConfig(e.env)
+    assert cfg.dyn and cfg.budgets == (n3, 45, 64) and cfg.rows_per_req == 4
+    if long_ctx:
+        assert cfg.mid_budget in cfg.budgets and cfg.max_ctx > 100000
+
+
+def test_mid_context_proposes_the_mid_budget_tree_when_it_is_a_budget():
+    env = {P.ENV: "25,45,64", "G4_TREE_DYN": "1", "G4_TREE_MAX_CTX": "1048576", "G4_TREE_MID_CTX": "3072",
+           "G4_TREE_MID_BUDGET": "25"}
+    rt = P.TreeRuntime(P.TreeConfig(env))
+    rt.bound, rt.max_tree_reqs = True, 4
+    temp = np.zeros(8, dtype=np.float32)
+    ss = types.SimpleNamespace(temperature=types.SimpleNamespace(np=temp), num_logprobs=np.full(8, -1))
+    runner = types.SimpleNamespace(speculator=types.SimpleNamespace(supports_decode_metadata_update=True),
+                                   sampler=types.SimpleNamespace(sampling_states=ss,
+                                                                 needs_logits_processing=np.zeros(8, bool)))
+    b = types.SimpleNamespace(num_reqs=1, idx_mapping_np=np.arange(1), has_structured_output_reqs=False,
+                              seq_lens_cpu_upper_bound=torch.tensor([8300], dtype=torch.int32))
+    assert rt.draft_steps(runner, b, 64) == 25 and rt.propose_n == 25 and rt.handler_count(runner, 64) == 25
+    b.seq_lens_cpu_upper_bound = torch.tensor([1100], dtype=torch.int32)
+    assert rt.draft_steps(runner, b, 64) == 64 and rt.propose_n == 64 and rt.handler_count(runner, 64) is None
+    b4 = types.SimpleNamespace(num_reqs=4, idx_mapping_np=np.arange(4), has_structured_output_reqs=False,
+                               seq_lens_cpu_upper_bound=torch.tensor([1100] * 4, dtype=torch.int32))
+    assert rt.draft_steps(runner, b4, 25) == 25 and rt.propose_tree          # c = 4 tree (cap 4)
+    # mid budget that is not a budget: prefix of the full tree, proposed at the full size
+    rt2 = P.TreeRuntime(P.TreeConfig({**env, P.ENV: "45,64", "G4_TREE_MID_BUDGET": "30"}))
+    rt2.bound, rt2.max_tree_reqs = True, 2
+    b.seq_lens_cpu_upper_bound = torch.tensor([8300], dtype=torch.int32)
+    assert rt2.draft_steps(runner, b, 64) == 64 and rt2.handler_count(runner, 64) == 30
