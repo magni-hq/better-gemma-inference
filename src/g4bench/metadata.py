@@ -32,7 +32,8 @@ ENV_ALLOWLIST = (
     "G4_PREFILL_GEMM_TUNE_FILE",
     "G4_SPEC_STATS", "G4_SPEC_STATS_EVERY",  # spec_stats: acceptance / draft-candidate statistics (measurement)
     "G4_STAGGER_FINISH", "G4_STAGGER_FINISH_LOG_EVERY", "G4_STAGGER_FINISH_MIN_KEEP",  # D-101 closed-loop
-    "G4_STAGGER_FINISH_MAX_DEPTH", "G4_STAGGER_FINISH_RANKED",  # stagger_finish (benchmark-specific)
+    "G4_STAGGER_FINISH_MAX_DEPTH", "G4_STAGGER_FINISH_RANKED",
+    "G4_STAGGER_FINISH_RANKED_MIN_PROMPT",  # stagger_finish (benchmark-specific)
     "G4_ADMIT_WAIT_MS", "G4_ADMIT_WAIT_MAX_RUNNING", "G4_ADMIT_WAIT_LOG_EVERY",  # admit_wait (D-126, closed-loop)
     "G4_PREFILL_CAP", "G4_PREFILL_CAP_MAX_LOAD",  # prefill_cap: max new requests per scheduler step (D-128)
 )

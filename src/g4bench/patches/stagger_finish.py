@@ -63,7 +63,8 @@ is never touched):
     no drafts) are counted as unavoidable collisions.
 ``G4_STAGGER_FINISH_RANKED=1`` (D-130): instead of holding every extra finisher one step (they can pile up again at
 r = 1 and finish together, which then cannot be held), the k-th finisher by remaining length keeps r - k - 1 drafts so
-the finishers leave one per step (as long as r >= k + 1).
+the finishers leave one per step (as long as r >= k + 1). ``G4_STAGGER_FINISH_RANKED_MIN_PROMPT``: rank only finishers
+with at least that many prompt tokens (D-130: at 1K several replacements share a prefill step, and ranking only delays).
 Counters (host, cumulative): ``g4bench stagger_finish: {json}`` every G4_STAGGER_FINISH_LOG_EVERY (default 1000)
 schedule calls, on the first call after a >= 2 s gap (so each benchmark point's tail is visible at the start of the
 next) and at exit: steps, steps_multi (>= 2 possible finishers), trimmed (requests), drafts_cut (draft tokens removed),
@@ -87,7 +88,8 @@ ENV_LOG_EVERY = "G4_STAGGER_FINISH_LOG_EVERY"
 ENV_MIN_KEEP = "G4_STAGGER_FINISH_MIN_KEEP"
 ENV_MAX_DEPTH = "G4_STAGGER_FINISH_MAX_DEPTH"
 ENV_RANKED = "G4_STAGGER_FINISH_RANKED"
-ENVS = (ENV, ENV_LOG_EVERY, ENV_MIN_KEEP, ENV_MAX_DEPTH, ENV_RANKED)
+ENV_RANKED_MIN_PROMPT = "G4_STAGGER_FINISH_RANKED_MIN_PROMPT"
+ENVS = (ENV, ENV_LOG_EVERY, ENV_MIN_KEEP, ENV_MAX_DEPTH, ENV_RANKED, ENV_RANKED_MIN_PROMPT)
 DEFAULT_LOG_EVERY = 1000
 IDLE_FLUSH_S = 2.0
 LOG_PREFIX = "g4bench stagger_finish: "
@@ -210,7 +212,8 @@ def max_depth_from_env(environ=None) -> int:
     return 0
 
 
-def plan(running, max_model_len: int, min_keep: int = 0, max_depth: int = 0, ranked: bool = False):
+def plan(running, max_model_len: int, min_keep: int = 0, max_depth: int = 0, ranked: bool = False,
+         ranked_min_prompt: int = 0):
     """Decide this step's trims. Returns (trims [(request, keep_drafts)], n_finishers, n_unavoidable).
 
     A request can finish iff r <= min(len(spec_token_ids), max_depth or inf) + 1 (a tree of N nodes accepts at most
@@ -233,7 +236,8 @@ def plan(running, max_model_len: int, min_keep: int = 0, max_depth: int = 0, ran
     for rank, (r, _, req, d) in enumerate(fin[1:], start=1):
         # ranked (D-130): the k-th finisher keeps r - k - 1 drafts, so it cannot finish before k steps from now and the
         # finishers leave one per step; unranked: everyone but the first is held exactly one step (r - 2).
-        keep = r - rank - 1 if ranked else r - 2
+        rk = ranked and getattr(req, "num_prompt_tokens", 0) >= ranked_min_prompt
+        keep = r - rank - 1 if rk else r - 2
         if keep >= min_keep and keep >= 0:
             trims.append((req, keep))
         else:
@@ -247,6 +251,7 @@ class Stagger:
         self.min_keep = max(_env_int(ENV_MIN_KEEP, 0, environ), 0)
         self.max_depth = max_depth_from_env(environ)
         self.ranked = (os.environ if environ is None else environ).get(ENV_RANKED, "").strip().lower() in ("1", "true", "on", "yes")
+        self.ranked_min_prompt = max(_env_int(ENV_RANKED_MIN_PROMPT, 0, environ), 0)
         self.clock = clock
         self.last_t = None
         self.dirty = False
@@ -259,7 +264,7 @@ class Stagger:
         self.last_t = now
         c = self.c
         c["steps"] += 1
-        trims, n_fin, unavoidable = plan(running, max_model_len, self.min_keep, self.max_depth, self.ranked)
+        trims, n_fin, unavoidable = plan(running, max_model_len, self.min_keep, self.max_depth, self.ranked, self.ranked_min_prompt)
         if n_fin >= 2:
             c["steps_multi"] += 1
             c["unavoidable"] += unavoidable
