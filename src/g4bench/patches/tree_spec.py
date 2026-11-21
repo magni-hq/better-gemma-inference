@@ -47,6 +47,15 @@ Env:
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
   G4_TREE_MIN_SPLIT_TOKENS   minimum context tokens per split, applied on the device (default 128).
   G4_TREE_LOG_EVERY  tree steps between "g4bench tree_spec:" acceptance log lines (default 200; 0 = off).
+  G4_TREE_TVA       layer kinds ("global", "sliding", "1" = both) whose tree verify attention runs the packed-head
+                    split-K Gluon kernel (kernels/tree_ctx_attn.py: 64-row Q tiles in shared memory, cp.async KV
+                    ring, context splits + tree keys merged in the last-arriving split) instead of the Triton tree
+                    kernel; unset = the Triton tree kernel.
+  G4_TVA_CHAIN      layer kinds whose CHAIN verify attention (non-tree target steps with 2 <= max q_len <=
+                    G4_TVA_CHAIN_MAX_Q (16) and >= G4_TVA_CHAIN_MIN_REQS (4; at 1 request vLLM's split-K is
+                    faster) requests) runs the same kernel with the causal mask instead of vLLM's
+                    unified_attention; unset = vLLM.
+  G4_TVA_VARIANT_GLOBAL / _SLIDING, G4_TVA_SPLITS_GLOBAL / _SLIDING   tva overrides (default: ``tva_default``).
 Requires G4_DRAFT_PREFILL_LAST=1 (the 1-row draft prefill path) and G4_DRAFT_HEAD_Q (the candidates); greedy
 requests only (a propose with a non-greedy / logprobs / penalties / structured-output request falls back to the
 upstream chain for that step).
@@ -322,6 +331,35 @@ class TreeConfig:
         raw_min = env.get("G4_TREE_MIN_SPLIT_TOKENS", "").strip()
         self.min_split_tokens = int(raw_min) if raw_min else None  # None: per-shape table, else 128
         self.log_every = int(env.get("G4_TREE_LOG_EVERY", "").strip() or 200)
+        # packed-head split-K kernel (kernels/tree_ctx_attn.py) for the tree verify (G4_TREE_TVA) and the chain
+        # verify (G4_TVA_CHAIN) attention of the listed layer kinds
+        self.tva = _kinds(env.get("G4_TREE_TVA", ""), "G4_TREE_TVA")
+        self.tva_chain = _kinds(env.get("G4_TVA_CHAIN", ""), "G4_TVA_CHAIN")
+        self.tva_chain_min_reqs = int(env.get("G4_TVA_CHAIN_MIN_REQS", "").strip() or 4)
+        self.tva_chain_max_q = int(env.get("G4_TVA_CHAIN_MAX_Q", "").strip() or 16)
+        if self.tva_chain_min_reqs < 1 or not 2 <= self.tva_chain_max_q <= MAX_NODES:
+            raise ValueError(f"G4_TVA_CHAIN_MIN_REQS must be >= 1 and G4_TVA_CHAIN_MAX_Q in [2, {MAX_NODES}]")
+        self.tva_variant = {k: env.get(f"G4_TVA_VARIANT_{k.upper()}", "").strip() for k in ("global", "sliding")}
+        self.tva_splits = {k: int(env.get(f"G4_TVA_SPLITS_{k.upper()}", "").strip() or 0)
+                           for k in ("global", "sliding")}
+        for k, name in self.tva_variant.items():
+            if name and name not in TVA_VARIANTS:
+                raise ValueError(f"G4_TVA_VARIANT_{k.upper()}: unknown variant {name!r}; known: {sorted(TVA_VARIANTS)}")
+        if any(v < 0 for v in self.tva_splits.values()):
+            raise ValueError("G4_TVA_SPLITS_* must be >= 1 (0 / unset = rule)")
+
+
+def _kinds(raw: str, env_name: str) -> frozenset:
+    """Layer kinds from a comma list ("global", "sliding"; "1" / "all" = both; "" = none)."""
+    raw = raw.strip().lower()
+    if not raw or raw in ("0", "off", "none"):
+        return frozenset()
+    if raw in ("1", "all", "on", "true", "yes"):
+        return frozenset(("global", "sliding"))
+    kinds = frozenset(x.strip() for x in raw.split(",") if x.strip())
+    if not kinds <= {"global", "sliding"}:
+        raise ValueError(f"{env_name}: layer kinds must be 'global' and/or 'sliding', got {raw!r}")
+    return kinds
 
 
 # ------------------------------------------------------------------------------------------------- tree shapes
@@ -715,6 +753,338 @@ if triton is not None:
         tl.store(Acc + r, a)
 
 
+# Gluon (Triton >= 3.5) for the packed-head split-K tree verify attention (G4_TREE_TVA / G4_TVA_CHAIN)
+gluon = gl = cp = mma_v2 = None
+GLUON_ERROR = "not imported"
+if triton is not None:
+    try:
+        from triton.experimental import gluon
+        from triton.experimental.gluon import language as gl
+        from triton.experimental.gluon.language.nvidia.ampere import async_copy as cp
+        from triton.experimental.gluon.language.nvidia.ampere import mma_v2
+        GLUON_ERROR = None
+    except Exception as _e:  # noqa: BLE001
+        gluon = gl = cp = mma_v2 = None
+        GLUON_ERROR = repr(_e)[:300]
+
+# --- tva kernel begin (identical in kernels/tree_ctx_attn.py and src/g4bench/patches/tree_spec.py) ---
+if gluon is not None:
+    @gluon.jit
+    def _g4_tva_rows(bt_row, n0, n_hi, stride_kb, stride_ks,
+                     ROWS: gl.constexpr, BLOCK_SIZE: gl.constexpr, lay: gl.constexpr):
+        """int64 offsets (relative to the KV head base) of paged KV rows [n0, n0 + ROWS) and validity (< n_hi)."""
+        offs_n = n0 + gl.arange(0, ROWS, layout=lay)
+        ok = offs_n < n_hi
+        page = gl.load(bt_row + offs_n // BLOCK_SIZE, mask=ok, other=0).to(gl.int64)
+        row = page * stride_kb + (offs_n % BLOCK_SIZE).to(gl.int64) * stride_ks
+        return row, ok
+
+    @gluon.jit
+    def _g4_tva_tile(t, n_ct, c_start, c_end, ctx, tree_hi, BLOCK_N: gl.constexpr):
+        """(first key, key end) of tile t of a program's sequence: context tiles, then tree tiles."""
+        is_tr = (t >= n_ct).to(gl.int32)
+        n0 = (1 - is_tr) * (c_start + t * BLOCK_N) + is_tr * (ctx + (t - n_ct) * BLOCK_N)
+        hi = (1 - is_tr) * c_end + is_tr * tree_hi
+        return n0, hi
+
+    @gluon.jit
+    def _g4_tva_issue(dst, k_base, v_base, rows, ok, C2: gl.constexpr, NC: gl.constexpr, CD: gl.constexpr,
+                      blk: gl.constexpr):
+        offs_d = gl.arange(0, CD, layout=gl.SliceLayout(0, blk))
+        msk = gl.expand_dims(ok, 1) & gl.expand_dims(offs_d < CD, 0)
+        if C2 < NC:
+            ptrs = k_base + gl.expand_dims(rows, 1) + gl.expand_dims(C2 * CD + offs_d, 0)
+        else:
+            ptrs = v_base + gl.expand_dims(rows, 1) + gl.expand_dims((C2 - NC) * CD + offs_d, 0)
+        cp.async_load(dst, ptrs, mask=msk)
+        cp.commit_group()
+
+    @gluon.jit
+    def _g4_tva_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, C2: gl.constexpr,
+                           NC: gl.constexpr, CD: gl.constexpr, STAGES: gl.constexpr, STATIC_SLOTS: gl.constexpr,
+                           blk: gl.constexpr):
+        if STATIC_SLOTS:
+            dst = ring.index(C2 % STAGES)
+        else:
+            dst = ring.index((g0 + C2) % STAGES)
+        if C2 < 2 * NC:
+            _g4_tva_issue(dst, k_base, v_base, r_cur, ok_cur, C2, NC, CD, blk)
+        else:
+            _g4_tva_issue(dst, k_base, v_base, r_nxt, ok_nxt, C2 - 2 * NC, NC, CD, blk)
+
+    @gluon.jit
+    def _g4_tva_pick(c: gl.constexpr, a0, a1, a2, a3, a4, a5, a6, a7):
+        if c == 0:
+            o = a0
+        if c == 1:
+            o = a1
+        if c == 2:
+            o = a2
+        if c == 3:
+            o = a3
+        if c == 4:
+            o = a4
+        if c == 5:
+            o = a5
+        if c == 6:
+            o = a6
+        if c == 7:
+            o = a7
+        return o
+
+    @gluon.jit
+    def _g4_tva_fwd(
+        Q, KC, VC, Out, BT, SEQ, CU, Depth, Anc, PartAcc, PartM, PartL, Counter,
+        qk_scale, num_splits, min_per,
+        stride_qt, stride_qh, stride_kb, stride_ks, stride_kh, stride_ot, stride_oh, stride_bt, stride_anc,
+        stride_pa_bh, stride_pa_s, stride_pa_r, stride_pm_bh, stride_pm_s,
+        KVH: gl.constexpr, G: gl.constexpr, HEAD_DIM: gl.constexpr, WINDOW: gl.constexpr,
+        BLOCK_SIZE: gl.constexpr, MASK: gl.constexpr, HAS_TREE: gl.constexpr, DIRECT: gl.constexpr,
+        BLOCK_M: gl.constexpr, BLOCK_N: gl.constexpr, CD: gl.constexpr, NC: gl.constexpr,
+        STAGES: gl.constexpr, STATIC_SLOTS: gl.constexpr, WM: gl.constexpr, WN: gl.constexpr, NW: gl.constexpr,
+        TPR: gl.constexpr, TPC: gl.constexpr, KW_QK: gl.constexpr, KW_PV: gl.constexpr,
+        P_PP: gl.constexpr, P_MP: gl.constexpr,
+    ):
+        """Packed-head split-K tree verify attention (see kernels/tree_ctx_attn.py). Program = (row block, split,
+        request * KVH + KV head). MASK 1: ancestor bitmask (Depth, Anc); MASK 0: causal chain (depth = node)."""
+        L: gl.constexpr = STAGES - 1
+        mma: gl.constexpr = gl.NVMMADistributedLayout(version=[2, 0], warps_per_cta=[WM, WN], instr_shape=[16, 8])
+        dot_a_qk: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=KW_QK)
+        dot_b_qk: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=KW_QK)
+        dot_a_pv: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mma, k_width=KW_PV)
+        dot_b_pv: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mma, k_width=KW_PV)
+        blk: gl.constexpr = gl.BlockedLayout(size_per_thread=[1, 8], threads_per_warp=[TPR, TPC],
+                                             warps_per_cta=[NW, 1], order=[1, 0])
+        smem_l: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=8, order=[1, 0])
+        row_l: gl.constexpr = gl.SliceLayout(1, mma)
+        col_l: gl.constexpr = gl.SliceLayout(0, mma)
+        nrow_l: gl.constexpr = gl.SliceLayout(1, blk)
+
+        mb = gl.program_id(0)
+        split = gl.program_id(1)
+        bh = gl.program_id(2)
+        r = bh // KVH
+        kvh = bh % KVH
+        q0 = gl.load(CU + r)
+        T = gl.load(CU + r + 1) - q0
+        seq_len = gl.load(SEQ + r)
+        ctx = gl.maximum(seq_len - T, 0)        # clamp: CUDA-graph capture metadata
+        rows = T * G
+        if mb * BLOCK_M >= rows:
+            return
+        # ---- per-row metadata (padded rows duplicate the block's last valid row; never stored)
+        offs_m = mb * BLOCK_M + gl.arange(0, BLOCK_M, layout=row_l)
+        row_ok = offs_m < rows
+        node = gl.minimum(offs_m // G, T - 1)
+        if MASK == 1:
+            depth = gl.load(Depth + q0 + node)
+        else:
+            depth = node
+        qpos = ctx + depth
+        # ---- this program's key ranges
+        if WINDOW > 0:
+            dmin = gl.min(depth, axis=0)
+            dmax = gl.max(depth, axis=0)
+            lo = gl.maximum(ctx + dmin - WINDOW + 1, 0)
+        else:
+            dmax = gl.max(depth, axis=0)
+            lo = ctx * 0
+        span = gl.maximum(ctx - lo, 0)
+        # the tree tiles ride on the last split: count them in the balance so it gets fewer context tiles
+        tree_tok = ((T + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        if not HAS_TREE:
+            tree_tok = tree_tok * 0
+        per = gl.maximum((span + tree_tok + num_splits - 1) // num_splits, min_per)
+        per = ((per + BLOCK_N - 1) // BLOCK_N) * BLOCK_N
+        c_start = gl.minimum(lo + split * per, ctx)
+        c_end = gl.minimum(c_start + per, ctx)
+        n_ct = (c_end - c_start + BLOCK_N - 1) // BLOCK_N
+        t_end = T * (split == num_splits - 1).to(gl.int32)
+        if not HAS_TREE:
+            t_end = t_end * 0
+        tree_hi = ctx + t_end
+        n_tiles = n_ct + (t_end + BLOCK_N - 1) // BLOCK_N
+
+        q_smem = gl.allocate_shared_memory(Q.dtype.element_ty, [BLOCK_M, HEAD_DIM], smem_l)
+        ring = gl.allocate_shared_memory(KC.dtype.element_ty, [STAGES, BLOCK_N, CD], smem_l)
+        offs_qr = mb * BLOCK_M + gl.arange(0, BLOCK_M, layout=nrow_l)
+        q_row = (q0 + offs_qr // G) * stride_qt + (kvh * G + offs_qr % G) * stride_qh
+        offs_qd = gl.arange(0, CD, layout=gl.SliceLayout(0, blk))
+        q_msk = gl.expand_dims(offs_qr < rows, 1) & gl.expand_dims(offs_qd < CD, 0)
+        for i in gl.static_range(NC):
+            cp.async_load(q_smem.slice(i * CD, CD, dim=1),
+                          Q + gl.expand_dims(q_row, 1) + gl.expand_dims(i * CD + offs_qd, 0), mask=q_msk)
+        cp.commit_group()
+
+        bt_row = BT + r.to(gl.int64) * stride_bt
+        k_base = KC + kvh * stride_kh
+        v_base = VC + kvh * stride_kh
+        n0c, hic = _g4_tva_tile(n_ct * 0, n_ct, c_start, c_end, ctx, tree_hi, BLOCK_N)
+        r_cur, ok_cur = _g4_tva_rows(bt_row, n0c, hic, stride_kb, stride_ks, BLOCK_N, BLOCK_SIZE, nrow_l)
+        for c in gl.static_range(L):
+            _g4_tva_issue(ring.index(c), k_base, v_base, r_cur, ok_cur, c, NC, CD, blk)
+
+        m_i = gl.full([BLOCK_M], float("-inf"), gl.float32, row_l)
+        l_i = gl.zeros([BLOCK_M], gl.float32, row_l)
+        acc0 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc1 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc2 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc3 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc4 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc5 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc6 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        acc7 = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+        if WN > 1:
+            p_l: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=P_PP, max_phase=P_MP, order=[1, 0])
+            p_smem = gl.allocate_shared_memory(VC.dtype.element_ty, [BLOCK_M, BLOCK_N], p_l)
+
+        for t in range(0, n_tiles):
+            g0 = t * (2 * NC)
+            n0, hi = _g4_tva_tile(t, n_ct, c_start, c_end, ctx, tree_hi, BLOCK_N)
+            n0n, hin = _g4_tva_tile(t + 1, n_ct, c_start, c_end, ctx, tree_hi, BLOCK_N)
+            r_nxt, ok_nxt = _g4_tva_rows(bt_row, n0n, hin, stride_kb, stride_ks, BLOCK_N, BLOCK_SIZE, nrow_l)
+            s = gl.zeros([BLOCK_M, BLOCK_N], gl.float32, mma)
+            for c in gl.static_range(NC):
+                cp.wait_group(L - 1)
+                gl.barrier()
+                _g4_tva_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, c + L, NC, CD,
+                                   STAGES, STATIC_SLOTS, blk)
+                qa = q_smem.slice(c * CD, CD, dim=1).load(dot_a_qk)
+                if STATIC_SLOTS:
+                    k_sl = ring.index(c % STAGES)
+                else:
+                    k_sl = ring.index((g0 + c) % STAGES)
+                kb = k_sl.permute((1, 0)).load(dot_b_qk)
+                s = mma_v2(qa, kb, s)
+
+            # ---- masks: tree tiles always; context tiles at the split tail / window edge only
+            offs_n = n0 + gl.arange(0, BLOCK_N, layout=col_l)
+            if t >= n_ct:
+                kk = offs_n - ctx
+                if MASK == 1:
+                    word = gl.load(Anc + gl.expand_dims((q0 + node) * stride_anc, 1)
+                                   + gl.expand_dims(kk // 32, 0),
+                                   mask=gl.expand_dims(offs_n < hi, 0) & gl.expand_dims(row_ok, 1), other=0)
+                    vis = ((word >> gl.expand_dims(kk % 32, 0)) & 1) != 0
+                else:
+                    vis = gl.expand_dims(kk, 0) <= gl.expand_dims(node, 1)
+                vis = vis & gl.expand_dims(offs_n < hi, 0)
+                s = gl.where(vis, s, float("-inf"))
+            else:
+                need = n0 + BLOCK_N > hi
+                if WINDOW > 0:
+                    need = need | (ctx + dmax - n0 >= WINDOW)
+                if need:
+                    vis = gl.expand_dims(offs_n < hi, 0)
+                    if WINDOW > 0:
+                        vis = vis & ((gl.expand_dims(qpos, 1) - gl.expand_dims(offs_n, 0)) < WINDOW)
+                    s = gl.where(vis, s, float("-inf"))
+            m_new = gl.maximum(m_i, gl.max(s, axis=1) * qk_scale)
+            m_use = gl.where(m_new == float("-inf"), 0.0, m_new)
+            alpha_r = gl.exp2(m_i - m_use)
+            alpha = gl.expand_dims(alpha_r, 1)
+            p = gl.exp2(s * qk_scale - gl.expand_dims(m_use, 1))
+            l_i = l_i * alpha_r + gl.sum(p, axis=1)
+            m_i = m_new
+            acc0 = acc0 * alpha
+            acc1 = acc1 * alpha
+            if NC > 2:
+                acc2 = acc2 * alpha
+                acc3 = acc3 * alpha
+            if NC > 4:
+                acc4 = acc4 * alpha
+                acc5 = acc5 * alpha
+                acc6 = acc6 * alpha
+                acc7 = acc7 * alpha
+            if WN > 1:
+                p_smem.store(p.to(VC.dtype.element_ty))
+                gl.barrier()
+                pa = p_smem.load(dot_a_pv)
+            else:
+                pa = gl.convert_layout(p.to(VC.dtype.element_ty), dot_a_pv)
+            for c in gl.static_range(NC):
+                cp.wait_group(L - 1)
+                gl.barrier()
+                _g4_tva_step_issue(ring, g0, k_base, v_base, r_cur, ok_cur, r_nxt, ok_nxt, NC + c + L, NC, CD,
+                                   STAGES, STATIC_SLOTS, blk)
+                if STATIC_SLOTS:
+                    v_sl = ring.index((NC + c) % STAGES)
+                else:
+                    v_sl = ring.index((g0 + NC + c) % STAGES)
+                vb = v_sl.load(dot_b_pv)
+                if c == 0:
+                    acc0 = mma_v2(pa, vb, acc0)
+                if c == 1:
+                    acc1 = mma_v2(pa, vb, acc1)
+                if c == 2:
+                    acc2 = mma_v2(pa, vb, acc2)
+                if c == 3:
+                    acc3 = mma_v2(pa, vb, acc3)
+                if c == 4:
+                    acc4 = mma_v2(pa, vb, acc4)
+                if c == 5:
+                    acc5 = mma_v2(pa, vb, acc5)
+                if c == 6:
+                    acc6 = mma_v2(pa, vb, acc6)
+                if c == 7:
+                    acc7 = mma_v2(pa, vb, acc7)
+            r_cur = r_nxt
+            ok_cur = ok_nxt
+        cp.wait_group(0)
+
+        head = kvh * G + offs_m % G
+        o_rows = Out + gl.expand_dims((q0 + node) * stride_ot + head * stride_oh, 1)
+        rmask = gl.expand_dims(row_ok, 1)
+        if DIRECT:
+            inv = gl.expand_dims(1.0 / gl.where(l_i > 0.0, l_i, 1.0), 1)
+            for c in gl.static_range(NC):
+                offs_d = c * CD + gl.arange(0, CD, layout=col_l)
+                o = _g4_tva_pick(c, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
+                gl.store(o_rows + gl.expand_dims(offs_d, 0), (o * inv).to(Out.dtype.element_ty),
+                         mask=rmask & gl.expand_dims(offs_d < HEAD_DIM, 0))
+        else:
+            pa_base = PartAcc + bh.to(gl.int64) * stride_pa_bh
+            pa_rows = gl.expand_dims(offs_m.to(gl.int64) * stride_pa_r, 1)
+            pm = PartM + bh.to(gl.int64) * stride_pm_bh + offs_m
+            pl = PartL + bh.to(gl.int64) * stride_pm_bh + offs_m
+            live = rmask & gl.expand_dims(l_i > 0.0, 1)   # empty rows skip the acc store (merge skips the load)
+            for c in gl.static_range(NC):
+                offs_d = c * CD + gl.arange(0, CD, layout=col_l)
+                o = _g4_tva_pick(c, acc0, acc1, acc2, acc3, acc4, acc5, acc6, acc7)
+                gl.store(pa_base + split * stride_pa_s + pa_rows + gl.expand_dims(offs_d, 0), o,
+                         mask=live & gl.expand_dims(offs_d < HEAD_DIM, 0))
+            gl.store(pm + split * stride_pm_s, m_i, mask=row_ok)
+            gl.store(pl + split * stride_pm_s, l_i, mask=row_ok)
+            # last-arriving split merges (barrier: every warp's partial stores precede the release)
+            gl.barrier()
+            cidx = bh * gl.num_programs(0) + mb
+            prev = gl.atomic_add(Counter + cidx, 1, sem="acq_rel")
+            gl.barrier()
+            if prev == num_splits - 1:
+                m_max = gl.full([BLOCK_M], float("-inf"), gl.float32, row_l)
+                for sp in range(0, num_splits):
+                    m_max = gl.maximum(m_max, gl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf")))
+                m_ref = gl.where(m_max == float("-inf"), 0.0, m_max)
+                l_tot = gl.zeros([BLOCK_M], gl.float32, row_l)
+                for sp in range(0, num_splits):
+                    m_s = gl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf"))
+                    l_tot += gl.load(pl + sp * stride_pm_s, mask=row_ok, other=0.0) * gl.exp2(m_s - m_ref)
+                inv = gl.expand_dims(1.0 / gl.where(l_tot > 0.0, l_tot, 1.0), 1)
+                for c in gl.static_range(NC):
+                    offs_d = c * CD + gl.arange(0, CD, layout=col_l)
+                    o = gl.zeros([BLOCK_M, CD], gl.float32, mma)
+                    for sp in range(0, num_splits):
+                        m_s = gl.load(pm + sp * stride_pm_s, mask=row_ok, other=float("-inf"))
+                        l_s = gl.load(pl + sp * stride_pm_s, mask=row_ok, other=0.0)
+                        w = gl.expand_dims(gl.exp2(m_s - m_ref), 1)
+                        o += gl.load(pa_base + sp * stride_pa_s + pa_rows + gl.expand_dims(offs_d, 0),
+                                     mask=rmask & gl.expand_dims(l_s > 0.0, 1), other=0.0) * w
+                    gl.store(o_rows + gl.expand_dims(offs_d, 0), (o * inv).to(Out.dtype.element_ty),
+                             mask=rmask & gl.expand_dims(offs_d < HEAD_DIM, 0))
+                gl.atomic_xchg(Counter + cidx, 0)
+# --- tva kernel end ---
+
+
 def _cdiv(a: int, b: int) -> int:
     return -(-a // b)
 
@@ -837,6 +1207,98 @@ def tree_verify_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q
     return out
 
 
+# ---- packed-head split-K tree verify attention ("tva", kernels/tree_ctx_attn.py; G4_TREE_TVA / G4_TVA_CHAIN)
+TVA_VARIANTS = {  # name -> (block_m, block_n, chunk, wm, wn, stages); = kernels/tree_ctx_attn.py tables
+    "t_m64_n64_c64_w4x2_s3": (64, 64, 64, 4, 2, 3),
+    "t_m64_n64_c64_w4x2_s2": (64, 64, 64, 4, 2, 2),
+    "t_m64_n32_c64_w4x2_s4": (64, 32, 64, 4, 2, 4),
+    "t_m64_n32_c64_w4x2_s6": (64, 32, 64, 4, 2, 6),
+    "t_m32_n64_c64_w2x2_s6": (32, 64, 64, 2, 2, 6),
+    "t_m32_n64_c64_w2x2_s4": (32, 64, 64, 2, 2, 4),
+    "t_m32_n32_c64_w2x2_s4": (32, 32, 64, 2, 2, 4),
+    "t_m16_n64_c64_w1x4_s4": (16, 64, 64, 1, 4, 4),
+    "t_m64_n64_c64_w4x1_s4": (64, 64, 64, 4, 1, 4),
+    "t_m64_n32_c64_w4x1_s4": (64, 32, 64, 4, 1, 4),
+    "t_m32_n32_c64_w2x1_s4": (32, 32, 64, 2, 1, 4),
+    "t_m32_n64_c64_w2x2_s4": (32, 64, 64, 2, 2, 4),
+    "t_m16_n64_c64_w1x4_s8": (16, 64, 64, 1, 4, 8),
+    "t_m16_n32_c64_w1x2_s8": (16, 32, 64, 1, 2, 8),
+}
+TVA_MAX_SPLITS = 32
+TVA_WS_CAP_FLOATS = 16 << 20   # per layer kind (64 MB of fp32 partials); shapes beyond it run DIRECT
+
+
+def tva_launch_meta(var: tuple, head_dim: int) -> dict:
+    """Constexpr launch parameters of ``_g4_tva_fwd`` (= kernels/tree_ctx_attn.launch_meta)."""
+    bm, bn, cd, wm, wn, stages = var
+    nc = head_dim // cd
+    tpc = min(32, cd // 8)
+    p_row = bn * 2
+    p_pp = 1 if p_row >= 128 else 128 // p_row
+    return dict(BLOCK_M=bm, BLOCK_N=bn, CD=cd, NC=nc, STAGES=stages, STATIC_SLOTS=(2 * nc) % stages == 0,
+                WM=wm, WN=wn, NW=wm * wn, TPR=32 // tpc, TPC=tpc, KW_QK=8, KW_PV=2, P_PP=p_pp, P_MP=8 // p_pp,
+                num_warps=wm * wn)
+
+
+def tva_default(kind: str, mode: str, num_reqs: int, max_nodes: int, group: int, kvh: int, sms: int):
+    """(variant name, splits) for one launch shape, fitted to the kernel bench
+    results/kernels/20261121T221206Z-tree_ctx_attn_bench-acc008 (1K / 4K / 8K context; trees 25 / 45 / 65 nodes at
+    1 / 2 / 4 requests; chains 1x13, 4x13, 8x9, 16x11, 32x9, 64x5). Splits are baked per (requests, rows) into the
+    CUDA graphs and tuned for 8K (the device-side min split tokens shrinks them on short contexts). Global: 16 / 32 /
+    64-row tiles by total rows (64 unless that pads a request's rows by > 25 %), splits filling one wave of SMs (one
+    64-row CTA per SM). Sliding: 16-row tiles for <= 100 rows per KV head, else 32-row; ~0.68 x SMs programs."""
+    rows = max_nodes * group
+    total = num_reqs * rows
+    if kind == "global":
+        if total <= 512:
+            name = "t_m16_n64_c64_w1x4_s4"
+        elif total <= 1200:
+            name = "t_m32_n64_c64_w2x2_s4"
+        else:
+            pad = (_cdiv(rows, 64) * 64 - rows) / rows
+            name = "t_m64_n64_c64_w4x2_s3" if pad <= 0.25 or num_reqs >= 64 else "t_m32_n64_c64_w2x2_s4"
+        progs = num_reqs * kvh * _cdiv(rows, TVA_VARIANTS[name][0])
+        sp = sms // max(progs, 1)
+    else:
+        name = "t_m16_n64_c64_w1x4_s8" if total <= 100 else "t_m32_n64_c64_w2x2_s4"
+        progs = num_reqs * kvh * _cdiv(rows, TVA_VARIANTS[name][0])
+        sp = round(0.68 * sms / max(progs, 1))
+    return name, max(1, min(TVA_MAX_SPLITS, sp))
+
+
+def tva_attention(q, key_cache, value_cache, block_table, seq_lens, cu_q, depth, anc, out, scale, window,
+                  max_nodes, num_splits, var, ws, min_split_tokens, mask):
+    """Launcher (same contract as kernels/tree_ctx_attn.tva_attention; var = TVA_VARIANTS tuple; ws = (part_acc,
+    part_m, part_l, counters) views for S > 1). mask 1: tree (depth / anc rows); 0: causal chain."""
+    rows_total, num_heads, head_dim = q.shape
+    num_reqs = block_table.shape[0]
+    block_size, num_kv_heads = key_cache.shape[1], key_cache.shape[2]
+    group = num_heads // num_kv_heads
+    n_mb = _cdiv(max_nodes * group, var[0])
+    direct = num_splits <= 1
+    if direct:
+        pa = pm = pl = cnt = out
+        spa, spm = (0, 0, 0), (0, 0)
+    else:
+        pa, pm, pl, cnt = ws
+        spa = (pa.stride(0), pa.stride(1), pa.stride(2))
+        spm = (pm.stride(0), pm.stride(1))
+    if depth is None:
+        depth = cu_q
+    if anc is None:
+        anc = cu_q.view(-1, 1)
+    _g4_tva_fwd[(n_mb, max(1, num_splits), num_reqs * num_kv_heads)](
+        q, key_cache, value_cache, out, block_table, seq_lens, cu_q, depth, anc, pa, pm, pl, cnt,
+        float(scale) * 1.4426950408889634, int(max(1, num_splits)), int(min_split_tokens),
+        q.stride(0), q.stride(1), key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+        out.stride(0), out.stride(1), block_table.stride(0), anc.stride(0),
+        spa[0], spa[1], spa[2], spm[0], spm[1],
+        KVH=num_kv_heads, G=group, HEAD_DIM=head_dim, WINDOW=int(window), BLOCK_SIZE=int(block_size),
+        MASK=int(mask), HAS_TREE=True, DIRECT=direct, **tva_launch_meta(var, head_dim),
+    )
+    return out
+
+
 class Compactor:
     """KV compaction over every target layer (kernels/tree_kv_compact.TreeKVCompactor, one launch per layer
     class; pointer tables built once per (layers, block-table buffers) and reused)."""
@@ -887,6 +1349,15 @@ class DraftPlan:
         self.rows = rows
 
 
+class ChainPlan:
+    """Attention plan of a chain-verify target layer routed to the tva kernel (causal mask, G4_TVA_CHAIN)."""
+    __slots__ = ("max_q",)
+    pure = True
+
+    def __init__(self, max_q: int):
+        self.max_q = max_q
+
+
 class TreeStep:
     __slots__ = ("n_tree", "pure", "max_nodes", "sample_tree")
 
@@ -929,6 +1400,8 @@ class TreeRuntime:
         self.compactor_cache = None
         self.shape_cfg: dict = {}
         self.ws: dict = {}
+        self.tva_cfg: dict = {}
+        self.tva_ws: dict = {}
         self.sms = 0
         self.draft_group = 0        # B while a multi-row draft loop runs (its attention calls are grouped)
         self.vocab = 262144
@@ -1014,6 +1487,7 @@ class TreeRuntime:
                                  torch.empty(need_ml, dtype=torch.float32, device=dev),
                                  torch.empty(need_ml, dtype=torch.float32, device=dev),
                                  torch.zeros(need_cnt, dtype=torch.int32, device=dev))
+        self._bind_tva(int(runner.max_num_reqs), nmax, dev)
         # host -> device staging for the per-step tree rows (pinned: the copy never blocks the host)
         self.stage_host = torch.zeros((mt, 3 + MASK_WORDS), dtype=torch.int32)
         if cuda:
@@ -1030,6 +1504,67 @@ class TreeRuntime:
                     self.cfg.budgets, self.cfg.k, self.cfg.depth, self.cfg.side, self.max_tree_reqs,
                     sorted(chain_ks), self.cfg.variant, self.cfg.splits, self.cfg.min_split_tokens,
                     {k: v[0].numel() for k, v in self.ws.items()})
+
+    def _bind_tva(self, max_reqs: int, nmax: int, dev) -> None:
+        """Flat tva partial buffers per layer kind, sized for every (requests, rows) shape the tree (G4_TREE_TVA)
+        and chain (G4_TVA_CHAIN) paths can launch; a shape needing more than TVA_WS_CAP_FLOATS runs DIRECT."""
+        self.tva_cfg, self.tva_ws = {}, {}
+        if not (self.cfg.tva or self.cfg.tva_chain):
+            return
+        if gluon is None:
+            raise RuntimeError(f"{NAME}: G4_TREE_TVA / G4_TVA_CHAIN need Gluon: {GLUON_ERROR}")
+        for kind, (kvh, hd, hq) in self.shapes.items():
+            group = hq // kvh
+            shapes = []
+            if kind in self.cfg.tva:
+                shapes += [("tree", r, n) for r in range(1, self.max_tree_reqs + 1) for n in range(2, nmax + 1)]
+            if kind in self.cfg.tva_chain:
+                shapes += [("chain", r, n) for r in range(self.cfg.tva_chain_min_reqs, max_reqs + 1)
+                           for n in range(2, self.cfg.tva_chain_max_q + 1)]
+            need = [0, 0, 0]
+            for mode, r, n in shapes:
+                var, sp = self._tva_shape(kind, mode, r, n, group, kvh)
+                if sp > 1:
+                    rp = rows_padded(n, group, var[0])
+                    n_acc = r * kvh * sp * rp * hd
+                    if n_acc <= TVA_WS_CAP_FLOATS:
+                        need = [max(need[0], n_acc), max(need[1], r * kvh * sp * rp),
+                                max(need[2], r * kvh * _cdiv(n * group, var[0]))]
+            if need[0]:
+                self.tva_ws[kind] = (torch.empty(need[0], dtype=torch.float32, device=dev),
+                                     torch.empty(need[1], dtype=torch.float32, device=dev),
+                                     torch.empty(need[1], dtype=torch.float32, device=dev),
+                                     torch.zeros(need[2], dtype=torch.int32, device=dev))
+        logger.info("g4bench tree_spec: tva attention on tree %s / chain %s layers (chain: >= %d requests, q_len "
+                    "<= %d); workspace floats %s", sorted(self.cfg.tva), sorted(self.cfg.tva_chain),
+                    self.cfg.tva_chain_min_reqs, self.cfg.tva_chain_max_q,
+                    {k: v[0].numel() for k, v in self.tva_ws.items()})
+
+    def _tva_shape(self, kind, mode, R, max_nodes, group, kvh):
+        """(variant tuple, splits) for one tva launch shape; cached (host only)."""
+        key = (kind, mode, R, max_nodes)
+        hit = self.tva_cfg.get(key)
+        if hit is not None:
+            return hit
+        name, sp = tva_default(kind, mode, R, max_nodes, group, kvh, self.sms or 188)
+        name = self.cfg.tva_variant[kind] or name
+        if self.cfg.tva_splits[kind]:
+            sp = self.cfg.tva_splits[kind]
+        self.tva_cfg[key] = (TVA_VARIANTS[name], sp)
+        return self.tva_cfg[key]
+
+    def _tva_workspace(self, kind, R, max_nodes, group, kvh, hd, var, sp):
+        """Views into the flat per-kind tva buffers for one launch, or None (run DIRECT)."""
+        w = self.tva_ws.get(kind)
+        if w is None:
+            return None
+        rp = rows_padded(max_nodes, group, var[0])
+        bh = R * kvh
+        n_acc, n_ml, n_cnt = bh * sp * rp * hd, bh * sp * rp, bh * _cdiv(max_nodes * group, var[0])
+        if n_acc > w[0].numel() or n_ml > w[1].numel() or n_cnt > w[3].numel():
+            return None
+        return (w[0][:n_acc].view(bh, sp, rp, hd), w[1][:n_ml].view(bh, sp, rp), w[2][:n_ml].view(bh, sp, rp),
+                w[3])
 
     def _bind_dyn(self, runner, dev, steps) -> None:
         """Persistent buffers of the dynamic tree (captured by the draft graphs / read by the verify gather)."""
@@ -1196,13 +1731,29 @@ class TreeRuntime:
             return None
         st = self.step
         if st is NOT_TREE:
-            return None
+            return self._chain_plan(impl, md)
         if st is None:  # CUDA-graph capture / warmup / dummy batches: shape rule
             mq = int(md.max_query_len)
             if mq - 1 not in self.budget_set:
-                return None
+                return self._chain_plan(impl, md)
             return TreeStep(n_tree=int(md.seq_lens.shape[0]), pure=True, max_nodes=mq, sample_tree=False)
         return st
+
+    def _chain_plan(self, impl, md):
+        """G4_TVA_CHAIN: a non-tree target step whose every request has 2..max_q query rows (chain verify; causal
+        attention is exact for any q_len <= max_q, so short prefills in the batch are fine) and at least min_reqs
+        requests runs the tva kernel with the causal mask. Depends only on (layer kind, max_query_len, padded
+        request count), which are fixed per CUDA graph, so capture and replay route alike."""
+        if not self.cfg.tva_chain:
+            return None
+        sw = getattr(impl, "sliding_window", None)
+        kind = "sliding" if sw is not None and sw[0] is not None and sw[0] >= 0 else "global"
+        if kind not in self.cfg.tva_chain:
+            return None
+        mq = int(md.max_query_len)
+        if not 2 <= mq <= self.cfg.tva_chain_max_q or int(md.seq_lens.shape[0]) < self.cfg.tva_chain_min_reqs:
+            return None
+        return ChainPlan(mq)
 
     def attn_run(self, plan, impl, query, key_cache, value_cache, output, md) -> None:
         q = query if query.dim() == 3 else query.view(query.shape[0], -1, key_cache.shape[-1])
@@ -1232,6 +1783,20 @@ class TreeRuntime:
             self.checked.add(key)
             logger.info("g4bench tree_spec: tree verify attention on %s layers (head_dim %d, %d KV heads, window %d)",
                         kind, head_dim, kvh, window)
+        if isinstance(plan, ChainPlan) or kind in self.cfg.tva:
+            chain = isinstance(plan, ChainPlan)
+            R = int(md.seq_lens.shape[0]) if plan.pure else plan.n_tree
+            n = plan.max_q if chain else plan.max_nodes
+            var, s = self._tva_shape(kind, "chain" if chain else "tree", R, n, group, kvh)
+            ws = self._tva_workspace(kind, R, n, group, kvh, head_dim, var, s) if s > 1 else None
+            if ws is None:
+                s = 1
+            mp = self.cfg.min_split_tokens if self.cfg.min_split_tokens is not None else 128
+            tva_attention(q, key_cache, value_cache, md.block_table[:R], md.seq_lens[:R],
+                          md.query_start_loc[:R + 1], None if chain else self.depth_b,
+                          None if chain else self.anc_b, out, impl.scale, window, n, s, var, ws, mp,
+                          0 if chain else 1)
+            return
         R = int(md.seq_lens.shape[0]) if plan.pure else plan.n_tree
         var, s, min_split = self._shape(kind, R, plan.max_nodes, group, kvh, head_dim)
         ws = self._workspace(kind, R, plan.max_nodes, group, kvh, head_dim, var, s) if s > 1 else None
