@@ -1275,3 +1275,13 @@ prefill step, ranking only delays). Ranking limited to prompts >= 4096 tokens (`
 identical to `-pc2l16` at 1K; 8K × 4 seeds 0–2 p90 579 vs 581 ms (no collisions left either way); 8K × 64 seed 1
 1554 vs 1573, seed 2 1728 vs 2141. Three-seed 8K × 64 means ≈ 1930 vs 2075 ms (noise-level gain), throughput 0.98–1.02.
 Seed 0 (the benchmark seed) is the hardest of the three at 8K × 64 (1.9–3.7 s across runs vs 1.3–2.5 s for seeds 1–2).
+
+**D-131 (2026-11-21) DFlash drafter rejected (offline, branch `exp/dflash-offline` a2ef92f).** `z-lab/gemma4-12B-it-DFlash`
+(5-layer block-diffusion drafter on target layers 1/10/19/27/36/45, block 16) reproduced from z-lab/dflash@07ebd93 and
+replayed on the exact InferenceX seed-0 prompts (8 per ISL, chat template, 512 greedy BF16 tokens; subagent). Tokens per
+verify step incl. bonus, 1K / 8K: DFlash k = 4 2.99 / 3.18, k = 8 3.44 / 3.68, full block 3.55 / 3.80; MTP chain depth 4
+3.83 / 3.73, depth 8 5.09 / 4.87, depth 12 5.59 / 5.30 (same replay; serving depth 12 ≈ 6.5–7 over full outputs). DFlash
+gains nothing past k = 8 (1–3 % of steps accept the whole block vs 14–17 % full-depth for MTP). Draft pass (BF16, graphs)
+2.2 / 2.6 ms at batch 1 (1K / 8K ctx) + 1.35 ms LM head, 4.3 / 7.3 ms at 16, 11.9 / 23.9 ms at 64. At 8K × 1 that is
+≈ 5.5 ms per token vs ≈ 4.6 for the MTP chain (even a free draft only ties); at c >= 16 the verify is compute-bound and
+MTP accepts more per verified token. Not ported.
