@@ -1265,3 +1265,13 @@ p90 TTFT now beats Backboard at 3 points and is within 7 % at 4 more (vs 0.53–
 behind and noisy (1858–3678 ms across D-127 / D-129 segments). Throughput geometric mean 0.914; the hold costs ≈ 1–3 % at
 c >= 16, and 8K × 1 B/A (1.357) is at the low end of its GPU-to-GPU range (1.33–1.49, D-103 / D-123). TTFT gains from
 `admit_wait` and `stagger_finish` are closed-loop-dependent and are reported as such.
+
+**D-130 (2026-11-21) Ranked staggering for long prompts: adopted (`…-pc2l16-rk4k` is the lead).** `stagger_finish` option
+`G4_STAGGER_FINISH_RANKED=1`: the k-th of several possible finishers (by remaining length) keeps r − k − 1 drafts, so
+finishers leave one per step instead of being held one step and colliding again at r = 1 (8K × 64 counters: up to 6–7
+finishers per step, 45–69 unholdable). Pairs vs `…-pc2l16` (n = 2): all prompts ranked (`-rk`): 8K × 16 p90 596 / 595 vs
+597 / 1102 ms; 8K × 64 3081 / 1920 vs 2536 / 2485; 1K × 64 p90 1.60 / 0.88 (worse: at 1K several replacements share a
+prefill step, ranking only delays). Ranking limited to prompts >= 4096 tokens (`-rk4k`, `G4_STAGGER_FINISH_RANKED_MIN_PROMPT`):
+identical to `-pc2l16` at 1K; 8K × 4 seeds 0–2 p90 579 vs 581 ms (no collisions left either way); 8K × 64 seed 1
+1554 vs 1573, seed 2 1728 vs 2141. Three-seed 8K × 64 means ≈ 1930 vs 2075 ms (noise-level gain), throughput 0.98–1.02.
+Seed 0 (the benchmark seed) is the hardest of the three at 8K × 64 (1.9–3.7 s across runs vs 1.3–2.5 s for seeds 1–2).
