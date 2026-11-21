@@ -1285,3 +1285,14 @@ gains nothing past k = 8 (1–3 % of steps accept the whole block vs 14–17 % f
 2.2 / 2.6 ms at batch 1 (1K / 8K ctx) + 1.35 ms LM head, 4.3 / 7.3 ms at 16, 11.9 / 23.9 ms at 64. At 8K × 1 that is
 ≈ 5.5 ms per token vs ≈ 4.6 for the MTP chain (even a free draft only ties); at c >= 16 the verify is compute-bound and
 MTP accepts more per verified token. Not ported.
+
+**D-132 (2026-11-21) Where throughput goes at high concurrency and long context (torch profiles of the lead).**
+1K × 64 (`…-0664`): GEMM 69 %, attention 21 %; decode-only step ≈ 39 ms GPU. The sliding-window KV read (40 layers × 64
+requests × 1024 tokens × 8 KB ≈ 21 GB) is ≈ 15.8 ms at 1.46 TB/s and measured ≈ 16 ms; the 320-row verify GEMMs are at
+the compute floor: no kernel slack at 1K × 64. 8K × 16 (`…-c1ac`): decode-only step 28.8 ms GPU, prefill steps ≈ half of
+all GPU time; target global-layer attention (q_len 11, 16 q heads on 1 KV head, head_dim 512) 508 µs per call vs a
+≈ 200–270 µs floor, sliding 137 vs ≈ 92 µs, draft attention at its floor; 8K prefill linears run at the measured
+427 TFLOPS peak (D-097). The largest gap is 8K decode at low concurrency (per output token 4.6 ms at 8K × 1 vs 3.15 ms
+at 1K × 1), where trees are gated off above 3072 tokens because tree verify attention costs ≈ 3.1 ms per forward at
+8K (D-117) vs an ≈ 0.8–1 ms ideal. Next: a packed-head split-K long-context attention for tree verify and global-layer
+chain verify (subagent, branch `perf/longctx-tree-attn`).
