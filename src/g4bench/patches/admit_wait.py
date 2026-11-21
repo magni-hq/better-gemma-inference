@@ -29,8 +29,8 @@ at the hook the client already has its tokens in flight and the scheduler state 
 Policy: wait only if the previous step finished n >= 1 requests, nothing is waiting, and at most
 ``G4_ADMIT_WAIT_MAX_RUNNING`` (default 16) requests are still running; stop as soon as n new requests are waiting or
 after ``G4_ADMIT_WAIT_MS``. Counters (``g4bench admit_wait: {json}``) on the first step after a >= 2 s gap and every
-``G4_ADMIT_WAIT_LOG_EVERY`` (default 200) waits: waits, admitted, timeouts, wait_ms_sum, arrive_ms_sum (time to the
-first arrival, admitted waits only), arrive_ms_max.
+``G4_ADMIT_WAIT_LOG_EVERY`` (default 20) waits and at exit: waits, admitted, timeouts, wait_ms_sum, arrive_ms_sum (time to the
+first arrival, admitted waits only), arrive_ms_max, and a histogram of first-arrival times.
 """
 
 from __future__ import annotations
@@ -51,6 +51,7 @@ ENV_MAX_RUNNING = "G4_ADMIT_WAIT_MAX_RUNNING"
 ENV_LOG_EVERY = "G4_ADMIT_WAIT_LOG_EVERY"
 ENVS = (ENV, ENV_MAX_RUNNING, ENV_LOG_EVERY)
 IDLE_FLUSH_S = 2.0
+HIST_EDGES_MS = (2.0, 4.0, 8.0, 16.0, 32.0, 64.0, float("inf"))
 LOG_PREFIX = "g4bench admit_wait: "
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
 
@@ -175,12 +176,17 @@ class AdmitWait:
     def __init__(self, environ=None, clock=time.monotonic):
         self.wait_s = max(_env_num(ENV, 0.0, environ), 0.0) / 1000.0
         self.max_running = int(_env_num(ENV_MAX_RUNNING, 16, environ))
-        self.log_every = max(int(_env_num(ENV_LOG_EVERY, 200, environ)), 0)
+        self.log_every = max(int(_env_num(ENV_LOG_EVERY, 20, environ)), 0)
         self.clock = clock
         self.pending = 0
         self.last_t = None
         self.dirty = False
         self.c = dict(waits=0, admitted=0, timeouts=0, wait_ms_sum=0.0, arrive_ms_sum=0.0, arrive_ms_max=0.0)
+        self.hist = [0] * len(HIST_EDGES_MS)  # first-arrival time, admitted waits: <= 2, 4, 8, 16, 32, 64, inf ms
+        if environ is None:
+            import atexit
+
+            atexit.register(self.log)
 
     def note(self, outputs) -> None:
         self.pending = count_finished(outputs)
@@ -225,13 +231,16 @@ class AdmitWait:
             a = ((first or t1) - t0) * 1e3
             c["arrive_ms_sum"] += a
             c["arrive_ms_max"] = max(c["arrive_ms_max"], a)
+            self.hist[next(i for i, e in enumerate(HIST_EDGES_MS) if a <= e)] += 1
         else:
             c["timeouts"] += 1
         if self.log_every and c["waits"] % self.log_every == 0:
             self.log()
 
     def line(self) -> str:
-        return LOG_PREFIX + json.dumps({k: round(v, 2) for k, v in self.c.items()}, sort_keys=True)
+        d = {k: round(v, 2) for k, v in self.c.items()}
+        d["arrive_hist_ms_2_4_8_16_32_64_inf"] = list(self.hist)
+        return LOG_PREFIX + json.dumps(d, sort_keys=True)
 
     def log(self) -> None:
         self.dirty = False
