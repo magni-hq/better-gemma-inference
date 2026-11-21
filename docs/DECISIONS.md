@@ -1211,3 +1211,29 @@ per pair: 8K × 4 (seeds 0–2) 1.09 / 0.98, 0.97 / 1.03, 1.70 / –; 1K × 4 0.
 0.71 / 1.02; 1K × 64 1.10 / 1.10; 8K × 64 1.08 / 1.00. Collision counts stay bimodal run to run, so p90 moves by
 ±30 % either way and the mean effect is nil at c = 4–16 and negative at c = 64. Not adopted; p90 TTFT at c ≥ 4 remains
 the open gap.
+
+**D-126 (2026-11-21) Admission hold (`admit_wait`): the c >= 4 TTFT gap was a one-step admission lag.** 1K × 4 TTFTs of
+the lead were a tight 106–114 ms after the first burst (73 ms at c = 1). With sync scheduling `EngineCore.step` schedules
+step N+1 as soon as step N's outputs are queued; the closed-loop client sends the replacement only after receiving the
+last token, so it always arrives during N+1 and waits a whole decode step. At 8K the same lag turns finishes in adjacent
+steps into prefill collisions (the replacement of the first finisher misses the second's last decode step and the second
+replacement then waits behind its 525 ms prefill), which D-101 had attributed to same-step finishes only. Patch
+`admit_wait` (`2690693`, `66adbec`; `vllm/v1/engine/core.py`): after a step that finished n requests, wait up to
+`G4_ADMIT_WAIT_MS` on the input queue for n arrivals (only with <= 64 running, nothing waiting). Output-neutral;
+**closed-loop-dependent** (helps when arrivals follow completions). Arrival latency measured by the patch: 1K 4–8 ms,
+8K 8–16 ms (max 25). Pairs vs `v2-lead-tree5-c4n25` (seed 0 unless noted, n = 2; gates near-tie only):
+`aw10` 1K × 4 median TTFT 0.75 / 0.75, p90 0.94 / 0.93 (steady TTFT 77–88 ms; p90 then set by one same-step pair);
+`aw4` no effect (arrivals take longer); `aw10s` (+ `stagger_finish`) 1K × 4 p90 0.67 / 0.47; 8K × 4 (seeds 0–2) no change
+(10 ms times out at 8K). **`aw30s`** 1K × 4 p90 0.55 / 0.57, tok/s 1.02; 8K × 4 seeds 0 / 1 / 2 p90 0.98 / 1.05,
+0.56 / 0.89, 0.57 / 0.97 vs the lead's own collision draws, absolute p90 575–601 ms in 5 of 6 segments (one 1007 ms
+collision), seed mean ≈ 590 ms (Backboard 565.8); tok/s 0.97–1.02.
+
+**D-127 (2026-11-21) Token budget 8704 and the hold at c = 16 / 64.** Open-source survey (subagent): vLLM charges running
+decodes (1 + spec tokens + draft slots each) against `max_num_batched_tokens` before prefills, so with 8192 the longer
+8K prompts (6.5K–8.2K) split and the remainder waits a step. 8704 = 8192 + the largest decode charge, still below two
+long prompts. `b8704` alone at 8K × 64: tok/s 1.001 / 1.002, p90 0.87 / 1.06 (noise). **`aw30s-b8704`** vs the lead:
+8K × 16 p90 1559 / 1211 → **669 / 666 ms** (Backboard 1040), tok/s 0.984 / 0.985; 8K × 64 p90 3902 / 3481 → **2450 / 1858**
+(Backboard 2040.3), tok/s 0.986; 1K × 16 p90 228 / 227 → **198 / 193** (Backboard 169.3), tok/s 0.995 / 0.980; 1K × 64 p90
+483 / 608 → **273 / 348** (Backboard 367.5), tok/s 0.968. The throughput cost is the GPU idle while replacements arrive
+(≈ 6–12 ms per completion). Async scheduling would hide it but D-067 measured no throughput gain from async here and one
+step of admission lag, so it is not pursued.
