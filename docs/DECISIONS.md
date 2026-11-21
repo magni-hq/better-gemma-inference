@@ -1237,3 +1237,31 @@ long prompts. `b8704` alone at 8K × 64: tok/s 1.001 / 1.002, p90 0.87 / 1.06 (n
 483 / 608 → **273 / 348** (Backboard 367.5), tok/s 0.968. The throughput cost is the GPU idle while replacements arrive
 (≈ 6–12 ms per completion). Async scheduling would hide it but D-067 measured no throughput gain from async here and one
 step of admission lag, so it is not pursued.
+
+**D-128 (2026-11-21) `prefill_cap`: at most N new requests per step, only at low load.** Patch `prefill_cap`
+(`scheduler.py` WAITING loop; `G4_PREFILL_CAP`, `G4_PREFILL_CAP_MAX_LOAD`). With the hold (D-126) the 1K × 16 p90 was set
+by the first burst (16 of 160 samples: 9 prompts per 576 ms step, the rest at 967 ms). Pairs vs `aw30s-b8704` (n = 2):
+cap 1 at 1K × 4 p90 0.89 / 0.87 (88–89 ms); cap 1 at 1K × 16 p90 0.93 / 0.74, cap 2 0.73 / 1.02 (mean TTFT 145 vs 155 ms);
+cap 1 at 1K × 64 p90 1.06 / 1.16 (worse: a 64-prompt burst admitted one at a time takes 5.8 s and steady arrivals
+queue). Adopted: cap 2 while running + waiting <= 16. Throughput 0.98–1.01. Modal selftest after the patch: 339 passed,
+168 skipped.
+
+**D-129 (2026-11-21) Confirmation of `v2-lead-tree5-c4n25-aw30s-b8704-pc2l16` vs `mtp4`, all 8 workloads.** Same-GPU
+pairs (ABBA, n = 2; 8K × 4 seeds 0–2 = 6 pairs), gates near-tie only. Throughput = B/A × the article's vLLM figure;
+p90 TTFT measured directly (mean of B segments, seed means for 8K × 4).
+
+| workload | B/A | ours tok/s | Backboard | ratio | ours p90 ms | Backboard | ratio (BB / ours) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1K × 1  | 1.656 | 309.4 | 314.1  | 0.985 | 81 | 70.6 | 0.870 |
+| 1K × 4  | 1.438 | 933.3 | 968.7  | 0.963 | 86 | 80.4 | 0.932 |
+| 1K × 16 | 1.275 | 2372  | 2636.7 | 0.900 | 126 (154 / 99) | 169.3 | **1.339** |
+| 1K × 64 | 1.040 | 3781  | 4246.7 | 0.890 | 317 (338 / 296) | 367.5 | **1.159** |
+| 8K × 1  | 1.357 | 216.5 | 264.4  | 0.819 | 530 | 501.7 | 0.947 |
+| 8K × 4  | 1.431 | 566.3 | 616.0  | 0.919 | 586 (580–592) | 565.8 | 0.966 |
+| 8K × 16 | 1.279 | 1017  | 1138.5 | 0.893 | 609 | 1040.0 | **1.707** |
+| 8K × 64 | 1.173 | 1265  | 1333.8 | 0.949 | 3102 (3678 / 2525) | 2040.3 | 0.658 |
+
+p90 TTFT now beats Backboard at 3 points and is within 7 % at 4 more (vs 0.53–0.92 everywhere in D-096); 8K × 64 stays
+behind and noisy (1858–3678 ms across D-127 / D-129 segments). Throughput geometric mean 0.914; the hold costs ≈ 1–3 % at
+c >= 16, and 8K × 1 B/A (1.357) is at the low end of its GPU-to-GPU range (1.33–1.49, D-103 / D-123). TTFT gains from
+`admit_wait` and `stagger_finish` are closed-loop-dependent and are reported as such.
