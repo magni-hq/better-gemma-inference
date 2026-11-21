@@ -1192,3 +1192,22 @@ tested: the closed-loop collision-staggering scheduler (D-101; to be labelled be
 reported), self-distillation of the MTP draft on the target's own outputs from general prompts (never benchmark
 prompts), and the final write-up. The project limit is raised again for the draft training runs. Per-job limit unchanged;
 training jobs may need their own launcher with a separate per-job cap.
+
+**D-123 (2026-11-20) Confirmation reruns of `v2-lead-tree5-c4n25` at c = 1 and 1K × 4.** Same-GPU pairs vs `mtp4`
+(ABBA, gates clean, one Modal client at a time after the crash): 1K × 1 seeds 0 / 1 / 2 **1.678 / 1.681 / 1.683**
+(two pairs each, spread < 0.5 %) → ≈ 314 tok/s, **level with Backboard's 314.1**; 1K × 4 seed 0 1.423 / 1.422 → ≈ 923
+(0.95; earlier pairs 1.43–1.46); 8K × 1 seeds 0 / 1 / 2 1.352 / 1.334 / 1.478 → ≈ 222 tok/s (0.84; D-103's pfa4s seeds
+were 1.40–1.49 on other GPUs, trees are off at 8K, so the difference is GPU-to-GPU spread). p90 TTFT B/A 0.77–0.84
+at c = 1 and 0.88 at 1K × 4.
+
+**D-124 (2026-11-20) Distilled draft `sd1` rejected: slower on chat-templated prompts.** Gate passes (8/8 probes,
+3 identical / 5 near-tie). Pairs `…-tree5-c4n25-distill` vs `…-tree5-c4n25` (seed 0, n = 2): 1K × 1 0.938 / 0.938,
+8K × 1 0.988 / 0.987, 1K × 16 0.924 / 0.925, 8K × 64 0.987 / 0.989. The offline gain was on raw text (+77 %) and flat
+on chat-templated text (D-122); serving uses the chat template, and the fine-tune lowered acceptance on it. Not adopted.
+
+**D-125 (2026-11-20) Collision-staggering scheduler rejected: no reliable p90 TTFT gain.** `…-tree5-c4n25-stag` vs
+`…-tree5-c4n25` (`G4_STAGGER_FINISH=1`, benchmark-specific by design). Throughput unchanged (0.990–1.032). p90 TTFT B/A
+per pair: 8K × 4 (seeds 0–2) 1.09 / 0.98, 0.97 / 1.03, 1.70 / –; 1K × 4 0.98 / 0.75; 1K × 16 0.76 / 0.96; 8K × 16
+0.71 / 1.02; 1K × 64 1.10 / 1.10; 8K × 64 1.08 / 1.00. Collision counts stay bimodal run to run, so p90 moves by
+±30 % either way and the mean effect is nil at c = 4–16 and negative at c = 64. Not adopted; p90 TTFT at c ≥ 4 remains
+the open gap.
