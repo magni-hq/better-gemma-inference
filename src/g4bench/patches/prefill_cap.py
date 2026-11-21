@@ -12,7 +12,9 @@ With one 8K prompt per step already, long prompts are unaffected. Outputs unchan
 
 What: one edit in the WAITING loop, right after the ``max_num_active_reqs`` check: read ``G4_PREFILL_CAP`` once per
 scheduler instance (cached as ``self._g4_pc``) and ``break`` once ``len(scheduled_new_reqs) +
-len(scheduled_resumed_reqs)`` reaches it. Unset / 0: upstream behaviour. Single anchor, independent of
+len(scheduled_resumed_reqs)`` reaches it. ``G4_PREFILL_CAP_MAX_LOAD`` (0 = always): apply the cap only while running + waiting
+requests <= that load (D-128: at 1K x 64 a one-at-a-time 64-prompt burst and queued steady arrivals cost p90; at
+c <= 16 the cap helps). Unset / 0: upstream behaviour. Single anchor, independent of
 stagger_finish's (either order applies).
 """
 
@@ -23,6 +25,7 @@ MODULE = "vllm"
 RELPATH = "v1/core/sched/scheduler.py"  # relative to the vllm package directory
 MARKER = "# g4bench:prefill_cap"
 ENV = "G4_PREFILL_CAP"
+ENV_MAX_LOAD = "G4_PREFILL_CAP_MAX_LOAD"
 
 LOOP_ANCHOR = """\
                 num_running = len(self.running) + self.num_waiting_for_streaming_input
@@ -35,8 +38,15 @@ LOOP_NEW = f"""\
                     break
                 _g4_pc = self.__dict__.get("_g4_pc")  {MARKER}
                 if _g4_pc is None:
-                    _g4_pc = self._g4_pc = int(__import__("os").environ.get("{ENV}") or 0)
-                if _g4_pc and len(scheduled_new_reqs) + len(scheduled_resumed_reqs) >= _g4_pc:
+                    _g4_env = __import__("os").environ
+                    _g4_pc = self._g4_pc = (
+                        int(_g4_env.get("{ENV}") or 0), int(_g4_env.get("{ENV_MAX_LOAD}") or 0)
+                    )
+                if (
+                    _g4_pc[0]
+                    and (not _g4_pc[1] or len(self.running) + len(self.waiting) <= _g4_pc[1])
+                    and len(scheduled_new_reqs) + len(scheduled_resumed_reqs) >= _g4_pc[0]
+                ):
                     break
 """
 
