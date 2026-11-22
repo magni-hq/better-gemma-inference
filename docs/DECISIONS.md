@@ -1296,3 +1296,16 @@ all GPU time; target global-layer attention (q_len 11, 16 q heads on 1 KV head, 
 at 1K × 1), where trees are gated off above 3072 tokens because tree verify attention costs ≈ 3.1 ms per forward at
 8K (D-117) vs an ≈ 0.8–1 ms ideal. Next: a packed-head split-K long-context attention for tree verify and global-layer
 chain verify (subagent, branch `perf/longctx-tree-attn`).
+
+**D-133 (2026-11-22) Long-context tree/verify attention kernel (`tva`): trees pay at 8K; `…-rk4k-tva` is the lead.**
+Subagent branch `perf/longctx-tree-attn` (`6b2d7c3` kernel `kernels/tree_ctx_attn.py`, Gluon sm_120 on the v4 prefill
+design: a request's nodes × heads packed into 16/32/64-row Q tiles kept in shared memory, cp.async K/V ring, context
+split across programs, tree keys with the ancestor mask (or causal for chains) on the last split, last-arriving program
+merges: one launch, graph-safe; all variants within 0.0075 of fp32), wiring `545f02c` (`G4_TREE_TVA`, `G4_TVA_CHAIN` for
+chain verify at >= 4 requests and q_len <= 16), merged as `a92b5fa`. Bench per forward (cold KV, `…-acc008`): tree 8K × 1
+65 nodes 1.92 ms vs 3.17 (Triton tree kernel), 8K × 4 25 nodes 2.61 vs 5.05, chain 8K × 16 6.27 vs 9.73 (vLLM), 8K × 64
+20.9 vs 24.2; vLLM's split-K stays faster for a single chain. Config `…-rk4k-tva`: trees at every context length
+(`G4_TREE_MAX_CTX` lifted) on the new kernel + chain path. Gate near-tie only (4 / 4). Pairs vs `…-rk4k` (same GPU, n = 2):
+8K × 1 seed 0 **1.176 / 1.185** (acceptance 8.70 vs 6.34), seed 1 1.167 / 1.178, seed 2 1.096 / 1.095; 8K × 4 seeds 0–2
+1.053 / 1.050, 1.079 / 1.073, 1.082 / 1.107; 8K × 16 1.039 / 1.045; 8K × 64 1.012 / 1.013; 1K × 1 1.013 / 1.011; 1K × 4
+1.038 / 1.038; 1K × 16 1.042 / 1.037; 1K × 64 1.014 / 1.004. p90 TTFT unchanged within noise.
