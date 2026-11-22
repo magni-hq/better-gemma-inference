@@ -14,8 +14,9 @@ unfused path feeds its GELU*mul (only the GEMM reduction order differs); then on
 Grouped (GROUP_M) tile order keeps all row blocks of a weight column block in flight together, so the weight is read
 from DRAM about once. PERSISTENT runs min(tiles, SMs*occ) programs that stride over the tile list.
 
-Importable without Triton/CUDA (CPU tests); the serving patch ``fused_mlp`` carries a copy of the text between the
-markers (tests check they match).
+Bench (kernels/fused_mlp_bench.py, D-136): best Triton config 0.87-1.02x of cuBLAS 13.10 + gelu_mul (mma.sync codegen
+reaches ~350-375 TFLOPS vs cuBLAS ~370-425), so serving uses the CuTe DSL kernel kernels/cute_gemm/fused_gemm.py
+instead (image patch ``fused_mlp``); this file stays as the Triton reference point.
 """
 
 from __future__ import annotations
@@ -50,7 +51,7 @@ class Cfg(NamedTuple):
         return f"m{self.bm}n{self.bn}k{self.bk}s{self.stages}w{self.warps}g{self.group_m}{'p' if self.persistent else ''}"
 
 
-# --- fused_mlp kernel (copied verbatim into src/g4bench/patches/fused_mlp.py) ---
+# --- fused_mlp Triton kernel ---
 if triton is not None:
     @triton.jit
     def _fmlp_kernel(x_ptr, w_ptr, o_ptr, M, N, K, sxm, swn, som, num_progs,
@@ -110,7 +111,7 @@ def launch(x, w, out, cfg: Cfg, num_sms: int, round_inputs: bool = True, occupan
                            BM=cfg.bm, BN=cfg.bn, BK=cfg.bk, GROUP_M=cfg.group_m, PERSISTENT=cfg.persistent,
                            ROUND=round_inputs, num_warps=cfg.warps, num_stages=cfg.stages)
     return out
-# --- end fused_mlp kernel ---
+# --- end fused_mlp Triton kernel ---
 
 
 CONFIGS = [
