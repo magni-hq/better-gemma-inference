@@ -1309,3 +1309,26 @@ chain verify at >= 4 requests and q_len <= 16), merged as `a92b5fa`. Bench per f
 8K × 1 seed 0 **1.176 / 1.185** (acceptance 8.70 vs 6.34), seed 1 1.167 / 1.178, seed 2 1.096 / 1.095; 8K × 4 seeds 0–2
 1.053 / 1.050, 1.079 / 1.073, 1.082 / 1.107; 8K × 16 1.039 / 1.045; 8K × 64 1.012 / 1.013; 1K × 1 1.013 / 1.011; 1K × 4
 1.038 / 1.038; 1K × 16 1.042 / 1.037; 1K × 64 1.014 / 1.004. p90 TTFT unchanged within noise.
+
+**D-134 (2026-11-22) Closed-loop patches removed (owner's call); generic lead `v2-lead-tree5-c4n25-b8704-pc2l16-tva`.**
+The owner does not want results that depend on the client's closed loop, so `admit_wait` (D-126) and `stagger_finish`
+(D-101, D-130) are out of the lead (patches stay in the tree, unused). The lead keeps only arrival-independent changes:
+trees at every context on the tva kernel (D-133), token budget 8704 (D-127), `prefill_cap` 2 at load <= 16 (D-128). The
+running confirmation of the closed-loop config was stopped (orphaned app stopped, ledger reconciled). Confirmation vs
+`mtp4` (same-GPU pairs, n = 2, 8K × 4 seeds 0–2; gates near-tie only), throughput = B/A × the article's vLLM figure,
+p90 TTFT measured:
+
+| workload | B/A | ours tok/s | Backboard | ratio | ours p90 ms | Backboard | ratio (BB / ours) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1K × 1  | 1.683 | 314.3 | 314.1  | **1.001** | 80 | 70.6 | 0.886 |
+| 1K × 4  | 1.529 | 992.6 | 968.7  | **1.025** | 167 | 80.4 | 0.481 |
+| 1K × 16 | 1.346 | 2505  | 2636.7 | 0.950 | 225 | 169.3 | 0.753 |
+| 1K × 64 | 1.086 | 3948  | 4246.7 | 0.930 | 553 (603 / 504) | 367.5 | 0.664 |
+| 8K × 1  | 1.606 | 256.3 | 264.4  | 0.969 | 533 | 501.7 | 0.941 |
+| 8K × 4  | 1.545 | 611.5 | 616.0  | 0.993 | 773 (612–1070) | 565.8 | 0.732 |
+| 8K × 16 | 1.341 | 1066  | 1138.5 | 0.936 | 1504 | 1040.0 | 0.692 |
+| 8K × 64 | 1.202 | 1298  | 1333.8 | 0.973 | 3125 (2484 / 3765) | 2040.3 | 0.653 |
+
+Throughput geometric mean 0.972 (best so far). p90 TTFT at c >= 4 is back to the one-step admission lag and prefill
+collisions; Backboard's 1K × 4 p90 (80.4 ≈ its c = 1 70.6 + 10 ms) implies its engine admits a replacement into the
+very next step, i.e. emits the finishing token before the next step is scheduled.
