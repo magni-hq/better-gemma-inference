@@ -436,13 +436,14 @@ def _record_skip(run_dir: Path, p: Point, why: str) -> None:
 PROFILE_DEFAULTS = {"warmup_s": 30.0, "duration_s": 4.0, "stop_timeout_s": 600.0, "top_n": 25}
 
 
-def vllm_profiler_config(trace_dir: Path) -> dict[str, Any]:
+def vllm_profiler_config(trace_dir: Path, with_stack: bool = False) -> dict[str, Any]:
     """``--profiler-config`` for vLLM v0.33.0 (``vllm/config/profiler.py::ProfilerConfig``).
 
     torch profiler, CPU+CUDA activities (CPU is needed for launch->kernel correlation and step annotations),
-    no Python stacks (trace size), gzip, no frontend (AsyncLLM CPU) trace, no key_averages table on stop."""
+    Python stacks only on request (``with_stack``: trace size), gzip, no frontend (AsyncLLM CPU) trace, no
+    key_averages table on stop."""
     return {"profiler": "torch", "torch_profiler_dir": str(Path(trace_dir).resolve()),
-            "torch_profiler_activities": ["CPU", "CUDA"], "torch_profiler_with_stack": False,
+            "torch_profiler_activities": ["CPU", "CUDA"], "torch_profiler_with_stack": bool(with_stack),
             "torch_profiler_use_gzip": True, "torch_profiler_dump_cuda_time_total": False,
             "ignore_frontend": True}
 
@@ -460,7 +461,8 @@ def profile_plan(spec: dict[str, Any], eng: EngineConfig, points: list[Point], r
     pid = match[0].point_id
     trace_dir = (Path(run_dir) / "points" / pid / "torch_trace").resolve()
     if eng.engine == "vllm":
-        argv = ["--profiler-config", json.dumps(vllm_profiler_config(trace_dir), separators=(",", ":"))]
+        cfg = vllm_profiler_config(trace_dir, bool(spec.get("with_stack")))
+        argv = ["--profiler-config", json.dumps(cfg, separators=(",", ":"))]
         env = {"VLLM_CUSTOM_SCOPES_FOR_PROFILING": "1"}  # gpu_model_runner: forward/sample/draft ranges
     elif eng.engine == "mock":
         argv, env = ["--profile-dir", str(trace_dir)], {}

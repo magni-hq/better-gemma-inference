@@ -302,6 +302,7 @@ def main(args) -> int:
             spec["greedy_reference"] = ref.as_posix()
         if args.profile_key:  # E5g: torch-profiler window on one point (rows flagged ``profiled``)
             spec["profile"] = {"key": args.profile_key, "duration_s": args.profile_seconds,
+                               "with_stack": bool(getattr(args, "profile_stack", False)),
                                "warmup_s": args.profile_warmup_s}
             spec["only"] = spec["only"] or [args.profile_key]
             if not spec["seeds"]:
@@ -340,6 +341,7 @@ def add_parser(sub) -> None:
     j.add_argument("--max-usd", type=float, default=2.0)
     j.add_argument("--profile-key", help="E5g: torch-profile this workload key (e.g. 8192x4); rows flagged profiled")
     j.add_argument("--profile-seconds", type=float, default=4.0, help="profiler window length (keep short)")
+    j.add_argument("--profile-stack", action="store_true", help="record Python stacks in the CPU trace (bigger trace)")
     j.add_argument("--profile-warmup-s", type=float, default=30.0,
                    help="seconds after the server first counts prompt tokens (the client's first request; "
                         "client launch if the metric is absent) before /start_profile")
