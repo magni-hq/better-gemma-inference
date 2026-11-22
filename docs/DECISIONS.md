@@ -1332,3 +1332,18 @@ p90 TTFT measured:
 Throughput geometric mean 0.972 (best so far). p90 TTFT at c >= 4 is back to the one-step admission lag and prefill
 collisions; Backboard's 1K × 4 p90 (80.4 ≈ its c = 1 70.6 + 10 ms) implies its engine admits a replacement into the
 very next step, i.e. emits the finishing token before the next step is scheduled.
+
+**D-135 (2026-11-22) Generic levers after D-134: what is left is small.** (1) TTFT path, 1K × 1 profile (`…-64bf`): an
+858-token prefill step is 61 ms on the GPU, ≈ 50 ms of it GEMMs at 350–386 TFLOPS (≈ 85–90 % of the measured 427 TFLOPS
+peak; gate_up 25.2 ms, o + down 17.1, qkv 7.3), attention 3.9, gelu·mul + norms ≈ 3 ms; the first token leaves after
+sampling (vLLM 0.33's `sample_tokens` starts the D2H copy before launching the drafter and the single-GPU executor
+waits only for that copy), the ≈ 7 ms draft runs after it; host admission ≈ 4 ms. At c >= 4 the replacement request
+arrives after the next step has started (client round trip 4–8 ms at 1K, 8–16 ms at 8K), which only an admission hold
+fixes (rejected, D-134). Fusing gelu·mul / norms into the GEMMs would save ≈ 3 ms at 1K and ≈ 20–25 ms at 8K but needs a
+custom GEMM matching cuBLAS on sm_120. (2) Backboard's posts describe no engine internals beyond the 4-bit shortlist +
+BF16 rescore (subagent read). (3) Chain depth above 32 requests (vs `…-tva`, n = 2): depth 5 1K × 64 1.008 / 1.011,
+8K × 64 1.003 / 1.004; depth 6 1K × 64 0.981 / 0.992; not adopted (within noise). (4) Host gaps at 1K × 64 (stack
+profile `…-a840`, analysed remotely with `kernels/trace_prelaunch.py`): steps launch their first kernel within 0.1 ms and
+in-step launch gaps are <= 2.7 ms with the CPU ahead of the GPU; the GPU idles 4–6 ms before each mixed step, of which
+only ≈ 1 ms is visible Python work (KV slot allocation, cached-request data), the rest profiler/thread overhead; the
+unprofiled idle is ≈ 2–4 % at 1K × 64 only.
