@@ -225,7 +225,7 @@ if triton is not None:
     except Exception:  # noqa: BLE001
         _libdevice = None
 
-    @triton.jit(do_not_specialize=["n_out"])
+    @triton.jit
     def _gelu_pairs_kernel(gu_ptr, o_ptr, n_out, BLOCK: tl.constexpr):
         # gu_ptr: the [M, 2I] BF16 interleaved GEMM output viewed as int32: word j = (gate j | up j << 16) (little
         # endian), so one vectorised 4-byte load yields both and BF16 -> fp32 is a shift.
