@@ -1285,3 +1285,4 @@ def test_target_graphs_capture_the_chain_fallback_q_len(monkeypatch):
     monkeypatch.delenv("G4_TREE_DEPTH", raising=False)
     assert ns["M"]().lens(sched) == [9, 13, 26, 46, 65]  # + the D-chain verify q_len
     assert PT.NAME in A.KNOWN and PT.NAME in VLLM_PATCHES_EXP and A.load_patch(PT.NAME).RELPATH == PT.RELPATH
+
