@@ -6,7 +6,7 @@
 [![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0-30a2ff.svg)](https://github.com/vllm-project/vllm/releases/tag/v0.33.0)
 [![GPU: RTX PRO 6000 Blackwell](https://img.shields.io/badge/GPU-RTX%20PRO%206000%20Blackwell-76b900.svg)](#setup)
 
-[Targets](#targets) · [v1 results](#v1-results) · [What we changed](#what-we-changed) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
+[v2 results](#v2-results) · [v1 results](#v1-results) · [What we changed](#what-we-changed) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
 
 Backboard's [Gemma 4 12B benchmark](https://backboard.io/blog/gemma-4-12b-vllm-sglang-inference) (2026-11-09)
 showed its engine beating vLLM and SGLang everywhere. Our first round, [gemma4-inference](https://github.com/amw720386/gemma4-inference),
@@ -15,21 +15,45 @@ TTFT at 7 of 8 workloads. Backboard then shipped a new engine version,
 [Gemma 4 Revisited](https://backboard.io/blog/gemma-4-revisited) (2026-11-18). This repository continues from v1 with
 full history and targets the new numbers.
 
-## Targets
+## v2 results
 
-Backboard's 2026-11-18 numbers ([`configs/targets/backboard-2026-11-18.json`](configs/targets/backboard-2026-11-18.json))
-against our v1 config, and the factor v1 still has to find ([D-073](docs/DECISIONS.md)).
+Against Backboard's 2026-11-18 numbers ([`configs/targets/backboard-2026-11-18.json`](configs/targets/backboard-2026-11-18.json)).
+One config for all eight workloads, [`vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp`](configs/engines/vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp.yaml),
+with no scheduling tricks that depend on the benchmark's closed loop ([D-134](docs/DECISIONS.md)).
 
-| Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | v1<br><sub>tok/s</sub> | Needed | Backboard<br><sub>p90 TTFT ms</sub> | v1<br><sub>p90 TTFT ms</sub> | Needed |
+| Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | Ours²<br><sub>tok/s</sub> | Throughput<br><sub>vs Backboard</sub> | v1<br><sub>tok/s</sub> | Backboard<br><sub>p90 TTFT ms</sub> | Ours³<br><sub>p90 TTFT ms</sub> |
 |---|---:|---:|---:|---:|---:|---:|
-| 1K × 1  | 314.1  | 231  | 1.36× | 70.6   | 81   | 1.15× |
-| 1K × 4  | 968.7  | 816  | 1.19× | 80.4   | 152  | 1.89× |
-| 1K × 16 | 2636.7 | 2214 | 1.19× | 169.3  | 218  | 1.29× |
-| 1K × 64 | 4246.7 | 3901 | 1.09× | 367.5  | 510  | 1.39× |
-| 8K × 1  | 264.4  | 203  | 1.30× | 501.7  | 552  | 1.10× |
-| 8K × 4  | 616.0  | 528  | 1.17× | 565.8  | 656  | 1.16× |
-| 8K × 16 | 1138.5 | 999  | 1.14× | 1040.0 | 1327 | 1.28× |
-| 8K × 64 | 1333.8 | 1256 | 1.06× | 2040.3 | 3005 | 1.47× |
+| 1K × 1  | 314.1  | 320  | **1.02×** | 231  | 70.6   | 80   |
+| 1K × 4  | 968.7  | 1026 | **1.06×** | 816  | 80.4   | 167  |
+| 1K × 16 | 2636.7 | 2513 | 0.95×     | 2214 | 169.3  | 225  |
+| 1K × 64 | 4246.7 | 3975 | 0.94×     | 3901 | 367.5  | 553  |
+| 8K × 1  | 264.4  | 263  | 0.99×     | 203  | 501.7  | 533  |
+| 8K × 4  | 616.0  | 622  | **1.01×** | 528  | 565.8  | 773  |
+| 8K × 16 | 1138.5 | 1076 | 0.95×     | 999  | 1040.0 | 1504 |
+| 8K × 64 | 1333.8 | 1324 | 0.99×     | 1256 | 2040.3 | 3125 |
+
+Throughput is on par with Backboard's new engine (geometric mean 0.99×, ahead at low concurrency) and up to 1.39× v1
+at the same workloads. Backboard keeps a lead on p90 TTFT at concurrency ≥ 4.
+
+² Same-GPU speed-up over the article's vLLM recipe × the article's published vLLM figure; the last step (fused MLP,
+1.00–1.04× at every workload, [D-136](docs/DECISIONS.md)) is chained onto the full confirmation in D-134.
+³ Measured in the D-134 confirmation, before the fused MLP, which lowers it by 3–20% at most workloads.
+
+### What v2 added
+
+| Change | Kind | Effect |
+|---|---|---|
+| Deeper chains: 12 draft tokens at 1 request, 8–10 up to 16, 4 above, with [split-K decode attention up to 16 query tokens](src/g4bench/patches/max3d_qlen.py) | config + patch | +13% at 1K × 4, +4% at 8K × 4 ([D-083](docs/DECISIONS.md)) |
+| [INT4 draft-head shortlist](src/g4bench/patches/mtp_draft_head_q.py) and [W8A16 draft linears](src/g4bench/patches/mtp_draft_fp8.py) | patch | +4.0% at 1K × 4, +3.7% at 8K × 1 ([D-090](docs/DECISIONS.md), [D-091](docs/DECISIONS.md)) |
+| [Prefill attention v4](src/g4bench/patches/prefill_attn_g4.py) with separate K and V tiles | patch | global layers 1.48×, sliding 1.39×; −14 ms p90 TTFT at 8K × 1 |
+| [Dynamic speculation trees](src/g4bench/patches/tree_spec.py) (EAGLE-2 style, 64 / 45 / 25 nodes at 1 / 2 / 3–4 requests) with CUDA-graphed draft and verify | patch | +11% at 1K × 1 ([D-118](docs/DECISIONS.md)) |
+| [Long-context tree / verify attention kernel](src/g4bench/patches/tree_spec.py) (packed-head split-K, Gluon), so trees pay at 8K too | patch | +10–19% at 8K × 1, +5–11% at 8K × 4 ([D-133](docs/DECISIONS.md)) |
+| [At most 2 new prompts per step](src/g4bench/patches/prefill_cap.py) while ≤ 16 requests are in flight, token budget 8704 | patch + config | lower TTFT for request bursts ([D-128](docs/DECISIONS.md)) |
+| [Fused gate_up GEMM + GELU·mul](src/g4bench/patches/fused_mlp.py) (CuTe, sm_120): the MLP intermediate never reaches memory | patch | 1.05–1.08× cuBLAS at prefill sizes; +1–3% end to end ([D-136](docs/DECISIONS.md)) |
+
+Tried and rejected, with numbers in the decision log: an admission hold and finish staggering that only help
+closed-loop clients (D-126–D-134), a DFlash drafter (D-131), a distilled draft (D-124), FP8 draft activations
+(D-088) and a draft megakernel (D-111).
 
 ## v1 results
 
@@ -54,7 +78,7 @@ end-to-end latency per workload: [`results/summary/SUMMARY.md`](results/summary/
 
 ## What we changed
 
-Configuration alone reaches 97.7% of Backboard ([config only, no patches](configs/engines/vllm-0.33.0-best-e6b.yaml)).
+v1 changes, all still in the v2 config. Configuration alone reaches 97.7% of Backboard ([config only, no patches](configs/engines/vllm-0.33.0-best-e6b.yaml)).
 The patches live in [`src/g4bench/patches/`](src/g4bench/patches/), are applied at image build and each sits behind
 its own switch.
 
