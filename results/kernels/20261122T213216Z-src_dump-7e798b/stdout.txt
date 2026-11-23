@@ -1,0 +1,172 @@
+==== model_executor/models/gemma4.py:240-300
+240:     topk_weights = topk_weights * expert_scales
+241:     return topk_weights.to(torch.float32), topk_ids.to(torch.int32)
+242: 
+243: 
+244: def _get_text_config(config):
+245:     """Dereference text_config if config is a nested Gemma4Config.
+246: 
+247:     Gemma4 checkpoints use architectures=["Gemma4ForConditionalGeneration"]
+248:     which yields a Gemma4Config with nested text_config. This function
+249:     transparently returns the text config regardless of nesting.
+250:     """
+251:     if hasattr(config, "text_config"):
+252:         return config.text_config
+253:     return config
+254: 
+255: 
+256: class Gemma4MLP(nn.Module):
+257:     def __init__(
+258:         self,
+259:         hidden_size: int,
+260:         intermediate_size: int,
+261:         hidden_activation: str,
+262:         quant_config: QuantizationConfig | None = None,
+263:         prefix: str = "",
+264:     ) -> None:
+265:         super().__init__()
+266:         self.gate_up_proj = MergedColumnParallelLinear(
+267:             hidden_size,
+268:             [intermediate_size] * 2,
+269:             bias=False,
+270:             quant_config=quant_config,
+271:             prefix=f"{prefix}.gate_up_proj",
+272:         )
+273:         self.down_proj = RowParallelLinear(
+274:             intermediate_size,
+275:             hidden_size,
+276:             bias=False,
+277:             quant_config=quant_config,
+278:             prefix=f"{prefix}.down_proj",
+279:         )
+280:         self.act_fn = get_act_and_mul_fn(hidden_activation)
+281: 
+282:     def forward(self, x: torch.Tensor) -> torch.Tensor:
+283:         gate_up, _ = self.gate_up_proj(x)
+284:         x = self.act_fn(gate_up)
+285:         x, _ = self.down_proj(x)
+286:         return x
+287: 
+288: 
+289: class Gemma4Router(nn.Module):
+290:     """Router for Gemma4 MoE that preprocesses input before projection.
+291: 
+292:     Applies RMSNorm (no learned weight), root_size scaling
+293:     (hidden_size^{-0.5}), then a learned per-dimension scale before
+294:     projecting to expert logits.
+295: 
+296:     This preprocessing is applied ONLY to the router's input, not to
+297:     the expert MLPs' input.
+298:     """
+299: 
+300:     def __init__(
+model_executor/models/gemma4.py:28: from vllm.compilation.decorators import support_torch_compile
+model_executor/models/gemma4.py:256: class Gemma4MLP(nn.Module):
+model_executor/models/gemma4.py:282:     def forward(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/models/gemma4.py:289: class Gemma4Router(nn.Module):
+model_executor/models/gemma4.py:356:     def forward(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/models/gemma4.py:365: class Gemma4Attention(nn.Module):
+model_executor/models/gemma4.py:521:     def forward(
+model_executor/models/gemma4.py:560: class Gemma4DecoderLayer(nn.Module):
+model_executor/models/gemma4.py:609:         self.mlp = Gemma4MLP(
+model_executor/models/gemma4.py:711:     def forward(
+model_executor/models/gemma4.py:738:         hidden_states = self.mlp(hidden_states)
+model_executor/models/gemma4.py:804: @support_torch_compile(
+model_executor/models/gemma4.py:807: class Gemma4SelfDecoderLayers(nn.Module):
+model_executor/models/gemma4.py:844:         # inside this nn.Module so torch.compile captures them.
+model_executor/models/gemma4.py:920:     def forward(
+model_executor/models/gemma4.py:951: @support_torch_compile(
+model_executor/models/gemma4.py:954: class Gemma4CrossDecoderLayers(nn.Module):
+model_executor/models/gemma4.py:969:     def forward(
+model_executor/models/gemma4.py:986: @support_torch_compile(
+model_executor/models/gemma4.py:989: class Gemma4Model(nn.Module, EagleModelMixin, SupportsQuant):
+model_executor/models/gemma4.py:1031:             # and interacts correctly with torch.compile AOT caching.
+model_executor/models/gemma4.py:1055:             # and interacts correctly with torch.compile AOT caching.
+model_executor/models/gemma4.py:1062:             # Register as buffer for GPU placement and torch.compile.
+model_executor/models/gemma4.py:1314:     def forward(
+model_executor/models/gemma4.py:1397:     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+model_executor/models/gemma4.py:1402: class Gemma4ForCausalLM(
+model_executor/models/gemma4.py:1485:     def forward(
+model_executor/models/gemma4.py:1504:     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+==== model_executor/layers/linear.py:200-245
+200:             output_dim=0,
+201:             weight_loader=weight_loader,
+202:         )
+203: 
+204:         layer.register_parameter("weight", weight)
+205:         set_weight_attrs(weight, extra_weight_attrs)
+206: 
+207:     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
+208:         if current_platform.is_cpu():
+209:             # MLA's kv_b_proj (see `_cpu_skip_gemm_dispatch`): not
+210:             # perf-critical, so skip packing and use a plain fallback.
+211:             if getattr(layer, "_cpu_skip_gemm_dispatch", False):
+212:                 layer.cpu_linear = torch.nn.functional.linear
+213:                 return
+214: 
+215:             from vllm.model_executor.layers.utils import dispatch_cpu_unquantized_gemm
+216: 
+217:             dispatch_cpu_unquantized_gemm(layer, remove_weight=True)
+218:         elif current_platform.is_xpu():
+219:             # Opt-in: F.linear on XPU is faster with an N-contiguous (N, K) weight
+220:             # when K > N, but oneDNN's ab-weights matmul is not run-to-run bitwise
+221:             # bitwise reproducible. Off by default.
+222:             weight = layer.weight.data
+223:             if (
+224:                 envs.VLLM_XPU_FORCE_N_CONTIG_WEIGHT
+225:                 and weight.ndim == 2
+226:                 and weight.stride(0) != 1
+227:             ):
+228:                 layer.weight.data = weight.t().contiguous().t()
+229:         elif current_platform.is_rocm():
+230:             layer.weight.data = maybe_pad_weight_avoid_cache_aliasing(layer.weight.data)
+231: 
+232:     def apply(
+233:         self,
+234:         layer: torch.nn.Module,
+235:         x: torch.Tensor,
+236:         bias: torch.Tensor | None = None,
+237:     ) -> torch.Tensor:
+238:         if envs.VLLM_BATCH_INVARIANT and (
+239:             current_platform.is_cuda_alike() or current_platform.is_xpu()
+240:         ):
+241:             return linear_batch_invariant(x, layer.weight, bias)
+242:         return self._gemm_impl(layer, x, layer.weight, bias)
+243: 
+244: 
+245: class LinearBase(PluggableLayer):
+model_executor/layers/activation.py:96:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:103:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:141:     def forward_native(x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:146:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:184:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:193:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:239:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:245:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:287:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:292:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:305: class GeluAndMulSparse(CustomOp):
+model_executor/layers/activation.py:341:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:345:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:365:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:375:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:395:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:405:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:411: class GeluAndMul(CustomOp):
+model_executor/layers/activation.py:439:                 self.op = torch.ops._C.gelu_tanh_and_mul
+model_executor/layers/activation.py:447:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:456:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:486:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:495:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:528:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:536:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:568:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:573:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:601:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:605:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:634:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:638:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:666:     def forward_native(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:670:     def forward_cuda(self, x: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:779:     def forward_native(self, input: torch.Tensor) -> torch.Tensor:
+model_executor/layers/activation.py:789:     def forward_cuda(self, input: torch.Tensor) -> torch.Tensor:
