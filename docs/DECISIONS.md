@@ -1347,3 +1347,15 @@ profile `…-a840`, analysed remotely with `kernels/trace_prelaunch.py`): steps 
 in-step launch gaps are <= 2.7 ms with the CPU ahead of the GPU; the GPU idles 4–6 ms before each mixed step, of which
 only ≈ 1 ms is visible Python work (KV slot allocation, cached-request data), the rest profiler/thread overhead; the
 unprofiled idle is ≈ 2–4 % at 1K × 64 only.
+
+**D-136 (2026-11-22) Fused gate_up + GELU_tanh·mul prefill GEMM (`fused_mlp`): adopted; lead `…-pc2l16-tva-fmlp`.** A CuTe
+sm_120 kernel computes gate_up on an interleaved weight and applies GELU_tanh·mul in the epilogue, so the 2 × 15360-wide
+intermediate never reaches HBM (`kernels/`, patch `fused_mlp`). Kernel lab: 1.05–1.08× cuBLAS + gelu_mul at M >= 1024.
+Below the fused threshold the patch runs cuBLAS on the interleaved weight plus a Triton GELU·mul; its first version lost
+≈ 1.8 % decode TPOT at 8K × 4 (pair 0.979 / 0.963) because `do_not_specialize` stopped Triton from vectorising the small-M
+kernel (7.7 vs 2.8 µs at 100 rows); removing it puts 4–512 rows within ±1 % of upstream under CUDA graphs (6 % faster at
+768). Gate passes (probes 8/8; 4/8 prompts identical, the rest near-ties <= 0.25 nats, as the lead). Pairs vs
+`…-pc2l16-tva`, same GPU, ABBA, B/A throughput (p90 TTFT): 8K × 1 1.027 / 1.024 (0.965 / 0.971), 1K × 1 1.019 / 1.015
+(0.954 / 0.971), 1K × 64 1.011 / 1.001 (0.878 / 0.766) [before the small-M fix, which only touches decode]; after it 8K × 4
+n = 4 1.027 / 1.016 / 1.017 / 1.004 (TPOT 0.969–0.991; p90 TTFT noisy, 0.55–1.00), 1K × 4 n = 2 1.037 / 1.029 (TPOT 0.973 /
+0.982; mean TTFT 1.022 / 1.008, the one metric not better). Pairs `results/pairs/20261122T2146…`–`20261123T0015…`.
