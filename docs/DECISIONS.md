@@ -1363,3 +1363,6 @@ Remaining points (n = 2, B/A throughput; mean TPOT): 1K × 16 1.003 / 1.004 (0.9
 8K × 64 1.018 / 1.023 (0.984 / 0.979); every point >= 1. Chained on D-134 (estimate, not a direct confirmation), the
 article-normalized throughput vs Backboard: 1K × 1 1.02, 1K × 4 1.06, 1K × 16 0.95, 1K × 64 0.94, 8K × 1 0.99, 8K × 4 1.01,
 8K × 16 0.95, 8K × 64 0.99; geomean 0.988 (D-134: 0.972).
+
+**D-137 (2026-11-23) Campaign limit raised to beat every point.** The owner asked to beat Backboard at every workload and
+approved a higher project limit for it; per-job limit unchanged. Changes stay generic (no closed-loop scheduling, D-134).
