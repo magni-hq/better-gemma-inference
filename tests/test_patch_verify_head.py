@@ -184,12 +184,37 @@ def test_nan_rows_fall_back_and_suppressed_tokens_never_win():
     assert int(out[0].argmax()) == int(ref[0].argmax()) != 5
 
 
+def test_forward_matches_the_installed_logits_processor():
+    """The real vLLM class (its own signatures and softcap ops), bitwise, not a stand-in."""
+    torch = _gpu()
+    LP = pytest.importorskip("vllm.model_executor.layers.logits_processor").LogitsProcessor
+    W, _ = _head(torch)
+    lm_head = types.SimpleNamespace(weight=W, tp_size=1, quant_method=types.SimpleNamespace(
+        apply=lambda layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias)))
+    from vllm.config import VllmConfig, set_current_vllm_config
+    with set_current_vllm_config(VllmConfig()):
+        lp = LP(W.shape[0], soft_cap=CAP)
+    lp.head_dtype = None
+    x = (W[:40].float() * 25).to(torch.bfloat16)
+    ref = lp(lm_head, x)
+    st = P.State()
+    st.qhead, st.max_m = P.QHead(W, CAP), 104
+    lp.forward = P.make_forward(lp, lm_head, P.build_lut(CAP, "cuda"), st)
+    assert torch.equal(lp(lm_head, x).view(torch.int16), ref.view(torch.int16))
+    st.armed = True
+    assert torch.equal(lp(lm_head, x).argmax(-1), ref.argmax(-1)) and st.calls["q"] == 1
+
+
 def test_forward_routes_by_armed_and_rows():
     torch = _gpu()
     W, _ = _head(torch)
     head = types.SimpleNamespace(weight=W)
-    lp = types.SimpleNamespace(soft_cap=CAP, forward=lambda *a: "upstream",
-                               _get_logits=lambda h, x, b, s: torch.nn.functional.linear(x, W))
+
+    def get_logits(hidden_states, lm_head, embedding_bias, skip_gather=False):  # upstream's parameter order
+        assert lm_head is head and torch.is_tensor(hidden_states)
+        return torch.nn.functional.linear(hidden_states, W)
+
+    lp = types.SimpleNamespace(soft_cap=CAP, forward=lambda *a: "upstream", _get_logits=get_logits)
     st = P.State()
     st.qhead, st.max_m = P.QHead(W, CAP), 8
     fwd = P.make_forward(lp, head, P.build_lut(CAP, "cuda"), st)

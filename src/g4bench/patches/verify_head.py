@@ -327,7 +327,7 @@ def make_forward(lp, lm_head, lut, st: State):
             out = st.qhead(x.contiguous())
         elif lut is not None:
             st.calls["lut"] += 1
-            out = lp._get_logits(head, x, embedding_bias, skip_gather)
+            out = lp._get_logits(x, head, embedding_bias, skip_gather)
             if out.dtype == torch.bfloat16 and out.is_contiguous():
                 out = lut_inplace(out, lut)
             else:

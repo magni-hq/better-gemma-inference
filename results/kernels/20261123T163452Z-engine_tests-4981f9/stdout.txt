@@ -1,0 +1,43 @@
+.................F.                                                      [100%]
+=================================== FAILURES ===================================
+_____________ test_forward_matches_the_installed_logits_processor ______________
+
+    def test_forward_matches_the_installed_logits_processor():
+        """The real vLLM class (its own signatures and softcap ops), bitwise, not a stand-in."""
+        torch = _gpu()
+        LP = pytest.importorskip("vllm.model_executor.layers.logits_processor").LogitsProcessor
+        W, _ = _head(torch)
+        lm_head = types.SimpleNamespace(weight=W, tp_size=1, quant_method=types.SimpleNamespace(
+            apply=lambda layer, x, bias=None: torch.nn.functional.linear(x, layer.weight, bias)))
+>       lp = LP(W.shape[0], soft_cap=CAP)
+             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+tests/test_patch_verify_head.py:194: 
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+/usr/local/lib/python3.12/dist-packages/vllm/model_executor/layers/logits_processor.py:95: in __init__
+    model_config = get_current_vllm_config().model_config
+                   ^^^^^^^^^^^^^^^^^^^^^^^^^
+_ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ _ 
+
+    def get_current_vllm_config() -> VllmConfig:
+        if _current_vllm_config is None:
+>           raise AssertionError(
+                "Current vLLM config is not set. This typically means "
+                "get_current_vllm_config() was called outside of a "
+                "set_current_vllm_config() context, or a CustomOp was instantiated "
+                "at module import time or model forward time when config is not set. "
+                "For tests that directly test custom ops/modules, use the "
+                "'default_vllm_config' pytest fixture from tests/conftest.py."
+            )
+E           AssertionError: Current vLLM config is not set. This typically means get_current_vllm_config() was called outside of a set_current_vllm_config() context, or a CustomOp was instantiated at module import time or model forward time when config is not set. For tests that directly test custom ops/modules, use the 'default_vllm_config' pytest fixture from tests/conftest.py.
+
+/usr/local/lib/python3.12/dist-packages/vllm/config/vllm.py:3622: AssertionError
+----------------------------- Captured stderr call -----------------------------
+W1123 16:35:31.131000 6 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1123 16:35:31.132000 6 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1123 16:35:31.134000 6 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+------------------------------ Captured log call -------------------------------
+WARNING  torch._opaque_base:_opaque_base.py:6 torch._opaque_base is deprecated, use torch._custom_class_base instead
+WARNING  torch._library.opaque_object:opaque_object.py:288 register_opaque_type is deprecated, use register_custom_class instead
+WARNING  torch._library.opaque_object:opaque_object.py:211 typ='value' is deprecated, use typ='constant' instead
+1 failed, 18 passed in 43.08s
