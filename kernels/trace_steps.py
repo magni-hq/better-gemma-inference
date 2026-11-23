@@ -28,6 +28,7 @@ def main() -> None:
                     and str(e.get("name", "")).startswith("execute_context_")), key=lambda e: e["ts"])
     starts = [s["ts"] for s in steps]
     rt = sorted((e for e in ev if e.get("cat") == "cuda_runtime" and "aunch" not in e["name"]), key=lambda e: e["ts"])
+    gpu_other = [e for e in ev if str(e.get("cat", "")).startswith("gpu_")]
     py = [e for e in ev if e.get("cat") in ("python_function", "cuda_runtime", "user_annotation") and e["dur"] > 30]
     launch_ts = {}
     for e in ev:
@@ -81,6 +82,10 @@ def main() -> None:
                     print(f"        next kernel launched at {(lb - end) / 1000 if lb else float('nan'):+.2f} ms vs gap "
                           f"start; runtime calls in gap: "
                           f"{[(r['name'][:28], round((r['ts'] - end) / 1000, 2)) for r in rt if end - 300 <= r['ts'] < b['ts']][:12]}")
+                    print("        GPU non-kernel events in gap:", [(m["cat"], m["name"][:30], round(m["dur"] / 1000, 2),
+                          round((m["ts"] - end) / 1000, 2), m.get("args", {}).get("stream")) for m in gpu_other
+                          if m["ts"] < b["ts"] and m["ts"] + m["dur"] > end][:8],
+                          "streams a/b:", a.get("args", {}).get("stream"), b.get("args", {}).get("stream"))
                     for o, du, nm in sorted(ov, reverse=True)[:30]:
                         print(f"        {o / 1000:6.2f} of {du / 1000:7.2f} ms  {nm[:120]}")
         print(f"   gaps > 0.15 ms total {tot:.2f} ms")
