@@ -1,0 +1,64 @@
+frames matching spec_decode|gemma4_mtp|draft (top 25 by count):
+      908  vllm/v1/spec_decode/metrics.py(41): observe_draft
+      397  vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py(31): _g4_tree_rt
+      118  vllm/v1/worker/gpu/spec_decode/speculator.py(214): max_model_len
+      114  vllm/v1/worker/gpu/spec_decode/gemma4/speculator.py(49): advance_draft_positions
+       57  vllm/config/speculative.py(2057): max_num_new_slots_for_drafting
+       57  vllm/config/speculative.py(2169): uses_draft_model
+       57  vllm/v1/core/sched/scheduler.py(530): _drafts_unused
+       57  vllm/v1/worker/gpu/input_batch.py(475): combine_sampled_and_draft_tokens
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(416): __call__
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(115): gather_draft_sampled
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(37): get_max_chunk_logits
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(298): _verify_in_chunks
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(250): _verify
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(226): _watermarking_kwargs
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler_utils.py(1085): rejection_sample
+       57  vllm/v1/worker/gpu/spec_decode/rejection_sampler.py(183): _get_logprobs_tensors
+       57  vllm/v1/worker/gpu/spec_decode/speculator.py(495): observe_verification
+       57  vllm/v1/worker/gpu/spec_decode/utils.py(16): get_drafter_hidden_states
+       57  /opt/g4patches/tree_spec.py(1976): draft_steps
+       57  vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py(199): propose
+       57  vllm/v1/worker/gpu/spec_decode/speculator.py(524): _copy_request_inputs
+       57  vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py(922): prepare_prefill_inputs
+       57  vllm/v1/worker/gpu/spec_decode/speculator.py(273): _prepare_eplb_forward
+       57  vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py(100): on_prefill_begin
+       57  vllm/v1/worker/gpu/spec_decode/target_dependent_ar/speculator.py(544): _g4_use_last_token_prefill
+decode steps: 54; draft frame intervals: 57
+per decode step: all kernels sum 31.13 span 33.15 ms; draft sum 7.21 span 7.26 ms
+draft-internal GPU gaps > 20 us: 0.0 per step, 0.000 ms/step
+sync-like runtime calls inside draft frames (total): {'cudaMemcpyAsync': 246}
+draft kernels (G = launched by a CUDA graph), mean ms per step, calls per step:
+   3.292 ms  x  39.7     82.9 us/call  G kernel_unified_attention
+   1.689 ms  x 160.7     10.5 us/call  G _w8a16_kernel
+   1.168 ms  x   9.9    117.7 us/call  G _g4_dhq_int4_scan
+   0.169 ms  x   9.9     17.0 us/call  G void at::native::sbtopk::gatherTopK<float, unsigned int, 2, false>(at::cuda::detail::TensorInfo<float const, u
+   0.133 ms  x   9.0     14.8 us/call  G nvjet_sm120_tst_mma_128x96x64_3_64x24x64_tmaAB_alignCD4_splitK_TNNN
+   0.118 ms  x   4.0     29.5 us/call  G nvjet_sm120_tst_mma_192x112x64_2_48x56x64_tmaAB_alignCD4_bz_TNNN
+   0.084 ms  x  29.8      2.8 us/call  G triton_per_fused_add_linear_hybrid_mul_rms_norm_t_2
+   0.069 ms  x  39.7      1.7 us/call  G triton_per_fused_add_linear_hybrid_rms_norm_t_0
+   0.062 ms  x   9.9      6.2 us/call  G _g4_dhq_rescore
+   0.058 ms  x  29.8      1.9 us/call  G triton_per_fused_add_cat_index_select_mul_rms_norm_split_sub_unsqueeze_view_3
+   0.057 ms  x   9.9      5.7 us/call  G reduce_segments
+   0.056 ms  x   9.9      5.7 us/call  G _g4_dhq_stats
+   0.056 ms  x  39.7      1.4 us/call  G triton_poi_fused_gelu_linear_hybrid_mul_slice_t_1
+   0.031 ms  x   3.0     10.3 us/call  G nvjet_sm120_tst_mma_64x88x64_5_16x88x64_tmaAB_alignCD4_bz_TNNN
+   0.023 ms  x   9.0      2.6 us/call  G void cublasLt::splitKreduce_kernel<32, 16, int, float, __nv_bfloat16, float, __nv_bfloat16, false, float, __nv
+   0.022 ms  x   9.9      2.2 us/call  G triton_per_fused_add_mul_rms_norm_2
+   0.020 ms  x   9.9      2.0 us/call  G triton_per_fused_add_cat_index_select_mul_rms_norm_split_sub_unsqueeze_view_2
+   0.017 ms  x   8.9      1.9 us/call  G _update_draft_inputs_kernel
+   0.016 ms  x   9.9      1.6 us/call  G triton_poi_fused__to_copy_cat_embedding_linear_hybrid_mul_t_0
+   0.014 ms  x   1.0     14.0 us/call  G nvjet_sm120_tst_mma_128x96x64_3_64x24x64_tmaAB_alignCD4_bz_TNNN
+   0.012 ms  x   9.9      1.2 us/call  G triton_per_fused_linear_hybrid_rms_norm_t_1
+   0.011 ms  x   1.0     11.4 us/call  G nvjet_sm120_tst_mma_64x64x64_6_16x64x64_tmaAB_alignCD4_bz_TNNN
+   0.007 ms  x   8.9      0.7 us/call  G void at::native::vectorized_elementwise_kernel<2, at::native::FillFunctor<long>, std::array<char*, 1ul>, false
+   0.005 ms  x   2.0      2.4 us/call    Memcpy DtoD (Device -> Device)
+   0.003 ms  x   1.0      3.0 us/call  G void at::native::index_elementwise_kernel<128, 4, at::native::gpu_index_kernel<at::native::index_kernel_impl<a
+   0.003 ms  x   1.0      2.8 us/call  G _compute_slot_mappings_kernel
+   0.003 ms  x   2.0      1.4 us/call  G void at::native::vectorized_gather_kernel<16, long>(char*, char*, long*, int, long, long, long, long, bool)
+   0.003 ms  x   3.0      0.9 us/call  G memcpy32_post
+   0.003 ms  x   2.0      1.4 us/call    Memcpy HtoD (Pinned -> Device)
+   0.001 ms  x   1.0      1.1 us/call  G void at::native::vectorized_elementwise_kernel<2, at::native::CUDAFunctorOnSelf_add<long>, std::array<char*, 2
+   0.001 ms  x   1.0      1.0 us/call  G void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::direct_copy_kernel_
+   0.001 ms  x   1.0      1.0 us/call    void at::native::vectorized_elementwise_kernel<2, at::native::FillFunctor<long>, std::array<char*, 1ul>, false
+   0.000 ms  x   0.0      0.8 us/call    void at::native::unrolled_elementwise_kernel<at::native::FillFunctor<long>, std::array<char*, 1ul>, 4, Trivial
