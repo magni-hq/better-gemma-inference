@@ -63,8 +63,8 @@ def test_unset_env_is_inert(monkeypatch):
 
 def test_parse_kinds():
     assert P.parse_kinds("") == () and P.parse_kinds("0") == ()
-    assert P.parse_kinds("1") == ("sliding", "full") == P.parse_kinds("all")
-    assert P.parse_kinds("sliding") == ("sliding",) and P.parse_kinds(" Full ") == ("full",)
+    assert P.parse_kinds("1") == ("sliding",) == P.parse_kinds("sliding")
+    assert P.parse_kinds("all") == ("sliding", "full") and P.parse_kinds(" Full ") == ("full",)
     with pytest.raises(ValueError):
         P.parse_kinds("fp8")
 
@@ -147,3 +147,10 @@ def test_setup_wires_mirror_and_draft_read(monkeypatch):
     assert d0.impl._kv_quant_mode == KVQuantMode.NONE
     ctx["d.3"].impl.forward(ctx["d.3"], "q", None, None, ctx["t.47"].kv_cache, big)
     assert fwd_calls[2][0] is ctx["t.47"].kv_cache
+    # a second setup (MRv2 re-initialises the KV cache) wraps the upstream methods again, not the wrappers
+    P.setup(runner)
+    sh2 = ctx["t.46"]._g4_dkv_shadow
+    t46.impl.do_kv_cache_update(t46, "k", "v", t46.kv_cache, "slots")
+    assert len(upd_calls) == 2 and len(rc_calls) == 2 and rc_calls[1][2] is not rc_calls[0][2]
+    d0.impl.forward(d0, "q", None, None, t46.kv_cache, big, output="o")
+    assert fwd_calls[3][0] is sh2 and len(fwd_calls) == 4

@@ -1,5 +1,5 @@
 # DRAFT KV FP8: vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm plus image patch draft_kv_fp8 (G4_DRAFT_KV_FP8=1): at >= 5 requests the MTP draft's attention reads an
-#   FP8 e4m3 shadow of the two target layers it shares (last sliding, last full), mirrored on every target KV write;
+#   FP8 e4m3 shadow of the target's last sliding layer (shared by its 3 sliding layers), mirrored on every target KV write;
 #   target KV / attention stay BF16 (draft-only: acceptance may move, outputs may not). kernels/draft_attn_l2_bench.py:
 #   draft attention 5.45 -> 3.63 ms per step at 64 requests x 4 passes, 3.45 -> 2.38 ms at 16 x 10.
 # FUSED MLP AT VERIFY SIZES: vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp plus G4_FUSED_MLP_SMALL=72-192: gate_up + GELU_tanh*mul also runs as the fused
@@ -60,7 +60,7 @@ args:
   - [--host, 0.0.0.0]
   - [--port, "{port}"]
 env:
-  G4_DRAFT_KV_FP8: "1"          # draft_kv_fp8: draft attention on an FP8 shadow of the shared target KV (sliding + full)
+  G4_DRAFT_KV_FP8: "1"          # draft_kv_fp8: draft attention on an FP8 shadow of the shared target KV (last sliding layer)
   G4_FUSED_MLP: "1"            # fused_mlp: fused gate_up + GELU_tanh*mul at M >= 768 (D-136)
   G4_FUSED_MLP_SMALL: "72-192"   # fused_mlp: fused kernel (64x128x64 tile) also at 72-192 rows
   G4_PREFILL_CAP: "2"            # prefill_cap: at most 2 new requests per step (D-128)

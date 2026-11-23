@@ -15,7 +15,9 @@ those bytes: bench 5.45 -> 3.63 ms per step at 64 requests x 4 passes, 3.45 -> 2
 What it does (``setup(runner)``, called once from ``initialize_kv_cache`` right after the KV caches are bound, i.e.
 before any CUDA graph is captured):
   * for each target layer that draft layers share (``kv_sharing_target_layer_name``), of the kinds selected by
-    ``G4_DRAFT_KV_FP8`` (``1``/``all``: sliding and full; ``sliding``; ``full``), allocates an FP8 e4m3 tensor with
+    ``G4_DRAFT_KV_FP8`` (``1``/``sliding``: the sliding layer; ``full``; ``all``: both; the FP8 unified-attention
+    variant for the head_dim-512 full layer needs 115 KB shared memory on sm_120, over the 99 KB limit, so ``full``
+    fails at the first draft step until a smaller tile is forced), allocates an FP8 e4m3 tensor with
     the same shape and dimension order as that layer's KV view (dense), only if the free device memory covers it
     plus 1.5 GiB (else it logs and leaves everything upstream);
   * mirrors every KV write of those target layers: the target impl's ``do_kv_cache_update`` (instance attribute)
@@ -106,11 +108,13 @@ def parse_kinds(value: str) -> tuple[str, ...]:
     v = (value or "").strip().lower()
     if v in ("", "0"):
         return ()
-    if v in ("1", "all", "sliding,full", "full,sliding"):
+    if v in ("1", "sliding"):
+        return ("sliding",)
+    if v in ("all", "sliding,full", "full,sliding"):
         return ("sliding", "full")
-    if v in ("sliding", "full"):
+    if v == "full":
         return (v,)
-    raise ValueError(f"{ENV}={value!r}: expected 1 | all | sliding | full")
+    raise ValueError(f"{ENV}={value!r}: expected 1 (= sliding) | sliding | full | all")
 
 
 def dense_like(t, dtype):
@@ -184,7 +188,9 @@ def setup(runner) -> None:
         tl._g4_dkv_shadow = sh
         impl = tl.impl
         sk, sv = sh.transpose(1, 2).split(impl.head_size, dim=-1)
-        orig_upd = impl.do_kv_cache_update
+        # setup runs once per initialize_kv_cache (MRv2 also initialises a small profiling cache first): always
+        # wrap the upstream methods, never a previous wrapper
+        orig_upd = impl.__dict__.setdefault("_g4_dkv_orig_upd", impl.do_kv_cache_update)
 
         def upd(layer, key, value, kv_cache, slot_mapping, _o=orig_upd, _k=sk, _v=sv):
             _o(layer, key, value, kv_cache, slot_mapping)
@@ -193,8 +199,8 @@ def setup(runner) -> None:
         impl.do_kv_cache_update = upd
         for d in drafts:
             dimpl = d.impl
-            base_mode = dimpl._kv_quant_mode
-            orig_fwd = dimpl.forward
+            base_mode = dimpl.__dict__.setdefault("_g4_dkv_base_mode", dimpl._kv_quant_mode)
+            orig_fwd = dimpl.__dict__.setdefault("_g4_dkv_orig_fwd", dimpl.forward)
 
             def fwd(layer, query, key, value, kv_cache, attn_metadata, *a, _o=orig_fwd, _s=sh, _i=dimpl,
                     _m=base_mode, **kw):
