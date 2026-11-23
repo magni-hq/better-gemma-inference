@@ -1,0 +1,296 @@
+{
+  "datasets": {},
+  "run_id": "20261123T091705Z-vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8-rtx-pro-6000-sex1-c170891b-8f9f",
+  "config_hash": "c170891bb430",
+  "engine_config": {
+    "name": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8",
+    "image_patches": [
+      "mtp_draft_prefill_last",
+      "splitk_per_group",
+      "mtp_draft_head_q",
+      "prefill_attn_g4",
+      "hybrid_tokenizer",
+      "max3d_qlen",
+      "mtp_draft_fp8",
+      "tree_spec",
+      "tree_attn",
+      "tree_draft",
+      "tree_draft_graphs",
+      "tree_target_graphs",
+      "prefill_cap",
+      "fused_mlp",
+      "draft_kv_fp8"
+    ],
+    "role": "variant",
+    "admissibility": "b",
+    "experiment": "TREE-5-c4n25-budget-8704-prefill-cap-2-load-16-TVA-FMLP-SM-DKV8",
+    "engine": "vllm",
+    "version": "0.33.0",
+    "client_backend": "vllm",
+    "endpoint": "/v1/completions",
+    "port": 8000,
+    "health_path": "/health",
+    "args": [
+      [
+        "{target_repo}"
+      ],
+      [
+        "--revision",
+        "{target_rev}"
+      ],
+      [
+        "--tensor-parallel-size",
+        "1"
+      ],
+      [
+        "--dtype",
+        "bfloat16"
+      ],
+      [
+        "--gpu-memory-utilization",
+        "0.865"
+      ],
+      [
+        "--no-enable-prefix-caching"
+      ],
+      [
+        "--no-async-scheduling"
+      ],
+      [
+        "--speculative-config",
+        "{\"method\":\"mtp\",\"model\":\"{draft_repo}\",\"revision\":\"{draft_rev}\",\"num_speculative_tokens\":64,\"num_speculative_tokens_per_batch_size\":[[1,1,64],[2,2,45],[3,4,25],[5,15,8],[16,16,10],[17,32,8],[33,4096,4]],\"use_local_argmax_reduction\":true}"
+      ],
+      [
+        "--max-num-batched-tokens",
+        "8704"
+      ],
+      [
+        "--host",
+        "0.0.0.0"
+      ],
+      [
+        "--port",
+        "{port}"
+      ]
+    ],
+    "env": {
+      "G4_DRAFT_KV_FP8": "1",
+      "G4_FUSED_MLP": "1",
+      "G4_FUSED_MLP_SMALL": "72-192",
+      "G4_PREFILL_CAP": "2",
+      "G4_PREFILL_CAP_MAX_LOAD": "16",
+      "G4_TREE_BUDGETS": "25,45,64",
+      "G4_TREE_DYN": "1",
+      "G4_TREE_BEAM": "4",
+      "G4_TREE_TOPK": "4",
+      "G4_TREE_DEPTH": "12",
+      "G4_TVA_CHAIN": "global,sliding",
+      "G4_TREE_TVA": "1",
+      "G4_TREE_MAX_CTX": "1048576",
+      "G4_MAX_3D_QLEN": "16",
+      "G4_PREFILL_ATTN_MIN_Q": "16",
+      "G4_HYBRID_TOKENIZER": "1",
+      "G4_DRAFT_PREFILL_LAST": "1",
+      "G4_CUBLAS": "13.10",
+      "G4_SPLITK_T_FULL": "192",
+      "G4_SPLITK_T_SLIDING": "8",
+      "G4_DRAFT_HEAD_Q": "int4",
+      "G4_DRAFT_HEAD_K": "32",
+      "G4_DRAFT_FP8": "w8a16",
+      "G4_DRAFT_W8A16_MAX_M": "32",
+      "VLLM_DISABLE_COMPILE_CACHE": "1",
+      "G4_PREFILL_ATTN": "1",
+      "G4_PREFILL_ATTN_GLOBAL": "v4:cs_m64_n64_c64_w4x2_s3",
+      "G4_PREFILL_ATTN_SLIDING": "v4:cs_m64_n32_c64_w4x1_s4"
+    },
+    "unknowns": [
+      "Article does not state max-model-len, max-num-seqs, max-num-batched-tokens, attention backend, or whether --limit-mm-per-prompt was set.",
+      "Article does not state whether speculative 'revision' was pinned (pinning has no perf effect).",
+      "If the engine-default max-model-len fails to fit, the fallback is the textonly variant; log it in DECISIONS.",
+      "Draft (MTP) launches are q_len 1 and use the same per-group thresholds; 3D vs 2D at q_len 1 above 16 requests is unmeasured.",
+      "v2 paged gather (per-row block-table load in the cp.async path) is new vs the contiguous bench kernel; speed on the paged cache unmeasured.",
+      "mtp_draft_fp8 w8a16: Triton W8A16 kernel speed at M <= 64 on sm_120 (kernels/w8a16_gemv_bench.py), its behaviour under torch.compile + CUDA graphs, and the acceptance-length cost are unmeasured."
+    ]
+  },
+  "matrix": {
+    "name": "backboard-repro-shared",
+    "isl": [
+      1024,
+      8192
+    ],
+    "osl": [
+      1024
+    ],
+    "conc": [
+      1,
+      4,
+      16,
+      64
+    ],
+    "seeds": [
+      0
+    ],
+    "trials_per_seed": 1,
+    "random_range_ratio": 0.8,
+    "use_chat_template": true,
+    "num_prompts_per_conc": 10,
+    "num_warmups_per_conc": 2,
+    "max_model_len": 10240,
+    "fresh_server_per_point": false
+  },
+  "pins": {
+    "model": {
+      "target": {
+        "repo": "google/gemma-4-12B-it",
+        "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+        "architecture": "Gemma4UnifiedForConditionalGeneration",
+        "license": "apache-2.0",
+        "gated": false,
+        "weights_bytes": 23919549408
+      },
+      "draft": {
+        "repo": "google/gemma-4-12B-it-assistant",
+        "revision": "3b0b0a4a3b31b5556516329227fb55f275c23c9f",
+        "architecture": "Gemma4UnifiedAssistantForCausalLM",
+        "license": "apache-2.0",
+        "gated": false
+      }
+    },
+    "engines": {
+      "vllm": {
+        "version": "0.33.0",
+        "image": "vllm/vllm-openai:v0.33.0",
+        "image_index_digest": "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e",
+        "image_amd64_digest": "sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3",
+        "image_python": "3.12",
+        "image_cuda": "13.0.2"
+      },
+      "sglang": {
+        "version": "0.5.23",
+        "image": "lmsysorg/sglang:v0.5.23",
+        "image_index_digest": "sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f",
+        "image_amd64_digest": "sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5",
+        "image_python": "3.12",
+        "image_cuda": "13.0.3"
+      }
+    },
+    "client": {
+      "name": "InferenceX bench_serving (vendored)",
+      "repo": "https://github.com/SemiAnalysisAI/InferenceX",
+      "commit": "0b991451d71d7dca4b478fad09a28f14c43fe804",
+      "path": "inferencex-e2e/infx/bench_serving",
+      "vendored_at": "third_party/inferencex/infx/bench_serving",
+      "checksums": "third_party/inferencex/SHA256SUMS"
+    }
+  },
+  "server_argv": [
+    "vllm",
+    "serve",
+    "google/gemma-4-12B-it",
+    "--revision",
+    "43c9d014b231474fa7212dbb48a762566c2b255d",
+    "--tensor-parallel-size",
+    "1",
+    "--dtype",
+    "bfloat16",
+    "--gpu-memory-utilization",
+    "0.865",
+    "--no-enable-prefix-caching",
+    "--no-async-scheduling",
+    "--speculative-config",
+    "{\"method\":\"mtp\",\"model\":\"google/gemma-4-12B-it-assistant\",\"revision\":\"3b0b0a4a3b31b5556516329227fb55f275c23c9f\",\"num_speculative_tokens\":64,\"num_speculative_tokens_per_batch_size\":[[1,1,64],[2,2,45],[3,4,25],[5,15,8],[16,16,10],[17,32,8],[33,4096,4]],\"use_local_argmax_reduction\":true}",
+    "--max-num-batched-tokens",
+    "8704",
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "8000"
+  ],
+  "points": [
+    {
+      "isl": 8192,
+      "osl": 1024,
+      "conc": 16,
+      "seed": 0,
+      "trial": 0,
+      "num_prompts": 160,
+      "num_warmups": 32,
+      "random_range_ratio": 0.8,
+      "use_chat_template": true,
+      "dataset": "random",
+      "ignore_eos": true,
+      "key": "8192x16",
+      "point_id": "isl8192-osl1024-c16-s0-t0"
+    },
+    {
+      "isl": 8192,
+      "osl": 1024,
+      "conc": 16,
+      "seed": 0,
+      "trial": 1,
+      "num_prompts": 160,
+      "num_warmups": 32,
+      "random_range_ratio": 0.8,
+      "use_chat_template": true,
+      "dataset": "random",
+      "ignore_eos": true,
+      "key": "8192x16",
+      "point_id": "isl8192-osl1024-c16-s0-t1"
+    }
+  ],
+  "cost_estimate": {
+    "usd": 1.8538960553807424,
+    "gpu_seconds": 1702.3838892385147,
+    "summary": "2 points, ~0.47 GPU-h, ~$1.85 (pessimistic; slowdown x1.5, start 360s/server)"
+  },
+  "options": {
+    "engine": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8",
+    "matrix": "backboard-repro-shared",
+    "seeds": [
+      0
+    ],
+    "trials": 2,
+    "only_keys": [
+      "8192x16"
+    ],
+    "results_root": "/results/runs",
+    "max_wall_s": 6206.0,
+    "server_timeout_s": 1800,
+    "client_timeout_s": 3600,
+    "tokenizer": null,
+    "model_name": null,
+    "extra_server_args": null,
+    "dry_run": false,
+    "correctness": true,
+    "greedy": true,
+    "greedy_reference": null,
+    "correctness_only": false,
+    "notes": "[paired 20261123T091705Z-pair-vllm-0.33-vs-vllm-0.33-3816 slot B]",
+    "profile": null
+  },
+  "profile": null,
+  "runtime_image": "vllm-patched-exp",
+  "foreign_image": null,
+  "cublas_request": {
+    "requested": "13.10",
+    "mode": "side",
+    "dir": "/opt/cublas-13.10",
+    "libs": {
+      "libcublasLt.so.13": "/opt/cublas-13.10/nvidia/cu13/lib/libcublasLt.so.13",
+      "libcublas.so.13": "/opt/cublas-13.10/nvidia/cu13/lib/libcublas.so.13"
+    }
+  },
+  "argv": [
+    "/pkg/modal/_container_entrypoint.py"
+  ],
+  "paired": {
+    "pair_id": "20261123T091705Z-pair-vllm-0.33-vs-vllm-0.33-3816",
+    "slot": "B",
+    "engines": {
+      "A": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm",
+      "B": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8"
+    },
+    "order": "ABBA",
+    "repeats": 2
+  }
+}
