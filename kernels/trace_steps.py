@@ -56,6 +56,23 @@ def main() -> None:
     print(f"{want} steps: {n}; names e.g. {[steps[i]['name'][:60] for i in list(per)[:3]]}")
     if not n:
         return
+    # GPU idle gaps (> 0.15 ms) inside each step's span, with the kernels around them and the CPU step offset.
+    shown = 0
+    for i, ks in sorted(per.items()):
+        if (want == "mixed") != (not steps[i]["name"].startswith("execute_context_0(")) or shown >= 3:
+            continue
+        shown += 1
+        ks = sorted(ks, key=lambda k: k["ts"])
+        t0 = ks[0]["ts"]
+        end, tot = ks[0]["ts"] + ks[0]["dur"], 0.0
+        print(f"step {steps[i]['name'][:50]}: CPU start -> first kernel {(t0 - steps[i]['ts']) / 1000:.2f} ms")
+        for a, b in zip(ks, ks[1:]):
+            end = max(end, a["ts"] + a["dur"])
+            g = (b["ts"] - end) / 1000
+            if g > 0.15:
+                tot += g
+                print(f"   gap {g:6.2f} ms at +{(end - t0) / 1000:6.2f}  after {a['name'][:45]}  before {b['name'][:45]}")
+        print(f"   gaps > 0.15 ms total {tot:.2f} ms")
     print(f"GPU span ms per step: mean {sum(spans) / n:.2f}  {[round(x, 1) for x in spans[:12]]}")
     print(f"kernel sum ms per step: mean {sum(sums) / n:.2f}")
     for name, v in agg.most_common(40):
