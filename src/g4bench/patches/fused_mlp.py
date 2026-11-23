@@ -32,6 +32,8 @@ The op ``torch.ops.g4fmlp.gate_up_act(x, w_interleaved) -> [M, I]`` (fake impl -
 the M-dependent choice happens in eager Python inside it (no symbolic-shape guards, no recompiles). M = rows of x:
   * M >= ``G4_FUSED_MLP_MIN_M`` (default 768): the fused CuTe kernel (tile 128x128x64 below M = 3072, 128x256x64 from
     3072; ``G4_FUSED_MLP_TILE`` forces one).
+  * lo <= M <= hi with ``G4_FUSED_MLP_SMALL=lo-hi`` (default unset): the fused kernel on a 64x128x64 tile (spec-decode
+    verify sizes, e.g. 16 requests x 11 rows = 176; kernels/cute_gemm/verify_bench.py).
   * else (decode / verify / CUDA-graph capture sizes): cuBLAS ``F.linear(x, w_interleaved)`` -> [M, 2I] interleaved,
     then a Triton GELU_tanh*mul over adjacent pairs, written like Inductor's kernel (fp32 math from the BF16 values,
     tanh form, one rounding): same launches as upstream (GEMM + one elementwise kernel), same math up to fp32 ulps.
@@ -58,10 +60,13 @@ ENV = "G4_FUSED_MLP"
 ENV_MIN_M = "G4_FUSED_MLP_MIN_M"
 ENV_TILE = "G4_FUSED_MLP_TILE"
 ENV_ROUND = "G4_FUSED_MLP_ROUND"
-ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND)
+ENV_SMALL = "G4_FUSED_MLP_SMALL"
+ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND, ENV_SMALL)
 DEFAULT_MIN_M = 768
 BIG_TILE_M = 3072
 TILES = {"t128x128x64": (128, 128, 64), "t128x256x64": (128, 256, 64)}
+SMALL_TILE = "t64x128x64"   # verify-size band (G4_FUSED_MLP_SMALL); compiled only when the band is set
+SMALL_TILES = {SMALL_TILE: (64, 128, 64)}
 SKIP_PARTS = ("draft_model", "vision", "audio")
 OP_NAMESPACE = "g4fmlp"
 OP_NAME = "gate_up_act"
@@ -199,6 +204,34 @@ def tile_for(m: int) -> str:
     return "t128x256x64" if m >= BIG_TILE_M else "t128x128x64"
 
 
+_SMALL: tuple[int, int] | None | bool = False
+
+
+def small_band() -> tuple[int, int] | None:
+    """G4_FUSED_MLP_SMALL="lo-hi": rows lo <= M <= hi also take the fused kernel, on the 64x128x64 tile (verify sizes;
+    kernels/cute_gemm/verify_bench.py: 1.09x of cuBLAS + GELU*mul at M = 80 / 176, 1.15x at 128, a loss from 256 rows,
+    where 64-row tiles need a 5th wave). Unset / malformed: None (no band; the lead's behaviour)."""
+    global _SMALL
+    if _SMALL is False:
+        _SMALL = None
+        raw = os.environ.get(ENV_SMALL, "").strip()
+        if raw:
+            try:
+                lo, hi = (int(v) for v in raw.split("-", 1))
+                if 1 <= lo <= hi:
+                    _SMALL = (lo, hi)
+            except ValueError:
+                pass
+            if _SMALL is None:
+                logger.warning("%s: ignoring %s=%r (want lo-hi)", NAME, ENV_SMALL, raw)
+    return _SMALL
+
+
+def in_small_band(m: int) -> bool:
+    band = small_band()
+    return band is not None and band[0] <= m <= band[1]
+
+
 def round_inputs() -> bool:
     return os.environ.get(ENV_ROUND, "1").strip().lower() not in ("0", "false", "off", "no")
 
@@ -296,7 +329,8 @@ class _Cute:
         os_ = torch.empty(256, i, device=dev, dtype=torch.bfloat16)
         stream = self.stream()
         rnd = round_inputs()
-        for label, tile in TILES.items():
+        tiles = dict(TILES, **(SMALL_TILES if small_band() else {}))
+        for label, tile in tiles.items():
             kern = mod.Sm120FusedMlpKernel(cutlass.Float32, tile, round_inputs=rnd)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.fns[label] = cute.compile(kern, self.ct(xs), self.ct(ws), self.ct(os_), max_active, stream)
@@ -338,6 +372,8 @@ def gate_up_act_impl(x, w):
     out = torch.empty(m, i, device=x.device, dtype=x.dtype)
     if m >= min_m() and _CUTE is not None:
         _CUTE.run(x2, w, out, tile_for(m))
+    elif _CUTE is not None and in_small_band(m):
+        _CUTE.run(x2, w, out, SMALL_TILE)
     elif m:
         gelu_pairs(F.linear(x2, w), out)
     return out.view(*x.shape[:-1], i)
@@ -370,11 +406,13 @@ def _check(w_il) -> dict:
     global _CHECKED
     gen = torch.Generator(device=w_il.device).manual_seed(0)
     worst = {}
-    for m in CHECK_M:
+    band = small_band()
+    check_m = CHECK_M + ((band[0], (band[0] + band[1]) // 2 | 1, band[1]) if band else ())
+    for m in check_m:
         x = torch.randn(m, w_il.shape[1], device=w_il.device, dtype=w_il.dtype, generator=gen)
         ref = reference_act(x, w_il).float()
         scale = max(float(ref.abs().max()), 1e-6)
-        labels = list(TILES) if m >= min_m() else [None]
+        labels = list(TILES) if m >= min_m() else [SMALL_TILE] if in_small_band(m) else [None]
         for label in labels:
             if label is None:
                 got = gelu_pairs(F.linear(x, w_il), torch.empty_like(ref, dtype=x.dtype))
@@ -402,8 +440,8 @@ def _after_load(layer) -> None:
         _CUTE = _Cute()
     if not _CHECKED:
         worst = _check(w)
-        logger.info("%s: fused gate_up+GELU*mul on (min M %d, tiles %s); load check %s", NAME, min_m(),
-                    ",".join(TILES), worst)
+        logger.info("%s: fused gate_up+GELU*mul on (min M %d, tiles %s, small band %s); load check %s", NAME,
+                    min_m(), ",".join(TILES), small_band(), worst)
 
 
 def attach(mlp, prefix: str, quant_config, hidden_activation: str) -> bool:

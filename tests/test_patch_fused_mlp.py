@@ -107,6 +107,22 @@ def test_tile_and_min_m(monkeypatch):
     assert P.min_m() == P.DEFAULT_MIN_M
 
 
+def test_small_band(monkeypatch):
+    monkeypatch.setattr(P, "_SMALL", False)
+    monkeypatch.delenv(P.ENV_SMALL, raising=False)
+    assert P.small_band() is None and not P.in_small_band(176)
+    monkeypatch.setattr(P, "_SMALL", False)
+    monkeypatch.setenv(P.ENV_SMALL, "72-192")
+    assert P.small_band() == (72, 192)
+    assert P.in_small_band(72) and P.in_small_band(176) and P.in_small_band(192)
+    assert not P.in_small_band(71) and not P.in_small_band(193) and not P.in_small_band(320)
+    for bad in ("192-72", "x", "0-10", "100"):
+        monkeypatch.setattr(P, "_SMALL", False)
+        monkeypatch.setenv(P.ENV_SMALL, bad)
+        assert P.small_band() is None
+    assert P.SMALL_TILE in P.SMALL_TILES and P.SMALL_TILE not in P.TILES
+
+
 def test_interleave_in_place():
     torch = pytest.importorskip("torch")
     if P.torch is None:

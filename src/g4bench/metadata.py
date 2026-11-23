@@ -39,6 +39,7 @@ ENV_ALLOWLIST = (
     "G4_TREE_TVA", "G4_TVA_CHAIN", "G4_TVA_CHAIN_MIN_REQS", "G4_TVA_CHAIN_MAX_Q",  # tree_spec: tva attention
     "G4_TVA_VARIANT_GLOBAL", "G4_TVA_VARIANT_SLIDING", "G4_TVA_SPLITS_GLOBAL", "G4_TVA_SPLITS_SLIDING",
     "G4_FUSED_MLP", "G4_FUSED_MLP_MIN_M", "G4_FUSED_MLP_TILE", "G4_FUSED_MLP_ROUND",  # fused_mlp (D-136)
+    "G4_FUSED_MLP_SMALL",  # fused_mlp verify-size band
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
 )
 
