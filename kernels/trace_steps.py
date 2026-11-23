@@ -27,6 +27,7 @@ def main() -> None:
     steps = sorted((e for e in ev if e.get("cat") == "user_annotation"
                     and str(e.get("name", "")).startswith("execute_context_")), key=lambda e: e["ts"])
     starts = [s["ts"] for s in steps]
+    py = [e for e in ev if e.get("cat") in ("python_function", "cuda_runtime", "user_annotation") and e["dur"] > 30]
     launch_ts = {}
     for e in ev:
         if e.get("cat") == "cuda_runtime" and "correlation" in e.get("args", {}):
@@ -72,6 +73,11 @@ def main() -> None:
             if g > 0.15:
                 tot += g
                 print(f"   gap {g:6.2f} ms at +{(end - t0) / 1000:6.2f}  after {a['name'][:45]}  before {b['name'][:45]}")
+                if g > 0.5 and shown >= 2:  # CPU frames overlapping the gap (python stacks), longest first
+                    ov = [(min(e["ts"] + e["dur"], b["ts"]) - max(e["ts"], end), e["dur"], e["name"]) for e in py
+                          if e["ts"] < b["ts"] and e["ts"] + e["dur"] > end]
+                    for o, du, nm in sorted(ov, reverse=True)[:30]:
+                        print(f"        {o / 1000:6.2f} of {du / 1000:7.2f} ms  {nm[:120]}")
         print(f"   gaps > 0.15 ms total {tot:.2f} ms")
     print(f"GPU span ms per step: mean {sum(spans) / n:.2f}  {[round(x, 1) for x in spans[:12]]}")
     print(f"kernel sum ms per step: mean {sum(sums) / n:.2f}")
