@@ -1408,3 +1408,33 @@ Torch-dependent patch tests now run in the vLLM image (`kernels/engine_tests.py`
 0.989 / 1.000. p90 TTFT ms (A → B): 1K × 4 116.9 → 151.8 and 156.1 → 156.8; 8K × 4 957 → 1040 and 1044 → 954; 1K × 16
 215 → 239 and 174 → 234. Mean TTFT is unchanged (118 ms at 1K × 4); admitting one prompt per step only reorders
 colliding prefills, and at 1K × 16 it costs p90. D-128's 88 ms came from the (rejected) admission hold, not the cap.
+
+**D-143 (2026-11-23) Target LM head (`verify_head`): exact softcap table + certified INT8 scan; adopted
+(`…-dkv8a-lmhq`), mainly for 1 request.** Sampling mode: the InferenceX client's vLLM backend sends `temperature: 0.0` and no
+logprobs (`third_party/inferencex/.../backend_request_func.py`), which overrides the server's generation_config default
+(temperature 1, top_k 64, top_p 0.95); verification needs only the argmax. Two parts, hooked on the target's
+LogitsProcessor instance so `gemma4_mm`'s suppress_tokens still runs (suppressed ids are also kept out of the scan):
+(1) `G4_VERIFY_HEAD_LUT`: the softcap's three BF16 passes become one pass through a table of the upstream ops,
+bit-identical on all 65536 BF16 patterns, any sampling mode. (2) `G4_VERIFY_HEAD_Q=int8` at <= 104 logits rows of argmax-only
+batches: INT8 (group 128) weight-only scan, top 32 by upper bound q + ||x|| (||w - w^|| + fp32 accumulation slack), exact
+BF16 rescore, certificate, device-gated BF16 fallback for rows that fail (no host sync). Certificate lab
+(`…-verify_head_cert-1fb107`, real hidden rows, top 32): INT8 g128 weights 6144 / 6144; per-row FP8 / INT8 weights 96 / 95 %;
+activations quantized too (FP8 / INT8): 88 / 69 %, so no FP8 / INT8 MMA and no win once compute-bound. Kernel lab
+(`…-verify_head_q_bench-cbb0a9`, CUDA graphs, head + softcap, us): upstream -> table / scan: M = 1 1395 -> 1392 / 762; 32 1409
+-> 1386 / 806; 65 1498 -> 1460 / 950; 100 1558 -> 1499 / 1036; 176 1802 -> 1624 / 1467; 320 2671 -> 2208 / 2658 (512 rows only in the
+first kernel version, slower than upstream). 10240 / 10240 argmaxes equal, 10231 certified, forced fallback 96 / 96. The crossover is 104 rows, not
+176: a failing row costs a full weight read. In serving (1K x 4, `…-lmhq-st`, G4_VERIFY_HEAD_STATS) 0.34 % of rows are
+uncertified (471 / 139834), 3.7x the lab's 0.09 %, because the lab rows all lie on the greedy trajectory: about a third of
+a failing row per ~100-row step, which is the likely reason 4 requests gain less than the kernel saving (not measured
+separately). Gate: probes 8/8, 4/8 identical, 4 near-ties <= 0.25 nats, as the lead; the gate's logprobs requests
+keep the scan off, so `runner` now adds an ids-only pass (`greedy_ids`): same verdict, and B's tokens equal A's on 8/8
+prompts in both passes of every pair; the statistics run shows the ids-only pass on the scan and the logprobs pass on the table. Pairs vs
+`…-dkv8a` (same GPU, AB + BA, n = 2, 8K x 16 n = 4), B/A throughput (p90 TTFT): 1K x 1 1.028 / 1.015 (0.998 / 0.991),
+8K x 1 1.026 / 1.014 (0.999 / 1.007), acceptance identical; 1K x 4 1.008 / 1.011 (0.740 / 1.012), 8K x 4 1.005 / 0.994
+(1.008 / 0.996); 1K x 16 1.012 / 1.007 (0.968 / 0.779; acceptance +0.7 % in the first), 8K x 16 0.996 / 0.999 / 1.013 / 0.996 (0.985 / 1.022 /
+1.384 / 0.706), 1K x 64 1.001 / 1.005 (1.000 / 0.998). Only 1 request is clearly beyond noise (mean 1.02 at both lengths,
+the kernel saving); 1K x 4 / x 16 are positive in both trials but within ~1 %; 8K x 4, 8K x 16 and 1K x 64 are ties: the table's
+0.2-0.5 ms did not show there, so this closes neither the 1K x 64 nor the 8K x 16 gap. p90 TTFT at 4 and 16 requests swings
+both ways between trials (noise). 8K x 64 not run. First attempt (`…-pair-…-04db`) invalid: B crashed at startup on a swapped argument that the
+unit test's stand-in had wrong too; a test against the installed LogitsProcessor now covers it. Costs 1 GiB of KV pool. Not tried: larger shortlist
+/ more candidates per tile / group 64 to cut the fallback rate.

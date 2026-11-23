@@ -1,0 +1,256 @@
+==== v1/worker/gpu/sample/sampler.py:118-225
+118:     def get_logprobs_dims(
+119:         self, idx_mapping_np: np.ndarray, include_token_ids: bool = True
+120:     ) -> tuple[int, int] | None:
+121:         """(num_logprobs, max_per_req_token_ids) for the given requests, or
+122:         None when none of them want logprobs."""
+123:         max_num_logprobs = self.sampling_states.max_num_logprobs(idx_mapping_np)
+124:         max_token_ids = (
+125:             self.logprob_token_ids_state.max_num_token_ids(idx_mapping_np)
+126:             if include_token_ids
+127:             else 0
+128:         )
+129:         if max_num_logprobs == NO_LOGPROBS and max_token_ids == 0:
+130:             return None
+131:         num_logprobs = max_num_logprobs if max_num_logprobs != NO_LOGPROBS else 0
+132:         return num_logprobs, max_token_ids
+133: 
+134:     def __call__(
+135:         self,
+136:         logits: torch.Tensor,
+137:         input_batch: InputBatch,
+138:     ) -> SamplerOutput:
+139:         expanded_idx_mapping = input_batch.expanded_idx_mapping
+140:         idx_mapping = input_batch.idx_mapping
+141:         idx_mapping_np = input_batch.idx_mapping_np
+142:         cu_num_logits_np = input_batch.cu_num_logits_np
+143:         expanded_local_pos = input_batch.expanded_local_pos
+144:         pos = input_batch.positions[input_batch.logits_indices]
+145:         input_ids = input_batch.input_ids[input_batch.logits_indices]
+146:         seq_lens_upper_bound_np = input_batch.seq_lens_cpu_upper_bound.numpy()
+147: 
+148:         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
+149:         # that num_nans is computed before applying penalties and temperature.
+150:         num_nans = get_num_nans(logits) if self.compute_nans else None
+151: 
+152:         logprobs_dims = self.get_logprobs_dims(idx_mapping_np)
+153: 
+154:         sampled, processed_logits = self.sample(
+155:             logits,
+156:             expanded_idx_mapping,
+157:             idx_mapping,
+158:             idx_mapping_np,
+159:             pos,
+160:             input_ids,
+161:             expanded_local_pos,
+162:             seq_lens_upper_bound_np,
+163:             return_logprobs=logprobs_dims is not None,
+164:         )
+165: 
+166:         if self.trace_replay_state is not None:
+167:             # Overwrite sampled tokens with the replay trace up-front so that
+168:             # computed logprobs reflect the real distribution of the forced token.
+169:             self.trace_replay_state.apply_trace(sampled, idx_mapping)
+170: 
+171:         if logprobs_dims is not None:
+172:             num_logprobs, max_per_req_token_ids = logprobs_dims
+173:             if self.logprobs_mode in PROCESSED_LOGPROBS_MODES:
+174:                 logits = processed_logits
+175:             expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
+176:             cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
+177:             logprobs_tensors = compute_topk_scores(
+178:                 logits,
+179:                 num_logprobs,
+180:                 sampled,
+181:                 cu_num_logits,
+182:                 logprob_token_ids_state=self.logprob_token_ids_state,
+183:                 expanded_idx_mapping=input_batch.expanded_idx_mapping,
+184:                 max_per_req_token_ids=max_per_req_token_ids,
+185:                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+186:             )
+187:         else:
+188:             logprobs_tensors = None
+189: 
+190:         # 1 sampled token per request, except chunked-prefill requests
+191:         # (seq_len < prefill_len) which aren't done prefilling and produce no
+192:         # output token. num_rejected is always 0 here (one logit per request).
+193:         num_sampled, num_rejected = get_num_sampled_and_rejected(
+194:             input_batch.seq_lens.new_ones(input_batch.num_reqs),
+195:             input_batch.seq_lens,
+196:             input_batch.cu_num_logits,
+197:             input_batch.idx_mapping,
+198:             self.req_states.prefill_len.gpu,
+199:         )
+200: 
+201:         sampling_mask_tensors = None
+202:         if self.return_sampling_mask:
+203:             # Size by the validated top_k batch max; wider supports use the bitmask.
+204:             max_num_kept = int(np.max(self.sampling_states.top_k.np[idx_mapping_np]))
+205:             sampling_mask_tensors = SamplingMaskTensors.from_logits(
+206:                 processed_logits,
+207:                 input_batch.cu_num_logits,
+208:                 num_sampled,
+209:                 max_num_kept,
+210:             )
+211: 
+212:         # These are GPU tensors.
+213:         sampler_output = SamplerOutput(
+214:             # The sampled tokens are expanded to 2D tensor with shape
+215:             # [num_requests, 1], where each row represents one generated
+216:             # token per request.
+217:             sampled_token_ids=sampled.view(-1, 1),
+218:             logprobs_tensors=logprobs_tensors,
+219:             num_nans=num_nans,
+220:             num_sampled=num_sampled,
+221:             num_rejected=num_rejected,
+222:             sampling_mask_tensors=sampling_mask_tensors,
+223:         )
+224:         return sampler_output
+225: 
+v1/worker/gpu/model_runner.py:71: from vllm.utils.mem_utils import DeviceMemoryProfiler, format_gib
+v1/worker/gpu/model_runner.py:385:     def load_model(
+v1/worker/gpu/model_runner.py:397:         with DeviceMemoryProfiler() as m:
+v1/worker/gpu/model_runner.py:421:                     self.speculator.load_model(self.model)
+v1/worker/gpu/model_runner.py:995:         logits = self.model.compute_logits(hidden_states)
+v1/worker/gpu/model_runner.py:1656:             logits = self.model.compute_logits(sample_hidden_states)
+v1/worker/gpu/sample/states.py:9: from vllm.v1.worker.gpu.sample.gumbel import apply_temperature
+v1/worker/gpu/sample/states.py:22:         self.temperature = UvaBackedTensor(max_num_reqs, dtype=torch.float32)
+v1/worker/gpu/sample/states.py:42:         temperature = sampling_params.temperature
+v1/worker/gpu/sample/states.py:47:         self.temperature.np[req_idx] = temperature
+v1/worker/gpu/sample/states.py:67:         return temperature != 0.0 and (
+v1/worker/gpu/sample/states.py:68:             temperature != 1.0
+v1/worker/gpu/sample/states.py:75:         self.temperature.copy_to_uva()
+v1/worker/gpu/sample/states.py:81:     def apply_temperature(
+v1/worker/gpu/sample/states.py:87:         temp_np = self.temperature.np[idx_mapping_np]
+v1/worker/gpu/sample/states.py:89:             # No request requires temperature. Skip the kernel launch.
+v1/worker/gpu/sample/states.py:92:         apply_temperature(logits, expanded_idx_mapping, self.temperature.gpu)
+v1/worker/gpu/sample/states.py:139:         return bool(np.any(self.temperature.np[idx_mapping_np] == 0.0))
+v1/worker/gpu/sample/states.py:144:     def max_num_logprobs(self, idx_mapping_np: np.ndarray) -> int:
+==== model_executor/models/gemma4.py:1440-1503
+1440:         self.config = config
+1441:         self.quant_config = quant_config
+1442:         self.model = Gemma4Model(
+1443:             vllm_config=vllm_config,
+1444:             prefix=maybe_prefix(prefix, "model"),
+1445:         )
+1446: 
+1447:         self.lm_head = ParallelLMHead(
+1448:             config.vocab_size,
+1449:             config.hidden_size,
+1450:             quant_config=quant_config,
+1451:             prefix=maybe_prefix(prefix, "lm_head"),
+1452:         )
+1453:         if config.tie_word_embeddings:
+1454:             self.lm_head = self.lm_head.tie_weights(self.model.embed_tokens)
+1455: 
+1456:         self.logits_processor = LogitsProcessor(
+1457:             config.vocab_size,
+1458:             soft_cap=getattr(config, "final_logit_softcapping", None),
+1459:         )
+1460:         self.make_empty_intermediate_tensors = (
+1461:             self.model.make_empty_intermediate_tensors
+1462:         )
+1463: 
+1464:         # --- MixtureOfExperts protocol ---
+1465:         self.moe_layers: list[nn.Module] = [
+1466:             layer.experts
+1467:             for layer in self.model.layers
+1468:             if not isinstance(layer, PPMissingLayer) and layer.experts is not None
+1469:         ]
+1470:         self.num_moe_layers = len(self.moe_layers)
+1471: 
+1472:         num_experts = config.num_experts if self.num_moe_layers else 0
+1473:         self.num_logical_experts = num_experts
+1474:         self.num_physical_experts = num_experts
+1475:         self.num_local_physical_experts = num_experts
+1476:         self.num_routed_experts = num_experts
+1477: 
+1478:         self.num_expert_groups = 1
+1479:         self.num_shared_experts = 0
+1480:         self.num_redundant_experts = 0
+1481: 
+1482:     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
+1483:         return self.model.embed_input_ids(input_ids)
+1484: 
+1485:     def forward(
+1486:         self,
+1487:         input_ids: torch.Tensor,
+1488:         positions: torch.Tensor,
+1489:         intermediate_tensors: IntermediateTensors | None = None,
+1490:         inputs_embeds: torch.Tensor | None = None,
+1491:         **kwargs,
+1492:     ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
+1493:         hidden_states = self.model(
+1494:             input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+1495:         )
+1496:         return hidden_states
+1497: 
+1498:     def compute_logits(
+1499:         self,
+1500:         hidden_states: torch.Tensor,
+1501:     ) -> torch.Tensor | None:
+1502:         return self.logits_processor(self.lm_head, hidden_states)
+1503: 
+model_executor/models/gemma4_mm.py:2183:     def compute_logits(
+model_executor/models/gemma4_mm.py:2187:         logits = self.language_model.compute_logits(hidden_states)
+==== v1/worker/gpu/sample/gumbel.py:1-60
+1: # SPDX-License-Identifier: Apache-2.0
+2: # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+3: import torch
+4: 
+5: from vllm.triton_utils import tl, triton
+6: 
+7: # Smallest positive value produced by Triton's fp32 `tl.rand`. Used by the
+8: # retained Philox helper for rejection sampling.
+9: #
+10: # Triton requires globals accessed from `@triton.jit` functions to be wrapped
+11: # in `tl.constexpr(...)`.
+12: _TL_RAND_MIN = tl.constexpr(4.6566127342e-10)
+13: 
+14: # Offset salt keeping the draft's Gumbel noise disjoint from the target's.
+15: # Verification is a probability-ratio test, not a Gumbel coupling, so a proposal
+16: # and the residual it is resampled from must not share a noise vector.
+17: # Positions are int64 and never approach 2**30, so the streams cannot collide.
+18: _DRAFT_NOISE_SALT = tl.constexpr(1 << 30)
+19: 
+20: 
+21: @triton.jit
+22: def _temperature_kernel(
+23:     logits_ptr,
+24:     logits_stride,
+25:     expanded_idx_mapping_ptr,
+26:     temperature_ptr,
+27:     vocab_size,
+28:     BLOCK_SIZE: tl.constexpr,
+29: ):
+30:     token_idx = tl.program_id(0).to(tl.int64)
+31:     req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx)
+32:     temperature = tl.load(temperature_ptr + req_state_idx).to(tl.float32)
+33:     if temperature == 0.0 or temperature == 1.0:
+34:         # Early return to avoid loading logits.
+35:         return
+36: 
+37:     block_idx = tl.program_id(1)
+38:     block = block_idx * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+39:     mask = block < vocab_size
+40: 
+41:     logits = tl.load(logits_ptr + token_idx * logits_stride + block, mask=mask)
+42:     logits = logits.to(tl.float32)
+43:     logits = logits / temperature
+44:     tl.store(logits_ptr + token_idx * logits_stride + block, logits, mask=mask)
+45: 
+46: 
+47: def apply_temperature(
+48:     logits: torch.Tensor,
+49:     expanded_idx_mapping: torch.Tensor,
+50:     temperature: torch.Tensor,
+51: ) -> None:
+52:     num_tokens, vocab_size = logits.shape
+53:     BLOCK_SIZE = 8192
+54:     num_blocks = triton.cdiv(vocab_size, BLOCK_SIZE)
+55:     _temperature_kernel[(num_tokens, num_blocks)](
+56:         logits,
+57:         logits.stride(0),
+58:         expanded_idx_mapping,
+59:         temperature,
+60:         vocab_size,
