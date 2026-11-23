@@ -27,6 +27,7 @@ def main() -> None:
     steps = sorted((e for e in ev if e.get("cat") == "user_annotation"
                     and str(e.get("name", "")).startswith("execute_context_")), key=lambda e: e["ts"])
     starts = [s["ts"] for s in steps]
+    rt = sorted((e for e in ev if e.get("cat") == "cuda_runtime" and "aunch" not in e["name"]), key=lambda e: e["ts"])
     py = [e for e in ev if e.get("cat") in ("python_function", "cuda_runtime", "user_annotation") and e["dur"] > 30]
     launch_ts = {}
     for e in ev:
@@ -76,6 +77,10 @@ def main() -> None:
                 if g > 0.5 and shown >= 2:  # CPU frames overlapping the gap (python stacks), longest first
                     ov = [(min(e["ts"] + e["dur"], b["ts"]) - max(e["ts"], end), e["dur"], e["name"]) for e in py
                           if e["ts"] < b["ts"] and e["ts"] + e["dur"] > end and e["dur"] < 6000]
+                    lb = launch_ts.get(b.get("args", {}).get("correlation"))
+                    print(f"        next kernel launched at {(lb - end) / 1000 if lb else float('nan'):+.2f} ms vs gap "
+                          f"start; runtime calls in gap: "
+                          f"{[(r['name'][:28], round((r['ts'] - end) / 1000, 2)) for r in rt if end - 300 <= r['ts'] < b['ts']][:12]}")
                     for o, du, nm in sorted(ov, reverse=True)[:30]:
                         print(f"        {o / 1000:6.2f} of {du / 1000:7.2f} ms  {nm[:120]}")
         print(f"   gaps > 0.15 ms total {tot:.2f} ms")
