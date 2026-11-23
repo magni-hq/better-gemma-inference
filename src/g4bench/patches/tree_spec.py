@@ -1956,6 +1956,11 @@ class TreeRuntime:
             names.append(name)
             caches.append(kv)
             tables.append(md.block_table)
+            shadow = getattr(layer, "_g4_dkv_shadow", None)  # draft_kv_fp8: keep the draft's FP8 copy in step
+            if shadow is not None:
+                names.append(name + "#g4_dkv")
+                caches.append(shadow)
+                tables.append(md.block_table)
         uniq, group, probes = {}, [], []
         for n, t in zip(names, tables):
             k = (t.data_ptr(), t.stride(0))

@@ -41,6 +41,7 @@ ENV_ALLOWLIST = (
     "G4_FUSED_MLP", "G4_FUSED_MLP_MIN_M", "G4_FUSED_MLP_TILE", "G4_FUSED_MLP_ROUND",  # fused_mlp (D-136)
     "G4_FUSED_MLP_SMALL",  # fused_mlp verify-size band
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
+    "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS",  # draft_kv_fp8: draft attention on an FP8 shadow of the shared KV
 )
 
 NVSMI_FIELDS = (
