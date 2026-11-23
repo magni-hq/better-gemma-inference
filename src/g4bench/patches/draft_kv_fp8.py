@@ -16,8 +16,8 @@ What it does (``setup(runner)``, called once from ``initialize_kv_cache`` right 
 before any CUDA graph is captured):
   * for each target layer that draft layers share (``kv_sharing_target_layer_name``), of the kinds selected by
     ``G4_DRAFT_KV_FP8`` (``1``/``sliding``: the sliding layer; ``full``; ``all``: both; the FP8 unified-attention
-    variant for the head_dim-512 full layer needs 115 KB shared memory on sm_120, over the 99 KB limit, so ``full``
-    fails at the first draft step until a smaller tile is forced), allocates an FP8 e4m3 tensor with
+    2D variant for the head_dim-512 full layer needs 115 KB shared memory on sm_120, over the 99 KB limit, so the full
+    layer reads FP8 only on 3D split-K calls, which is every chain draft pass up to the full group's threshold), allocates an FP8 e4m3 tensor with
     the same shape and dimension order as that layer's KV view (dense), only if the free device memory covers it
     plus 1.5 GiB (else it logs and leaves everything upstream);
   * mirrors every KV write of those target layers: the target impl's ``do_kv_cache_update`` (instance attribute)
@@ -27,7 +27,7 @@ before any CUDA graph is captured):
     the per-tensor FP8 dequant mode (``KVQuantMode.FP8_PER_TENSOR``, k/v descale = the layer's 1.0 scales), when the
     draft batch has at least ``G4_DRAFT_KV_FP8_MIN_REQS`` (default 5) requests and at most 8 query tokens per request,
     i.e. chain draft passes; tree steps (<= 4 requests) and long draft prefills (prefill_attn_g4 reads BF16 only)
-    keep the BF16 cache;
+    keep the BF16 cache; the full layer additionally only when the call takes the 3D split-K path (``split_k_3d``);
   * the tree runtime's KV compaction (tree_spec ``_compactor``) also moves the shadow (``_g4_dkv_shadow``), so the
     copy stays equal to FP8(target KV) slot by slot.
 Lossless for the served output: the target never reads the shadow; its KV, weights and attention stay BF16. Only
@@ -130,6 +130,16 @@ def dense_like(t, dtype):
     return base.permute(inv)
 
 
+def split_k_3d(md, num_seqs: int, max_q: int, num_tokens: int) -> bool:
+    """True when unified_attention will take its 3D (split-K) path for this full-attention call (BLOCK_Q 1 at
+    16 query heads per KV head): the FP8 2D variant at head_dim 512 needs 115 KB shared memory on sm_120 (> 99 KB),
+    the 3D one compiles (kernels/draft_attn_l2_bench.py --compile-check), so full layers read FP8 only then."""
+    thr = getattr(md, "seq_threshold_3D", None)
+    sm = getattr(md, "softmax_segm_max", None)
+    return (thr is not None and sm is not None and num_seqs * max_q <= thr and sm.shape[0] >= num_tokens
+            and getattr(md, "num_par_softmax_segments", None) is not None)
+
+
 def _is_sliding(impl) -> bool:
     sw = getattr(impl, "sliding_window", None)
     return isinstance(sw, tuple) and len(sw) == 2 and sw[0] >= 0
@@ -204,10 +214,11 @@ def setup(runner) -> None:
             orig_fwd = dimpl.__dict__.setdefault("_g4_dkv_orig_fwd", dimpl.forward)
 
             def fwd(layer, query, key, value, kv_cache, attn_metadata, *a, _o=orig_fwd, _s=sh, _i=dimpl,
-                    _m=base_mode, **kw):
+                    _m=base_mode, _full=(kind == "full"), **kw):
                 sl = getattr(attn_metadata, "seq_lens", None)
                 mq = getattr(attn_metadata, "max_query_len", None)
-                if sl is not None and sl.shape[0] >= min_reqs and mq is not None and mq <= 8:
+                if (sl is not None and sl.shape[0] >= min_reqs and mq is not None and mq <= 8
+                        and (not _full or split_k_3d(attn_metadata, sl.shape[0], mq, query.shape[0]))):
                     _i._kv_quant_mode = KVQuantMode.FP8_PER_TENSOR
                     try:
                         return _o(layer, query, key, value, _s, attn_metadata, *a, **kw)

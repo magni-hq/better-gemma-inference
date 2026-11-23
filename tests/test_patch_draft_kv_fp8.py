@@ -141,19 +141,30 @@ def test_setup_wires_mirror_and_draft_read(monkeypatch):
     big = types.SimpleNamespace(seq_lens=torch.zeros(8), max_query_len=1)
     small = types.SimpleNamespace(seq_lens=torch.zeros(4), max_query_len=1)
     long_q = types.SimpleNamespace(seq_lens=torch.zeros(8), max_query_len=64)
-    d0.impl.forward(d0, "q", None, None, t46.kv_cache, big, output="o")
-    d0.impl.forward(d0, "q", None, None, t46.kv_cache, small, output="o")
+    q8 = torch.zeros(8)
+    d0.impl.forward(d0, q8, None, None, t46.kv_cache, big, output="o")
+    d0.impl.forward(d0, q8, None, None, t46.kv_cache, small, output="o")
     assert fwd_calls[0][0] is sh and fwd_calls[0][1] == KVQuantMode.FP8_PER_TENSOR
     assert fwd_calls[1][0] is t46.kv_cache and fwd_calls[1][1] == KVQuantMode.NONE
     assert d0.impl._kv_quant_mode == KVQuantMode.NONE
-    d0.impl.forward(d0, "q", None, None, t46.kv_cache, long_q, output="o")
+    d0.impl.forward(d0, q8, None, None, t46.kv_cache, long_q, output="o")
     assert fwd_calls.pop()[0] is t46.kv_cache
-    ctx["d.3"].impl.forward(ctx["d.3"], "q", None, None, ctx["t.47"].kv_cache, big)
+    ctx["d.3"].impl.forward(ctx["d.3"], torch.zeros(8), None, None, ctx["t.47"].kv_cache, big)
     assert fwd_calls[2][0] is ctx["t.47"].kv_cache
     # a second setup (MRv2 re-initialises the KV cache) wraps the upstream methods again, not the wrappers
     P.setup(runner)
     sh2 = ctx["t.46"]._g4_dkv_shadow
     t46.impl.do_kv_cache_update(t46, "k", "v", t46.kv_cache, "slots")
     assert len(upd_calls) == 2 and len(rc_calls) == 2 and rc_calls[1][2] is not rc_calls[0][2]
-    d0.impl.forward(d0, "q", None, None, t46.kv_cache, big, output="o")
+    d0.impl.forward(d0, q8, None, None, t46.kv_cache, big, output="o")
     assert fwd_calls[3][0] is sh2 and len(fwd_calls) == 4
+
+
+def test_full_layer_reads_fp8_only_on_split_k():
+    torch = pytest.importorskip("torch")
+    md = types.SimpleNamespace(seq_threshold_3D=192, softmax_segm_max=torch.zeros(256, 16, 16),
+                               num_par_softmax_segments=16)
+    assert P.split_k_3d(md, 64, 1, 64) and P.split_k_3d(md, 16, 8, 128)
+    assert not P.split_k_3d(md, 64, 4, 256)  # 256 rows > threshold 192: 2D
+    assert not P.split_k_3d(md, 16, 1, 300)  # scratch rows < query tokens: 2D
+    assert not P.split_k_3d(types.SimpleNamespace(seq_threshold_3D=None), 8, 1, 8)
