@@ -138,6 +138,7 @@ def main(argv=None) -> int:
     ap.add_argument("--seq", type=int, default=1536)
     ap.add_argument("--layer-mb", type=float, default=0.0, help="weight MB per draft layer (0: 66 BF16 above 32 rows, 33 FP8 at <= 32)")
     ap.add_argument("--head-mb", type=float, default=132.0)
+    ap.add_argument("--compile-check", action="store_true")
     a = ap.parse_args(argv)
     dev = torch.device("cuda")
     from vllm.v1.attention.ops import triton_unified_attention as tua
@@ -150,6 +151,35 @@ def main(argv=None) -> int:
                       "l2_mb": torch.cuda.get_device_properties(0).L2_cache_size / 2**20,
                       "kv_modes": list(tua.KVQuantMode.__members__)}), flush=True)
     fp8_mode = tua.KVQuantMode.FP8_PER_TENSOR
+    if a.compile_check:
+        # FP8-KV unified attention variants the draft can hit in serving: sliding 2D / 3D (5-8 requests), full 3D
+        for kvh, d, B, win, three, ql in ((8, 256, 8, 1024, True, 1), (8, 256, 16, 1024, False, 1),
+                                          (1, 512, 8, 0, True, 1), (1, 512, 64, 0, True, 1), (1, 512, 64, 0, False, 1),
+                                          (8, 256, 16, 1024, False, 4), (1, 512, 16, 0, False, 4)):
+            L = Layer(B, a.seq, kvh, d, 16, dev, True)
+            q = torch.randn(B * ql, 16, d, device=dev).to(torch.bfloat16)
+            o = torch.empty_like(q)
+            cu = torch.arange(B + 1, dtype=torch.int32, device=dev) * ql
+            sl = torch.full((B,), a.seq, dtype=torch.int32, device=dev)
+            kd = torch.ones(1, dtype=torch.float32, device=dev).expand(B, kvh)
+            kw = {}
+            if three:
+                dp = triton.next_power_of_2(d)
+                kw = dict(seq_threshold_3D=1 << 30, num_par_softmax_segments=16,
+                          softmax_segm_output=torch.empty((B * ql, 16, 16, dp), dtype=torch.float32, device=dev),
+                          softmax_segm_max=torch.empty((B * ql, 16, 16), dtype=torch.float32, device=dev),
+                          softmax_segm_expsum=torch.empty((B * ql, 16, 16), dtype=torch.float32, device=dev))
+            try:
+                tua.unified_attention(q=q, k=L.k, v=L.v, out=o, cu_seqlens_q=cu, max_seqlen_q=ql, seqused_k=sl,
+                                      max_seqlen_k=a.seq, softmax_scale=1.0, causal=True,
+                                      window_size=(win - 1, 0) if win else (-1, -1), block_table=L.bt, softcap=0,
+                                      q_descale=None, k_descale=kd, v_descale=kd, kv_quant_mode=fp8_mode, **kw)
+                torch.cuda.synchronize()
+                res = "ok"
+            except Exception as e:  # noqa: BLE001
+                res = repr(e)[:160]
+            print(json.dumps({"compile_check": {"head_dim": d, "B": B, "3d": three, "q_len": ql, "result": res}}), flush=True)
+        return 0
     rows = []
     for B, P in zip(map(int, a.batches.split(",")), map(int, a.passes.split(","))):
         torch.manual_seed(0)
