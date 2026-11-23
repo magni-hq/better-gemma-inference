@@ -1,0 +1,311 @@
+==== model_executor/layers/logits_processor.py:98-200
+98:     def forward(
+99:         self,
+100:         lm_head: VocabParallelEmbedding,
+101:         hidden_states: torch.Tensor,
+102:         embedding_bias: torch.Tensor | None = None,
+103:         skip_gather: bool = False,
+104:     ) -> torch.Tensor | None:
+105:         if self.logits_as_input:
+106:             logits = hidden_states
+107:         else:
+108:             # Get the logits for the next tokens.
+109:             logits = self._get_logits(
+110:                 hidden_states, lm_head, embedding_bias, skip_gather
+111:             )
+112:         if logits is not None:
+113:             if self.soft_cap is not None:
+114:                 logits = logits / self.soft_cap
+115:                 logits = torch.tanh(logits)
+116:                 logits = logits * self.soft_cap
+117: 
+118:             if self.scale != 1.0:
+119:                 logits *= self.scale
+120:         return logits
+121: 
+122:     def _gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
+123:         """gather/all-gather the logits tensor across model parallel group."""
+124:         if self.use_all_gather:
+125:             # Gather is not supported for some devices such as TPUs.
+126:             # Use all-gather instead.
+127:             # NOTE(woosuk): Here, the outputs of every device should not be None
+128:             # because XLA requires strict SPMD among all devices. Every device
+129:             # should execute the same operations after gathering the logits.
+130:             logits = tensor_model_parallel_all_gather(logits)
+131:         else:
+132:             # None may be returned for rank > 0
+133:             logits = tensor_model_parallel_gather(logits)
+134:         return logits
+135: 
+136:     def _apply_head(
+137:         self,
+138:         lm_head: VocabParallelEmbedding,
+139:         hidden_states: torch.Tensor,
+140:         embedding_bias: torch.Tensor | None,
+141:     ) -> torch.Tensor:
+142:         """Project hidden states through the lm_head, honoring head_dtype."""
+143:         if self.head_dtype is None or self.head_dtype == hidden_states.dtype:
+144:             return lm_head.quant_method.apply(
+145:                 lm_head, hidden_states, bias=embedding_bias
+146:             )
+147: 
+148:         # A quant config that excludes lm_head hands out UnquantizedLinearMethod
+149:         # rather than UnquantizedEmbeddingMethod, so accept both: either way the
+150:         # weight is plain and `lm_head.weight` can be cast directly.
+151:         if not isinstance(
+152:             lm_head.quant_method, (UnquantizedEmbeddingMethod, UnquantizedLinearMethod)
+153:         ):
+154:             raise ValueError(
+155:                 "A head_dtype different from the model dtype is only "
+156:                 "supported for an unquantized lm_head."
+157:             )
+158:         if (
+159:             self.head_dtype == torch.float32
+160:             and (current_platform.is_cuda() or current_platform.is_rocm())
+161:             and hidden_states.is_cuda
+162:         ):
+163:             # Accumulate the projection directly into fp32. This avoids
+164:             # materializing an fp32 copy of the lm_head weight on every step,
+165:             # unlike casting both operands. `torch.mm(out_dtype=...)` only
+166:             # supports fp32 output for fp16/bf16 inputs, and is only
+167:             # implemented for CUDA and ROCm (the latter via the non-Lt GEMM
+168:             # path); other platforms fall back to the cast path below.
+169:             flat = hidden_states.reshape(-1, hidden_states.shape[-1])
+170:             logits = torch.mm(flat, lm_head.weight.t(), out_dtype=self.head_dtype)
+171:             if embedding_bias is not None:
+172:                 logits = logits + embedding_bias.to(self.head_dtype)
+173:             return logits.reshape(*hidden_states.shape[:-1], -1)
+174:         return F.linear(
+175:             hidden_states.to(self.head_dtype),
+176:             lm_head.weight.to(self.head_dtype),
+177:             embedding_bias.to(self.head_dtype) if embedding_bias is not None else None,
+178:         )
+179: 
+180:     def _get_logits(
+181:         self,
+182:         hidden_states: torch.Tensor,
+183:         lm_head: VocabParallelEmbedding,
+184:         embedding_bias: torch.Tensor | None,
+185:         skip_gather: bool = False,
+186:     ) -> torch.Tensor | None:
+187:         # Get the logits for the next tokens.
+188:         logits = self._apply_head(lm_head, hidden_states, embedding_bias)
+189:         if skip_gather:
+190:             return logits
+191: 
+192:         # Gather logits for TP
+193:         if lm_head.tp_size > 1:
+194:             logits = self._gather_logits(logits)
+195: 
+196:         # Remove paddings in vocab (if any).
+197:         if logits is not None:
+198:             logits = logits[..., : self.org_vocab_size]
+199:         return logits
+200: 
+==== v1/worker/gpu/model_runner.py:1633-1730
+1633:     def sample(
+1634:         self,
+1635:         hidden_states: torch.Tensor,
+1636:         input_batch: InputBatch,
+1637:         grammar_output: GrammarOutput | None,
+1638:     ) -> tuple[SamplerOutput, torch.Tensor, torch.Tensor]:
+1639:         shard_metadata = None
+1640:         global_input_batch = input_batch
+1641:         if self.batch_sharder is not None:
+1642:             # Shard the inputs along the batch dimension to sample in parallel
+1643:             # across TP ranks.
+1644:             input_batch, sorted_logits_indices, grammar_output, shard_metadata = (
+1645:                 self.batch_sharder.shard_sampler_inputs(input_batch, grammar_output)
+1646:             )
+1647:             # The hidden states must be gathered in rank-owner-sorted order
+1648:             # before computing the partial-vocab logits, so that the all-to-all
+1649:             # produces full-vocab logits for just the locally-owned requests.
+1650:             sample_hidden_states = hidden_states[sorted_logits_indices]
+1651:             local_logits = self.model.compute_logits_local(sample_hidden_states)
+1652:             logits = all_to_all_logits(local_logits, shard_metadata)
+1653:             logits = logits[:, : self.vocab_size]
+1654:         else:
+1655:             sample_hidden_states = hidden_states[input_batch.logits_indices]
+1656:             logits = self.model.compute_logits(sample_hidden_states)
+1657: 
+1658:         invalid_drafts = None
+1659:         # A diffusion prefill has no logit rows even when a bitmask row
+1660:         # arrived for it.
+1661:         if grammar_output is not None and logits.shape[0] > 0:
+1662:             # Apply grammar bitmask to the logits in-place.
+1663:             assert self.structured_outputs_worker is not None
+1664:             self.structured_outputs_worker.apply_grammar_bitmask(
+1665:                 logits,
+1666:                 input_batch,
+1667:                 grammar_output.structured_output_request_ids,
+1668:                 grammar_output.grammar_bitmask,
+1669:             )
+1670:             invalid_drafts = grammar_invalid_drafts(
+1671:                 input_batch,
+1672:                 grammar_output.structured_output_request_ids,
+1673:                 grammar_output.num_acceptable_drafts,
+1674:             )
+1675: 
+1676:         sampler_output: SamplerOutput | None
+1677:         if input_batch.num_reqs == 0:
+1678:             # This rank owns no requests this step. It contributes an
+1679:             # all-padding block to the gather below.
+1680:             sampler_output = None
+1681:         elif input_batch.num_draft_tokens == 0 or self.rejection_sampler is None:
+1682:             assert self.sampler is not None
+1683:             sampler_output = self.sampler(logits, input_batch)
+1684:         else:
+1685:             # Rejection sampling for spec decoding.
+1686:             assert self.rejection_sampler is not None
+1687:             assert self.speculator is not None
+1688:             sampler_output = self.rejection_sampler(
+1689:                 logits,
+1690:                 input_batch,
+1691:                 # Draft logits are needed for probabilistic rejection sampling.
+1692:                 self.speculator.draft_logits,
+1693:                 invalid_drafts,
+1694:             )
+1695: 
+1696:         if shard_metadata is not None:
+1697:             # Gather the sharded sampler outputs from the TP ranks into a single
+1698:             # sampler output.
+1699:             assert self.sampler is not None
+1700:             sampler_output = gather_sampler_output(
+1701:                 sampler_output,
+1702:                 shard_metadata,
+1703:                 device=self.device,
+1704:                 global_batch=global_input_batch,
+1705:                 local_batch=input_batch,
+1706:                 gather_num_nans=self.sampler.compute_nans,
+1707:                 logprobs_dims=self.sampler.get_logprobs_dims(
+1708:                     global_input_batch.idx_mapping_np,
+1709:                     # Rejection sampler does not return logprob token ids.
+1710:                     include_token_ids=(
+1711:                         global_input_batch.num_draft_tokens == 0
+1712:                         or self.rejection_sampler is None
+1713:                     ),
+1714:                 ),
+1715:             )
+1716: 
+1717:         assert sampler_output is not None
+1718:         return sampler_output, sampler_output.num_sampled, sampler_output.num_rejected
+1719: 
+1720:     def postprocess_sampled(
+1721:         self,
+1722:         idx_mapping: torch.Tensor,  # May include -1 for masked entries
+1723:         sampled_tokens: torch.Tensor,
+1724:         num_sampled: torch.Tensor,
+1725:         num_rejected: torch.Tensor,
+1726:         query_start_loc: torch.Tensor | None = None,
+1727:         # Drafts received from the last PP rank (non-last ranks only).
+1728:         draft_tokens: torch.Tensor | None = None,
+1729:     ) -> None:
+1730:         # Update the number of computed tokens.
+==== v1/worker/gpu/spec_decode/rejection_sampler.py:250-300
+250:     def _verify(
+251:         self,
+252:         logits: torch.Tensor,
+253:         draft_logits: torch.Tensor | None,
+254:         draft_sampled: torch.Tensor,
+255:         pos: torch.Tensor,
+256:         cu_num_logits: torch.Tensor,
+257:         idx_mapping: torch.Tensor,
+258:         idx_mapping_np: np.ndarray,
+259:         expanded_idx_mapping: torch.Tensor,
+260:         expanded_local_pos: torch.Tensor,
+261:         seq_lens_upper_bound_np: np.ndarray,
+262:         verify_draft_sampled: torch.Tensor,
+263:     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+264:         processed_logits = self.sampler.apply_sampling_params(
+265:             logits,
+266:             expanded_idx_mapping,
+267:             idx_mapping,
+268:             idx_mapping_np,
+269:             pos,
+270:             draft_sampled,
+271:             expanded_local_pos,
+272:             seq_lens_upper_bound_np,
+273:         )
+274:         sampled, num_sampled = rejection_sample(
+275:             processed_logits,
+276:             draft_logits,
+277:             verify_draft_sampled,
+278:             cu_num_logits,
+279:             pos,
+280:             idx_mapping,
+281:             expanded_idx_mapping,
+282:             expanded_local_pos,
+283:             self.sampler.sampling_states.temperature.gpu,
+284:             self.sampler.sampling_states.seeds.gpu,
+285:             self.num_speculative_steps,
+286:             self.synthetic_conditional_rates,
+287:             use_fp64=self.sampler.use_fp64_gumbel,
+288:             use_block_verification=self.use_block_verification,
+289:             fly_window_size=self.fly_window_size,
+290:             fly_entropy_threshold=self.fly_entropy_threshold,
+291:             fly_entropy_top_k=self.fly_entropy_top_k,
+292:             **self._watermarking_kwargs(
+293:                 draft_sampled, expanded_idx_mapping, expanded_local_pos
+294:             ),
+295:         )
+296:         return processed_logits, sampled, num_sampled
+297: 
+298:     def _verify_in_chunks(
+299:         self,
+300:         logits: torch.Tensor,
+==== v1/worker/gpu/spec_decode/rejection_sampler.py:416-470
+416:     def __call__(
+417:         self,
+418:         logits: torch.Tensor,
+419:         input_batch: InputBatch,
+420:         draft_logits: torch.Tensor | None = None,
+421:         invalid_drafts: torch.Tensor | None = None,
+422:     ) -> SamplerOutput:
+423:         # NOTE(woosuk): We intentionally compute num_nans before sampling to make clear
+424:         # that num_nans is computed before applying penalties and temperature.
+425:         num_nans = get_num_nans(logits) if self.sampler.compute_nans else None
+426: 
+427:         draft_sampled, pos = gather_draft_sampled(
+428:             input_batch.input_ids,
+429:             input_batch.positions,
+430:             input_batch.logits_indices,
+431:             input_batch.expanded_idx_mapping,
+432:             input_batch.expanded_local_pos,
+433:             self.sampler.req_states.prefill_len.gpu,
+434:         )
+435: 
+436:         # Marking a draft invalid (`is_valid_draft = draft_sampled >= 0`) pins the
+437:         # accepted length before it reaches a permissive bitmask row. Only
+438:         # verification sees the copy: `apply_sampling_params` and watermarking
+439:         # keep the real draft ids.
+440:         verify_draft_sampled = draft_sampled
+441:         if invalid_drafts is not None:
+442:             verify_draft_sampled = draft_sampled.masked_fill(invalid_drafts, -1)
+443: 
+444:         max_num_logprobs = self.sampler.sampling_states.max_num_logprobs(
+445:             input_batch.idx_mapping_np
+446:         )
+447:         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+448:         (
+449:             sampled,
+450:             num_sampled,
+451:             logprobs_tensors,
+452:             sampling_mask_tensors,
+453:         ) = self._verify_in_chunks(
+454:             logits,
+455:             input_batch,
+456:             draft_logits,
+457:             draft_sampled,
+458:             pos,
+459:             chunk_logit_limit,
+460:             max_num_logprobs,
+461:             verify_draft_sampled,
+462:         )
+463: 
+464:         num_sampled, num_rejected = get_num_sampled_and_rejected(
+465:             num_sampled,
+466:             input_batch.seq_lens,
+467:             input_batch.cu_num_logits,
+468:             input_batch.idx_mapping,
+469:             self.sampler.req_states.prefill_len.gpu,
+470:         )

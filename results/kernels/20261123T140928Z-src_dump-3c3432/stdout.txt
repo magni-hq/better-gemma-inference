@@ -1,0 +1,150 @@
+v1/worker/gpu/model_runner.py:155: from vllm.v1.worker.gpu.sample.prompt_logprob import PromptLogprobsWorker
+v1/worker/gpu/model_runner.py:345:         self.prompt_logprobs_worker: PromptLogprobsWorker | None = None
+v1/worker/gpu/model_runner.py:445:             if hasattr(self.model, "compute_logits_local"):
+v1/worker/gpu/model_runner.py:459:                     "compute_logits_local",
+v1/worker/gpu/model_runner.py:487:                 "logprobs_mode": self.model_config.logprobs_mode,
+v1/worker/gpu/model_runner.py:523:             self.prompt_logprobs_worker = PromptLogprobsWorker(
+v1/worker/gpu/model_runner.py:526:                 logprobs_mode=self.model_config.logprobs_mode,
+v1/worker/gpu/model_runner.py:995:         logits = self.model.compute_logits(hidden_states)
+v1/worker/gpu/model_runner.py:1183:         if self.prompt_logprobs_worker is not None:
+v1/worker/gpu/model_runner.py:1184:             self.prompt_logprobs_worker.remove_request(req_id)
+v1/worker/gpu/model_runner.py:1259:                 assert self.prompt_logprobs_worker is not None
+v1/worker/gpu/model_runner.py:1260:                 self.prompt_logprobs_worker.add_request(
+v1/worker/gpu/model_runner.py:1417:             total_num_logits = num_reqs
+v1/worker/gpu/model_runner.py:1419:             cu_num_logits = torch.arange(
+v1/worker/gpu/model_runner.py:1432:             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+v1/worker/gpu/model_runner.py:1433:             num_logits = num_draft_tokens_per_req + num_bonus_tokens
+v1/worker/gpu/model_runner.py:1441:             cu_num_logits = async_tensor_h2d(cu_num_logits_np, device=self.device)
+v1/worker/gpu/model_runner.py:1478:             total_num_logits = num_reqs * num_bonus_tokens + total_num_draft_tokens
+v1/worker/gpu/model_runner.py:1633:     def sample(
+v1/worker/gpu/model_runner.py:1651:             local_logits = self.model.compute_logits_local(sample_hidden_states)
+v1/worker/gpu/model_runner.py:1652:             logits = all_to_all_logits(local_logits, shard_metadata)
+v1/worker/gpu/model_runner.py:1653:             logits = logits[:, : self.vocab_size]
+v1/worker/gpu/model_runner.py:1656:             logits = self.model.compute_logits(sample_hidden_states)
+v1/worker/gpu/model_runner.py:1688:             sampler_output = self.rejection_sampler(
+v1/worker/gpu/model_runner.py:1706:                 gather_num_nans=self.sampler.compute_nans,
+v1/worker/gpu/model_runner.py:1707:                 logprobs_dims=self.sampler.get_logprobs_dims(
+v1/worker/gpu/model_runner.py:1709:                     # Rejection sampler does not return logprob token ids.
+v1/worker/gpu/model_runner.py:2149:     def sample_tokens(
+v1/worker/gpu/model_runner.py:2213:         assert self.prompt_logprobs_worker is not None
+v1/worker/gpu/model_runner.py:2214:         prompt_logprobs_dict = self.prompt_logprobs_worker.compute_prompt_logprobs(
+v1/worker/gpu/model_runner.py:2215:             self.model.compute_logits,
+v1/worker/gpu/model_runner.py:2222:         prompt_token_id_logprobs_dict = (
+v1/worker/gpu/model_runner.py:2223:             self.prompt_logprobs_worker.compute_prompt_token_id_logprobs(
+v1/worker/gpu/model_runner.py:2224:                 self.model.compute_logits,
+v1/worker/gpu/model_runner.py:2238:             prompt_logprobs_dict=prompt_logprobs_dict,  # type: ignore[arg-type]
+v1/worker/gpu/model_runner.py:2239:             prompt_token_id_logprobs_dict=prompt_token_id_logprobs_dict,
+model_executor/layers/logits_processor.py:30: def _flashinfer_topk() -> Callable[..., tuple[torch.Tensor, torch.Tensor]] | None:
+model_executor/layers/logits_processor.py:49: def _topk(scores: torch.Tensor, k: int) -> tuple[torch.Tensor, torch.Tensor]:
+model_executor/layers/logits_processor.py:69:     def __init__(
+model_executor/layers/logits_processor.py:75:         soft_cap: float | None = None,
+model_executor/layers/logits_processor.py:89:         self.soft_cap = soft_cap
+model_executor/layers/logits_processor.py:98:     def forward(
+model_executor/layers/logits_processor.py:113:             if self.soft_cap is not None:
+model_executor/layers/logits_processor.py:114:                 logits = logits / self.soft_cap
+model_executor/layers/logits_processor.py:115:                 logits = torch.tanh(logits)
+model_executor/layers/logits_processor.py:116:                 logits = logits * self.soft_cap
+model_executor/layers/logits_processor.py:122:     def _gather_logits(self, logits: torch.Tensor) -> torch.Tensor:
+model_executor/layers/logits_processor.py:136:     def _apply_head(
+model_executor/layers/logits_processor.py:180:     def _get_logits(
+model_executor/layers/logits_processor.py:201:     def get_top_tokens(
+model_executor/layers/logits_processor.py:221:         if self.soft_cap is not None:
+model_executor/layers/logits_processor.py:222:             logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+model_executor/layers/logits_processor.py:243:             [local_max_vals.float(), global_indices.float()], dim=-1
+model_executor/layers/logits_processor.py:253:     def get_top_k_tokens(
+model_executor/layers/logits_processor.py:282:             if self.soft_cap is not None:
+model_executor/layers/logits_processor.py:283:                 logits = torch.tanh(logits / self.soft_cap) * self.soft_cap
+model_executor/layers/logits_processor.py:293:             log_partition = torch.logsumexp(logits.float(), dim=-1, keepdim=True)
+model_executor/layers/logits_processor.py:311:         values = values.float()
+model_executor/layers/logits_processor.py:316:         if self.soft_cap is not None:
+model_executor/layers/logits_processor.py:317:             values = torch.tanh(values / self.soft_cap) * self.soft_cap
+model_executor/layers/logits_processor.py:320:     def extra_repr(self) -> str:
+# models/gemma4.py -> ['model_executor/models/gemma4.py', 'parser/gemma4.py', 'v1/spec_decode/gemma4.py']
+models/gemma4.py:53: from vllm.model_executor.layers.logits_processor import LogitsProcessor
+models/gemma4.py:376:         attn_logits_soft_cap: float | None = None,
+models/gemma4.py:508:             logits_soft_cap=attn_logits_soft_cap,
+models/gemma4.py:591:             attn_logits_soft_cap=getattr(config, "attn_logit_softcapping", None),
+models/gemma4.py:1456:         self.logits_processor = LogitsProcessor(
+models/gemma4.py:1458:             soft_cap=getattr(config, "final_logit_softcapping", None),
+models/gemma4.py:1498:     def compute_logits(
+models/gemma4.py:1502:         return self.logits_processor(self.lm_head, hidden_states)
+v1/worker/gpu/spec_decode/rejection_sampler.py:30: # per vocab block on load and apply ops like temperature and gumbel, so folding
+v1/worker/gpu/spec_decode/rejection_sampler.py:37: def get_max_chunk_logits(vocab_size: int) -> int:
+v1/worker/gpu/spec_decode/rejection_sampler.py:42: def _iter_request_chunks(
+v1/worker/gpu/spec_decode/rejection_sampler.py:47:     num_reqs = cu_num_logits.size - 1
+v1/worker/gpu/spec_decode/rejection_sampler.py:58: def _flatten_sampled_kernel(
+v1/worker/gpu/spec_decode/rejection_sampler.py:78: def _gather_draft_sampled_kernel(
+v1/worker/gpu/spec_decode/rejection_sampler.py:115: def gather_draft_sampled(
+v1/worker/gpu/spec_decode/rejection_sampler.py:148:     def __init__(
+v1/worker/gpu/spec_decode/rejection_sampler.py:174:                 dtype=torch.float32,
+v1/worker/gpu/spec_decode/rejection_sampler.py:183:     def _get_logprobs_tensors(
+v1/worker/gpu/spec_decode/rejection_sampler.py:195:         num_reqs = cu_num_logits.shape[0] - 1
+v1/worker/gpu/spec_decode/rejection_sampler.py:196:         num_logits = logits.shape[0]
+v1/worker/gpu/spec_decode/rejection_sampler.py:214:                 cu_num_generated_tokens = cu_num_logits.clone()
+v1/worker/gpu/spec_decode/rejection_sampler.py:226:     def _watermarking_kwargs(
+v1/worker/gpu/spec_decode/rejection_sampler.py:250:     def _verify(
+v1/worker/gpu/spec_decode/rejection_sampler.py:287:             use_fp64=self.sampler.use_fp64_gumbel,
+v1/worker/gpu/spec_decode/rejection_sampler.py:298:     def _verify_in_chunks(
+v1/worker/gpu/spec_decode/rejection_sampler.py:320:         if logits.shape[0] <= max_chunk_logits:
+v1/worker/gpu/spec_decode/rejection_sampler.py:399:             expanded_logits = logits.shape[0] != input_batch.num_reqs
+v1/worker/gpu/spec_decode/rejection_sampler.py:416:     def __call__(
+v1/worker/gpu/spec_decode/rejection_sampler.py:447:         chunk_logit_limit = get_max_chunk_logits(logits.shape[1])
+v1/worker/gpu/sample/sampler.py:21: from vllm.v1.worker.gpu.metrics.logits import get_num_nans
+v1/worker/gpu/sample/sampler.py:25: from vllm.v1.worker.gpu.sample.logits_processor.interface import (
+v1/worker/gpu/sample/sampler.py:43:     def __init__(
+v1/worker/gpu/sample/sampler.py:55:         custom_logits_processors: Sequence[LogitsProcessor] = (),
+v1/worker/gpu/sample/sampler.py:71:         self.logits_processors: list[LogitsProcessor] = [
+v1/worker/gpu/sample/sampler.py:75:             *custom_logits_processors,
+v1/worker/gpu/sample/sampler.py:85:         self.needs_logits_processing = np.zeros(max_num_reqs, dtype=bool)
+v1/worker/gpu/sample/sampler.py:96:     def add_request(self, req_idx: int, sampling_params: SamplingParams) -> None:
+v1/worker/gpu/sample/sampler.py:101:         for processor in self.logits_processors:
+v1/worker/gpu/sample/sampler.py:103:         self.needs_logits_processing[req_idx] = needs_processing
+v1/worker/gpu/sample/sampler.py:109:     def apply_staged_writes(self) -> None:
+v1/worker/gpu/sample/sampler.py:111:         for processor in self.logits_processors:
+v1/worker/gpu/sample/sampler.py:118:     def get_logprobs_dims(
+v1/worker/gpu/sample/sampler.py:134:     def __call__(
+v1/worker/gpu/sample/sampler.py:136:         logits: torch.Tensor,
+v1/worker/gpu/sample/sampler.py:142:         cu_num_logits_np = input_batch.cu_num_logits_np
+v1/worker/gpu/sample/sampler.py:144:         pos = input_batch.positions[input_batch.logits_indices]
+v1/worker/gpu/sample/sampler.py:145:         input_ids = input_batch.input_ids[input_batch.logits_indices]
+v1/worker/gpu/sample/sampler.py:150:         num_nans = get_num_nans(logits) if self.compute_nans else None
+v1/worker/gpu/sample/sampler.py:154:         sampled, processed_logits = self.sample(
+v1/worker/gpu/sample/sampler.py:155:             logits,
+v1/worker/gpu/sample/sampler.py:174:                 logits = processed_logits
+v1/worker/gpu/sample/sampler.py:175:             expanded_logits = logits.shape[0] != idx_mapping_np.shape[0]
+v1/worker/gpu/sample/sampler.py:176:             cu_num_logits = cu_num_logits_np.tolist() if expanded_logits else None
+v1/worker/gpu/sample/sampler.py:178:                 logits,
+v1/worker/gpu/sample/sampler.py:181:                 cu_num_logits,
+v1/worker/gpu/sample/sampler.py:185:                 logits_mode=self.logprobs_mode in ("raw_logits", "processed_logits"),
+v1/worker/gpu/sample/sampler.py:196:             input_batch.cu_num_logits,
+v1/worker/gpu/sample/sampler.py:205:             sampling_mask_tensors = SamplingMaskTensors.from_logits(
+v1/worker/gpu/sample/sampler.py:206:                 processed_logits,
+v1/worker/gpu/sample/sampler.py:207:                 input_batch.cu_num_logits,
+v1/worker/gpu/sample/sampler.py:226:     def apply_sampling_params(
+v1/worker/gpu/sample/sampler.py:228:         logits: torch.Tensor,
+v1/worker/gpu/sample/sampler.py:238:         if not np.any(self.needs_logits_processing[idx_mapping_np]):
+v1/worker/gpu/sample/sampler.py:239:             return logits
+v1/worker/gpu/sample/sampler.py:241:         # Copy logits to a new FP32 tensor.
+v1/worker/gpu/sample/sampler.py:242:         logits = torch.empty_like(logits, dtype=torch.float32).copy_(logits)
+v1/worker/gpu/sample/sampler.py:254:         # Apply logits processors (native + any custom).
+v1/worker/gpu/sample/sampler.py:255:         for processor in self.logits_processors:
+v1/worker/gpu/sample/sampler.py:256:             logits = processor.apply(logits, ctx)
+v1/worker/gpu/sample/sampler.py:260:         self.thinking_budget_state.apply(logits, ctx)
+v1/worker/gpu/sample/sampler.py:264:             logits, expanded_idx_mapping, idx_mapping_np
+v1/worker/gpu/sample/sampler.py:268:         self.sampling_states.apply_min_p(logits, expanded_idx_mapping, idx_mapping_np)
+v1/worker/gpu/sample/sampler.py:271:             return logits
+v1/worker/gpu/sample/sampler.py:275:             logits, expanded_idx_mapping, idx_mapping_np
+v1/worker/gpu/sample/sampler.py:278:     def sample(
+v1/worker/gpu/sample/sampler.py:280:         logits: torch.Tensor,
+v1/worker/gpu/sample/sampler.py:290:         processed_logits = self.apply_sampling_params(
+v1/worker/gpu/sample/sampler.py:291:             logits,
+v1/worker/gpu/sample/sampler.py:302:             expanded_idx_mapping, idx_mapping_np, logits.shape[-1]
+v1/worker/gpu/sample/sampler.py:318:             processed_logits,
+v1/worker/gpu/sample/sampler.py:328:     def _sample_random(
+v1/worker/gpu/sample/sampler.py:330:         processed_logits: torch.Tensor,
+v1/worker/gpu/sample/sampler.py:341:                 sampled = flashinfer_sample(processed_logits, top_k, top_p).to(
+v1/worker/gpu/sample/sampler.py:345:                 sampled, _ = xpu_sample(processed_logits, top_k, top_p)
+v1/worker/gpu/sample/sampler.py:347:             processed_logits = apply_top_k_top_p(
+v1/worker/gpu/sample/sampler.py:348:                 processed_logits, top_k, top_p, has_topp_only_rows=has_topp_only_rows
+v1/worker/gpu/sample/sampler.py:351:                 processed_logits,
+v1/worker/gpu/sample/sampler.py:360:         return sampled, processed_logits
