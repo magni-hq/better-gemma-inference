@@ -1402,3 +1402,9 @@ only): 8K × 16 1.010 / 1.007, 8K × 64 1.006 / 1.005, 1K × 1 1.004 / 1.000, 8K
 noise or the extra KV writes). **Lead = `…-fmlp-sm-dkv8a`.** Head scan at 64–128 rows: no config beats the default (181 µs
 at M = 64). Draft linears at M = 64: cuBLAS BF16 258 µs vs W8A16 302, FP8×FP8 333 (578 with activation quantization).
 Torch-dependent patch tests now run in the vLLM image (`kernels/engine_tests.py`, 9 passed).
+
+**D-142 (2026-11-23) Prefill cap 1 without the hold: rejected.** `…-dkv8a-pc1` (`G4_PREFILL_CAP=1`, load <= 16) vs
+`…-dkv8a`, same GPU, ABBA, n = 2, near-ties only. B/A throughput: 1K × 4 0.998 / 0.997, 8K × 4 1.002 / 1.013, 1K × 16
+0.989 / 1.000. p90 TTFT ms (A → B): 1K × 4 116.9 → 151.8 and 156.1 → 156.8; 8K × 4 957 → 1040 and 1044 → 954; 1K × 16
+215 → 239 and 174 → 234. Mean TTFT is unchanged (118 ms at 1K × 4); admitting one prompt per step only reorders
+colliding prefills, and at 1K × 16 it costs p90. D-128's 88 ms came from the (rejected) admission hold, not the cap.
