@@ -1366,3 +1366,20 @@ article-normalized throughput vs Backboard: 1K × 1 1.02, 1K × 4 1.06, 1K × 16
 
 **D-137 (2026-11-23) Campaign limit raised to beat every point.** The owner asked to beat Backboard at every workload and
 approved a higher project limit for it; per-job limit unchanged. Changes stay generic (no closed-loop scheduling, D-134).
+
+**D-138 (2026-11-23) Host overhead is gone; what remains is kernel time (branch `perf/close-gaps`).** Unprofiled step timing
+(patch `step_timing`, two CUDA events per step, `…-fmlp-st-…-787c`): GPU idle before each step ≈ 0.01 ms at 1K × 16, 1K × 64
+and 8K × 16; decode-only steps take 34.5 ms (16 requests) and 49.9 ms (64) of GPU time. 1K × 16 decode step (profile
+`…-fcd7`, `kernels/trace_steps.py`): target linears 17.6 ms (weight-read floor 14.8), tva attention 4.9, draft ≈ 7.2 (its
+attention 3.3, near the KV-read floor), verify LM head ≈ 1.5. 1K × 1 TTFT: ≈ 5.5 ms outside the engine (frontend/IPC ≈ 3.8,
+client/HTTP ≈ 1.7), the rest the prefill step. `prefill_gemm_tune` at 128 < M <= 512 (`dgt`): 1K × 64 1.005 / 1.003, 1K × 16
+1.007 / 0.989; not adopted.
+
+**D-139 (2026-11-23) Verify-size GEMMs: fused_mlp small-M band adopted (`…-tva-fmlp-sm`).** CuTe sm_120 lab vs cuBLAS 13.10
+(`results/kernels/20261123T043219Z-verify_bench-7cd162`, CUDA graphs, cold weights): best variant per shape saves 4.8 / 8.3 /
+4.7 / 1.1 / 0.5 / 0 % of the linear time per forward at M = 80 / 128 / 176 / 256 / 320 / 400; only fused gate_up on a
+64 × 128 tile (1.09× at 176) and split-K o_proj (1.11× at 176) win at serving sizes, so no dense GEMM is served.
+`G4_FUSED_MLP_SMALL=72-192` runs the fused MLP with the 64 × 128 × 64 tile in that row band. Gate passes (near-ties only).
+Pairs vs `…-tva-fmlp`: 1K × 16 1.016 / 1.017, 8K × 16 1.009 / 1.009, 1K × 64 0.998 / 1.007 (320 rows, outside the band),
+1K × 1 1.002 / 1.000, 8K × 4 1.030 / 1.008. **Lead = `…-tva-fmlp-sm`.** Chained estimate vs Backboard: 1K × 16 ≈ 0.97,
+8K × 16 ≈ 0.95, 1K × 64 ≈ 0.94.
