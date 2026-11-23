@@ -1383,3 +1383,13 @@ client/HTTP ≈ 1.7), the rest the prefill step. `prefill_gemm_tune` at 128 < M 
 Pairs vs `…-tva-fmlp`: 1K × 16 1.016 / 1.017, 8K × 16 1.009 / 1.009, 1K × 64 0.998 / 1.007 (320 rows, outside the band),
 1K × 1 1.002 / 1.000, 8K × 4 1.030 / 1.008. **Lead = `…-tva-fmlp-sm`.** Chained estimate vs Backboard: 1K × 16 ≈ 0.97,
 8K × 16 ≈ 0.95, 1K × 64 ≈ 0.94.
+
+**D-140 (2026-11-23) FP8 copy of the draft's shared sliding KV (`draft_kv_fp8`): adopted (`…-fmlp-sm-dkv8`).** Draft pass
+breakdown (`kernels/trace_draft.py`): at 64 requests a step's 4 passes cost 7.16 ms, attention 4.84 of it, because all 3
+sliding draft layers read the target's last sliding layer (46): 3 × 512 MB per pass at the HBM floor; head scan 0.74,
+linears ≈ 1.2. L2 ordering / evict hints: ≈ 0 %. `G4_DRAFT_KV_FP8` keeps an e4m3 copy of layer 46's KV (written with every
+target KV write and tree compaction) that draft passes read at >= 5 requests and <= 8 query tokens; the target's KV and
+attention stay BF16, so only acceptance can change (3.21 vs 3.20 at 1K × 64). Needs `--gpu-memory-utilization 0.865`
+(3.3 GiB copy). Gate: near-ties only. Pairs vs `…-fmlp-sm`: 1K × 64 1.032 / 1.027, 1K × 16 1.034 / 1.026, 8K × 16 1.000 /
+1.008, 1K × 1 1.001 / 0.999, 8K × 4 1.004 / 1.017. **Lead = `…-fmlp-sm-dkv8`.** Chained vs Backboard: 1K × 64 ≈ 0.97,
+1K × 16 ≈ 1.00, 8K × 16 ≈ 0.95 (the unshared head_dim-512 layer dominates at 8K).
