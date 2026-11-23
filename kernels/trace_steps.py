@@ -75,7 +75,7 @@ def main() -> None:
                 print(f"   gap {g:6.2f} ms at +{(end - t0) / 1000:6.2f}  after {a['name'][:45]}  before {b['name'][:45]}")
                 if g > 0.5 and shown >= 2:  # CPU frames overlapping the gap (python stacks), longest first
                     ov = [(min(e["ts"] + e["dur"], b["ts"]) - max(e["ts"], end), e["dur"], e["name"]) for e in py
-                          if e["ts"] < b["ts"] and e["ts"] + e["dur"] > end]
+                          if e["ts"] < b["ts"] and e["ts"] + e["dur"] > end and e["dur"] < 6000]
                     for o, du, nm in sorted(ov, reverse=True)[:30]:
                         print(f"        {o / 1000:6.2f} of {du / 1000:7.2f} ms  {nm[:120]}")
         print(f"   gaps > 0.15 ms total {tot:.2f} ms")
