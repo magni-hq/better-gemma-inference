@@ -138,13 +138,16 @@ def test_setup_wires_mirror_and_draft_read(monkeypatch):
     t46.impl.do_kv_cache_update(t46, "k", "v", t46.kv_cache, "slots")
     assert upd_calls == [t46.kv_cache] and len(rc_calls) == 1 and rc_calls[0][5] == "fp8_e4m3"
     d0 = ctx["d.0"]
-    big = types.SimpleNamespace(seq_lens=torch.zeros(8))
-    small = types.SimpleNamespace(seq_lens=torch.zeros(4))
+    big = types.SimpleNamespace(seq_lens=torch.zeros(8), max_query_len=1)
+    small = types.SimpleNamespace(seq_lens=torch.zeros(4), max_query_len=1)
+    long_q = types.SimpleNamespace(seq_lens=torch.zeros(8), max_query_len=64)
     d0.impl.forward(d0, "q", None, None, t46.kv_cache, big, output="o")
     d0.impl.forward(d0, "q", None, None, t46.kv_cache, small, output="o")
     assert fwd_calls[0][0] is sh and fwd_calls[0][1] == KVQuantMode.FP8_PER_TENSOR
     assert fwd_calls[1][0] is t46.kv_cache and fwd_calls[1][1] == KVQuantMode.NONE
     assert d0.impl._kv_quant_mode == KVQuantMode.NONE
+    d0.impl.forward(d0, "q", None, None, t46.kv_cache, long_q, output="o")
+    assert fwd_calls.pop()[0] is t46.kv_cache
     ctx["d.3"].impl.forward(ctx["d.3"], "q", None, None, ctx["t.47"].kv_cache, big)
     assert fwd_calls[2][0] is ctx["t.47"].kv_cache
     # a second setup (MRv2 re-initialises the KV cache) wraps the upstream methods again, not the wrappers

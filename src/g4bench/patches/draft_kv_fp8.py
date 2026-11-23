@@ -25,8 +25,9 @@ before any CUDA graph is captured):
     kv_cache_dtype ``fp8_e4m3`` and the layer's own k/v scales (1.0 for the BF16 cache; saturating cast);
   * the draft layers' impl ``forward`` (instance attribute) passes the shadow instead of the shared BF16 cache, with
     the per-tensor FP8 dequant mode (``KVQuantMode.FP8_PER_TENSOR``, k/v descale = the layer's 1.0 scales), when the
-    draft batch has at least ``G4_DRAFT_KV_FP8_MIN_REQS`` (default 5) requests, i.e. in chain steps; tree steps
-    (<= 4 requests) keep the BF16 cache and the tree kernels untouched;
+    draft batch has at least ``G4_DRAFT_KV_FP8_MIN_REQS`` (default 5) requests and at most 8 query tokens per request,
+    i.e. chain draft passes; tree steps (<= 4 requests) and long draft prefills (prefill_attn_g4 reads BF16 only)
+    keep the BF16 cache;
   * the tree runtime's KV compaction (tree_spec ``_compactor``) also moves the shadow (``_g4_dkv_shadow``), so the
     copy stays equal to FP8(target KV) slot by slot.
 Lossless for the served output: the target never reads the shadow; its KV, weights and attention stay BF16. Only
@@ -205,7 +206,8 @@ def setup(runner) -> None:
             def fwd(layer, query, key, value, kv_cache, attn_metadata, *a, _o=orig_fwd, _s=sh, _i=dimpl,
                     _m=base_mode, **kw):
                 sl = getattr(attn_metadata, "seq_lens", None)
-                if sl is not None and sl.shape[0] >= min_reqs:
+                mq = getattr(attn_metadata, "max_query_len", None)
+                if sl is not None and sl.shape[0] >= min_reqs and mq is not None and mq <= 8:
                     _i._kv_quant_mode = KVQuantMode.FP8_PER_TENSOR
                     try:
                         return _o(layer, query, key, value, _s, attn_metadata, *a, **kw)
