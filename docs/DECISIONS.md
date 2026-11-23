@@ -1359,3 +1359,7 @@ kernel (7.7 vs 2.8 µs at 100 rows); removing it puts 4–512 rows within ±1 % 
 (0.954 / 0.971), 1K × 64 1.011 / 1.001 (0.878 / 0.766) [before the small-M fix, which only touches decode]; after it 8K × 4
 n = 4 1.027 / 1.016 / 1.017 / 1.004 (TPOT 0.969–0.991; p90 TTFT noisy, 0.55–1.00), 1K × 4 n = 2 1.037 / 1.029 (TPOT 0.973 /
 0.982; mean TTFT 1.022 / 1.008, the one metric not better). Pairs `results/pairs/20261122T2146…`–`20261123T0015…`.
+Remaining points (n = 2, B/A throughput; mean TPOT): 1K × 16 1.003 / 1.004 (0.999 / 1.002), 8K × 16 1.006 / 1.013 (0.988),
+8K × 64 1.018 / 1.023 (0.984 / 0.979); every point >= 1. Chained on D-134 (estimate, not a direct confirmation), the
+article-normalized throughput vs Backboard: 1K × 1 1.02, 1K × 4 1.06, 1K × 16 0.95, 1K × 64 0.94, 8K × 1 0.99, 8K × 4 1.01,
+8K × 16 0.95, 8K × 64 0.99; geomean 0.988 (D-134: 0.972).
