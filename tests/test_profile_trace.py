@@ -184,7 +184,7 @@ def test_modal_job_cli_adds_profile_to_spec(monkeypatch, capsys):
     assert cli.main(["modal", "job", "--engine", "vllm-0.33.0-mtp4", "--matrix", "backboard-repro",
                      "--profile-key", "8192x4", "--profile-seconds", "3"]) == 0
     out = json.loads(capsys.readouterr().out)
-    assert out["plan_only"] and out["spec"]["profile"] == {"key": "8192x4", "duration_s": 3.0, "warmup_s": 30.0}
+    assert out["plan_only"] and out["spec"]["profile"] == {"key": "8192x4", "duration_s": 3.0, "warmup_s": 30.0, "with_stack": False}
     assert out["spec"]["only"] == ["8192x4"] and out["spec"]["seeds"] == [0]
 
 
