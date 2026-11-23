@@ -411,6 +411,9 @@ def _correctness(run_dir: Path, base_url: str, model: str, *, greedy: bool = Tru
             if ref is not None:
                 out["greedy_compare"] = {"reference": ref.get("reference"),
                                          **correctness.compare_greedy(ref, out["greedy"])}
+                # Ids only (no logprobs): argmax-only fast paths (verify_head) stay off for logprobs requests.
+                out["greedy_ids"] = correctness.greedy_run(base_url, model, top_logprobs=0)
+                out["greedy_ids_compare"] = correctness.compare_greedy(ref, out["greedy_ids"])
             else:
                 out["greedy_compare"] = {"pass": None, "error": f"no reference at "
                                          f"{reference or correctness.reference_path()}"}
@@ -420,6 +423,8 @@ def _correctness(run_dir: Path, base_url: str, model: str, *, greedy: bool = Tru
     msg = f"[g4bench] correctness: {out.get('probes', {}).get('n_ok')}/{len(correctness.PROBES)} probes ok"
     if "greedy_compare" in out:
         msg += "; " + correctness.summary_line(out["greedy_compare"])
+    if "greedy_ids_compare" in out:
+        msg += "; ids only: " + correctness.summary_line(out["greedy_ids_compare"])
     print(msg + (f" ERROR {out['error'][:200]}" if "error" in out else ""), flush=True)
 
 

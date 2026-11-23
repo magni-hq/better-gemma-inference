@@ -42,6 +42,8 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "fused_mlp",
                                                      # draft reads an FP8 shadow of the shared target KV (model_runner.py)
                                                      "draft_kv_fp8",
+                                                     # exact softcap table + certified INT8 target head (model_runner.py)
+                                                     "verify_head",
                                                      # per-step GPU busy / idle timing (measurement only; model_runner.py)
                                                      "step_timing")
 # Experimental image only: cuBLAS builds installed next to (not over) the image's own, selected per config through

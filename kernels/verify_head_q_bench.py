@@ -160,7 +160,10 @@ class QHead:
             ss.append(s[..., 0])
         self.q = torch.cat(qs).contiguous()
         self.s = torch.cat(ss).t().contiguous()                          # [NG, V]
-        self.en = (torch.cat(es) * (1 + 1e-3) + 1e-6).contiguous()        # inflation covers fp32 rounding
+        # Rigorous fp32 slack: scan and cuBLAS each accumulate D products, |error| <= gamma_D * ||x|| * ||w_j|| with
+        # gamma_D = D * 2^-24 = 2.3e-4 (doubled per side for truncating accumulation), folded into the radius.
+        wn = torch.cat([W[r:r + 16384].float().norm(dim=1) for r in range(0, V, 16384)])
+        self.en = (torch.cat(es) * (1 + 1e-3) + wn * 4 * D * 2.0**-24 + 1e-6).contiguous()
 
     def configure(self, bm, bn, warps, stages):
         h = QHead.__new__(QHead)
@@ -183,7 +186,7 @@ class QHead:
                              num_warps=self.warps, num_stages=self.stages)
         tv, tp = torch.topk(u, self.k + 1, dim=1)
         ids = ii.gather(1, tp[:, :self.k]).contiguous()
-        rest = torch.maximum(r.amax(1), tv[:, self.k]) + 0.02                 # + cuBLAS fp32 accumulation slack
+        rest = torch.maximum(r.amax(1), tv[:, self.k]) 
         ex = torch.empty(M, self.k, device=dev, dtype=torch.bfloat16)
         _rescore[(M, self.k // 8)](x, self.W, ids, self.lut, ex, x.stride(0), K=D, KC=8, NC=self.k, BD=256,
                                    num_warps=4)
