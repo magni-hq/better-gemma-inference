@@ -39,7 +39,9 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      # new requests admitted per step (D-128; scheduler.py, independent of stagger_finish)
                                                      "prefill_cap",
                                                      # fused target MLP gate_up + GELU*mul (D-136; gemma4.py only)
-                                                     "fused_mlp")
+                                                     "fused_mlp",
+                                                     # per-step GPU busy / idle timing (measurement only; model_runner.py)
+                                                     "step_timing")
 # Experimental image only: cuBLAS builds installed next to (not over) the image's own, selected per config through
 # ``G4_CUBLAS: "<version>"`` (runner -> cublas.resolve -> LD_PRELOAD). version -> (pip requirement, target dir).
 CUBLAS_SIDE: dict[str, tuple[str, str]] = {"13.10": ("nvidia-cublas==13.10.0.20", "/opt/cublas-13.10")}
