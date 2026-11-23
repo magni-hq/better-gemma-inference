@@ -1393,3 +1393,12 @@ attention stay BF16, so only acceptance can change (3.21 vs 3.20 at 1K × 64). N
 (3.3 GiB copy). Gate: near-ties only. Pairs vs `…-fmlp-sm`: 1K × 64 1.032 / 1.027, 1K × 16 1.034 / 1.026, 8K × 16 1.000 /
 1.008, 1K × 1 1.001 / 0.999, 8K × 4 1.004 / 1.017. **Lead = `…-fmlp-sm-dkv8`.** Chained vs Backboard: 1K × 64 ≈ 0.97,
 1K × 16 ≈ 1.00, 8K × 16 ≈ 0.95 (the unshared head_dim-512 layer dominates at 8K).
+
+**D-141 (2026-11-23) FP8 draft KV for the full shared layer too (`…-dkv8a`): adopted; draft head scan and linears at the
+floor of what serves today.** `G4_DRAFT_KV_FP8=all` adds an FP8 copy of the head_dim-512 shared layer, read only on 3D
+split-K draft calls (the 2D FP8 variant needs 115 KB of shared memory, over sm_120's 99 KB; with the full-group threshold
+192 that covers every chain draft pass up to 192 requests); GPU memory utilization 0.83. Pairs vs `…-dkv8` (n = 2, near-ties
+only): 8K × 16 1.010 / 1.007, 8K × 64 1.006 / 1.005, 1K × 1 1.004 / 1.000, 8K × 4 0.996 / 0.988 (never reads the copy;
+noise or the extra KV writes). **Lead = `…-fmlp-sm-dkv8a`.** Head scan at 64–128 rows: no config beats the default (181 µs
+at M = 64). Draft linears at M = 64: cuBLAS BF16 258 µs vs W8A16 302, FP8×FP8 333 (578 with activation quantization).
+Torch-dependent patch tests now run in the vLLM image (`kernels/engine_tests.py`, 9 passed).
