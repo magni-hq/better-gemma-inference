@@ -89,6 +89,16 @@ def test_tail(monkeypatch):
     assert s.schedule({"a": 1}, 63) == 62
 
 
+def test_context_rules(monkeypatch):
+    s = _sched(monkeypatch, **{"": "25>27@8:4096,25>26@9"})
+    s.requests = {"a": types.SimpleNamespace(num_tokens=100), "b": types.SimpleNamespace(num_tokens=9000)}
+    s.schedule({"a": 1}, 25)
+    _update(s, a=8, b=8)
+    assert s.schedule({"a": 1}, 25) == 25 and s.schedule({"b": 1}, 25) == 27
+    _update(s, a=12, b=12)
+    assert s.schedule({"a": 1}, 25) == 26 and s.schedule({"a": 1, "b": 1}, 25) == 27
+
+
 def test_alpha(monkeypatch):
     s = _sched(monkeypatch, **{"": "63>64@9", "_ALPHA": "0.5"})
     s.schedule({"a": 1}, 63)

@@ -11,7 +11,8 @@ are proposed changes, outputs do not.
 What: ``update_from_output`` records each request's accepted count (exponential average, ``G4_TREE_ADAPT_ALPHA``,
 default 1 = last step only); ``schedule`` maps the table's budget through ``G4_TREE_ADAPT``: comma list of
 ``base>alt@t`` (use ``alt`` when the mean over the scheduled requests is >= t) and ``base<alt@t`` (when <= t), first
-match wins. A request without history counts as ``G4_TREE_ADAPT_INIT`` (default 6). ``G4_TREE_ADAPT_TAIL=n``: when no
+match wins; ``@t:c`` limits a rule to steps whose longest request has at least c tokens (a longer context makes the
+verify dearer and a draft pass relatively cheaper). A request without history counts as ``G4_TREE_ADAPT_INIT`` (default 6). ``G4_TREE_ADAPT_TAIL=n``: when no
 scheduled request can need more than n tokens after this step (max_tokens left minus what the step is expected to
 emit), the ``<`` budget is used whatever the acceptance: deeper drafts would be thrown away, and at a request's last
 step they would sit on the GPU in front of the next prompt. ``G4_TREE_ADAPT_LOG=n`` logs the
@@ -43,7 +44,9 @@ class _G4TreeAdapt:
             op = ">" if ">" in part else "<"
             base, rest = part.split(op)
             alt, thr = rest.split("@")
-            self.rules.append((int(base), op, int(alt), float(thr)))
+            thr, _, ctx = thr.partition(":")
+            self.rules.append((int(base), op, int(alt), float(thr), int(ctx or 0)))
+        self.need_ctx = any(r[4] for r in self.rules)
         self.alpha = float(env.get("{ENV}_ALPHA", "").strip() or 1.0)
         self.tail = int(env.get("{ENV}_TAIL", "").strip() or 0)
         self.init = float(env.get("{ENV}_INIT", "").strip() or 6.0)
@@ -77,8 +80,9 @@ class _G4TreeAdapt:
                     left = max(left, q.max_tokens - q.num_output_tokens - 1 - self.acc.get(r, 0.0))
                 if left <= self.tail:
                     m = float("-inf")
-            for base, op, alt, thr in self.rules:
-                if base == k and (m >= thr if op == ">" else m <= thr):
+            longest = max(requests[r].num_tokens for r in req_ids) if self.need_ctx else 0
+            for base, op, alt, thr, ctx in self.rules:
+                if base == k and longest >= ctx and (m >= thr if op == ">" else m <= thr):
                     out = alt
                     break
             self.picks[out] = self.picks.get(out, 0) + 1
