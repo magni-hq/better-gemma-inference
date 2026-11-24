@@ -40,7 +40,9 @@ MARKER = "# g4bench:late_sched"
 ENV = "G4_LATE_SCHED_MAX_MS"
 ENV_MIN_RUNNING = "G4_LATE_SCHED_MIN_RUNNING"
 ENV_LOG_EVERY = "G4_LATE_SCHED_LOG_EVERY"
-ENVS = (ENV, ENV_MIN_RUNNING, ENV_LOG_EVERY)
+ENV_POLL_US = "G4_LATE_SCHED_POLL_US"
+ENV_BACKOFF_MS = "G4_LATE_SCHED_BACKOFF_MS"
+ENVS = (ENV, ENV_MIN_RUNNING, ENV_LOG_EVERY, ENV_POLL_US, ENV_BACKOFF_MS)
 STEP_UP_MS = 0.1
 BACKOFF_MS = 0.5
 IDLE_TOL_MS = 0.15
@@ -156,6 +158,8 @@ class LateSched:
         self.max_ms = max(_env_num(ENV, 0.0, environ), 0.0)
         self.min_running = int(_env_num(ENV_MIN_RUNNING, 2, environ))
         self.log_every = max(int(_env_num(ENV_LOG_EVERY, 500, environ)), 0)
+        self.poll_s = max(_env_num(ENV_POLL_US, POLL_S * 1e6, environ), 1.0) / 1e6
+        self.backoff_ms = max(_env_num(ENV_BACKOFF_MS, BACKOFF_MS, environ), 0.0)
         self.clock, self.new_event = clock, new_event
         self.runner = None
         self.off = False
@@ -205,7 +209,7 @@ class LateSched:
             self.n += 1
             if not mixed:
                 h = self.h.get(key, 0.0)
-                h = h - idle - BACKOFF_MS if idle > IDLE_TOL_MS else h + STEP_UP_MS
+                h = h - idle - self.backoff_ms if idle > IDLE_TOL_MS else h + STEP_UP_MS
                 self.h[key] = min(max(h, 0.0), self.max_ms)
             if self.log_every and self.n % self.log_every == 0:
                 self.log()
@@ -232,7 +236,7 @@ class LateSched:
                 if rem <= 0:
                     break
                 try:
-                    req = q.get(timeout=min(rem, POLL_S))
+                    req = q.get(timeout=min(rem, self.poll_s))
                 except queue.Empty:
                     continue
                 core._handle_client_request(*req)
