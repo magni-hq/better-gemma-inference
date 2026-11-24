@@ -1579,3 +1579,6 @@ prefilled), none for v1, and with 40 requests the p90 rank sits right there. 1K 
 1K x 1 0.981 / 0.986 (BA), 0.997 (AB; the last pair did not fit the job). Acceptance is nearly unchanged (`-ta7` vs `-ta6`: 1K x 1 10.01 vs 9.97 and 10.91 vs 10.76,
 8K x 1 9.49 vs 9.57 and 9.80 vs 9.65), so the extra levels cost
 draft time without adding tokens. Rejected: 28 is deep enough.
+Tests for the D-149 code (2026-11-24): selftest 407 passed, 190 skipped (before the capture fix below); engine tests in the vLLM image (draft_kv_fp8, tree_adapt,
+tree_spec, verify_head) first 131 passed, 2 failed: 23abc1f6 captured every listed budget's draft graph even with `G4_TREE_ADAPT` unset. Now gated on
+`G4_TREE_ADAPT` like the target graphs: 133 passed, 1 skipped (needs `G4_VLLM_SRC`). The `-ta` configs set it, so their captures do not change.

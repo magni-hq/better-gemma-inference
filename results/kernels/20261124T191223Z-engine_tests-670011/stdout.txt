@@ -1,0 +1,59 @@
+.......................Fs............................................F.. [ 53%]
+..............................................................           [100%]
+=================================== FAILURES ===================================
+_________________________ test_draft_graph_ks_mapping __________________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x2aefc0813950>
+
+    def test_draft_graph_ks_mapping(monkeypatch):
+        out, _ = PG.patch_text(GRAPHS_EXCERPT)
+        ns = {"BatchExecutionDescriptor": object}
+        exec(compile(out, "graphs", "exec"), ns)
+        f = ns["_g4_tree_draft_ks"]
+        monkeypatch.delenv("G4_TREE_BUDGETS", raising=False)
+        assert f([0, 48, 48, 12, 8, 4]) == {0, 48, 12, 8, 4}
+        monkeypatch.setenv("G4_TREE_BUDGETS", "48")
+        assert f([0, 48, 48, 12, 8, 4]) == {0, 12, 8, 4}
+        monkeypatch.setenv("G4_TREE_DEPTH", "10")
+        assert f([0, 48, 8]) == {0, 10, 8}
+        assert f([0, 8]) == {0, 8, 10}                      # D is always captured (chain fallback)
+        assert ns["M"]().capture([0, 48, 8], {"full": ["d"]}) == {"full": [("d", 10), ("d", 8)]}
+        monkeypatch.setenv("G4_TREE_SIDE", "3")  # side chains: the budget selects the side-chain graphs, plus D
+>       assert f([0, 54, 12, 8]) == {0, 54, 12, 8, 10}
+E       assert {0, 8, 10, 12, 48, 54} == {0, 8, 10, 12, 54}
+E         
+E         Extra items in the left set:
+E         48
+E         Use -v to get more diff
+
+tests/test_patch_tree_spec.py:274: AssertionError
+_______________________ test_dynamic_config_and_graph_ks _______________________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x2aefc082c8c0>
+
+    def test_dynamic_config_and_graph_ks(monkeypatch):
+        c = P.TreeConfig({P.ENV: "48,32", "G4_TREE_DYN": "1", "G4_TREE_BEAM": "4", "G4_TREE_TOPK": "4"})
+        assert c.dyn and c.rows_per_req == 4 and c.cands == 4 + 11 * 16 and c.k == {32: 4, 48: 4}
+        for bad in ({"G4_TREE_SIDE": "2"}, {"G4_TREE_TOPK": "9"}, {"G4_TREE_BEAM": "0"}):
+            with pytest.raises(ValueError):
+                P.TreeConfig({P.ENV: "48", "G4_TREE_DYN": "1", **bad})
+        with pytest.raises(ValueError):
+            P.TreeConfig({P.ENV: "200", "G4_TREE_DYN": "1"})
+        out, _ = PG.patch_text(GRAPHS_EXCERPT)
+        ns = {"BatchExecutionDescriptor": object}
+        exec(compile(out, "graphs", "exec"), ns)
+        monkeypatch.setenv("G4_TREE_BUDGETS", "48")
+        monkeypatch.setenv("G4_TREE_DYN", "1")
+        assert ns["_g4_tree_draft_ks"]([0, 48, 12]) == {0, 48, 12}
+>       assert ns["_g4_tree_draft_ks"]([0, 64, 45, 25, 8]) == {0, 64, 45, 25, 8, 12}   # tree5-c4n25: D added
+        ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+E       assert {0, 8, 12, 25, 45, 48, ...} == {0, 8, 12, 25, 45, 64}
+E         
+E         Extra items in the left set:
+E         48
+E         Use -v to get more diff
+
+tests/test_patch_tree_spec.py:1040: AssertionError
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_patch_tree_spec.py:277: set G4_VLLM_SRC to the pinned vllm package dir
+2 failed, 131 passed, 1 skipped in 34.70s

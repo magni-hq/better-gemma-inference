@@ -1038,6 +1038,9 @@ def test_dynamic_config_and_graph_ks(monkeypatch):
     monkeypatch.setenv("G4_TREE_DYN", "1")
     assert ns["_g4_tree_draft_ks"]([0, 48, 12]) == {0, 48, 12}
     assert ns["_g4_tree_draft_ks"]([0, 64, 45, 25, 8]) == {0, 64, 45, 25, 8, 12}   # tree5-c4n25: D added
+    monkeypatch.setenv("G4_TREE_ADAPT", "48>47@8")
+    monkeypatch.setenv("G4_TREE_BUDGETS", "47,48")
+    assert ns["_g4_tree_draft_ks"]([0, 48, 8]) == {0, 48, 47, 8, 12}   # budgets only tree_adapt picks
 
 
 @pytest.mark.parametrize("name,n1,n2", [("vllm-0.33.0-v2-lead-tree4-dyn", 54, 40),
