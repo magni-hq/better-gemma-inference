@@ -1529,3 +1529,11 @@ Ties everywhere (the p90 ratios are the usual swing). Without late_sched a faste
 Not enough remains: a typical arrival is still 0.5-1 ms late, and the rest is the client (about 2.0-2.3 ms), new-text tokenization, and ordinary FastAPI / msgpack / asyncio work in cold caches. At 8K (D-126: 8-16 ms) it is out of reach.
 Not tried: splitting a prefill from the decode step it joins (a mixed 1K step takes 71-76 ms against an estimated 50-55 ms for the prefill alone; inferred from 1K x 1, costs throughput), a C++ / Rust front end, pairing at 8K or 1K x 64, `-fe-ls` at 1K x 16 (its window is 3.3 ms against p5 5.7).
 One probe launch was cut off by a shell timeout (`tok_fresh_probe`, 06:55 UTC); its app was stopped and the run repeated.
+
+**D-147 (2026-11-24) An admitted prompt in its own step (`split_prefill`): TTFT for throughput, not adopted.** Scheduler patch
+(`G4_SPLIT_PREFILL` = largest running + waiting load): when a request waits and others decode, the decodes skip one step so the
+prompt runs alone; never two such steps in a row. Config `…-lmhq-sp` (16) vs `…-lmhq`, same GPU, gate as the lead (probes 8/8,
+4/8 identical, 4 near-ties). B/A (throughput; mean / median / p90 TTFT): 1K x 4 seed 0 AB 0.998; 0.981 / 0.946 / 1.401, seed 1
+AB 0.974; 0.891 / 0.938 / 0.665, seed 0 BA 0.986; 0.930 / 0.947 / 0.988 (the fourth pair did not fit the job); 1K x 16 seed 0
+BA 0.966; 0.917 / 0.883 / 0.897, AB 0.969; 0.926 / 0.880 / 0.760. Median TTFT falls about 6 % at 1K x 4 and 12 % at 1K x 16 in
+every pair, throughput falls in every pair. Acceptance is unchanged, so the cost is the extra step. Kept as a variant, off by default.
