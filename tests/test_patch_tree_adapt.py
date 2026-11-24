@@ -14,6 +14,9 @@ class SchedulerInterface:
 
 
 class Scheduler(SchedulerInterface):
+    def __init__(self):
+        self.requests = {}
+
     def schedule(self, num_scheduled_tokens, num_spec_tokens_to_schedule):
         scheduled_encoder_input_stats = None
         return num_spec_tokens_to_schedule
@@ -28,7 +31,7 @@ class Scheduler(SchedulerInterface):
 
 
 def _sched(monkeypatch, **env):
-    for k in ("", "_ALPHA", "_INIT", "_LOG"):
+    for k in ("", "_ALPHA", "_INIT", "_LOG", "_TAIL"):
         monkeypatch.delenv(P.ENV + k, raising=False)
     for k, v in env.items():
         monkeypatch.setenv(P.ENV + k, v)
@@ -59,6 +62,7 @@ def test_unset_is_upstream(monkeypatch):
 
 def test_rules(monkeypatch):
     s = _sched(monkeypatch, **{"": "63>64@9, 63<40@3"})
+    s.requests = {}
     assert s.schedule({"a": 1}, 63) == 63  # no history: init 6
     _update(s, a=12)
     assert s.schedule({"a": 1}, 63) == 64
@@ -68,6 +72,21 @@ def test_rules(monkeypatch):
     assert s.schedule({}, 63) == 63
     _update(s, a=12, b=10)
     assert s.schedule({"a": 1, "b": 1}, 63) == 64  # mean 11 over the batch
+
+
+def test_tail(monkeypatch):
+    s = _sched(monkeypatch, **{"": "63>64@9,63<62@3", "_TAIL": "8"})
+    req = lambda out: types.SimpleNamespace(max_tokens=100, num_output_tokens=out)  # noqa: E731
+    s.requests = {"a": req(0), "b": req(90)}
+    s.schedule({"a": 1}, 63)
+    _update(s, a=12, b=12)
+    assert s.schedule({"a": 1}, 63) == 64
+    assert s.schedule({"b": 1}, 63) == 62  # 10 left, 13 expected this step
+    assert s.schedule({"a": 1, "b": 1}, 63) == 64  # one request still needs drafts
+    s.requests["a"] = req(78)  # 22 - 1 - 12 = 9 left
+    assert s.schedule({"a": 1}, 63) == 64
+    s.requests["a"] = req(79)
+    assert s.schedule({"a": 1}, 63) == 62
 
 
 def test_alpha(monkeypatch):

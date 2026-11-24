@@ -11,7 +11,10 @@ are proposed changes, outputs do not.
 What: ``update_from_output`` records each request's accepted count (exponential average, ``G4_TREE_ADAPT_ALPHA``,
 default 1 = last step only); ``schedule`` maps the table's budget through ``G4_TREE_ADAPT``: comma list of
 ``base>alt@t`` (use ``alt`` when the mean over the scheduled requests is >= t) and ``base<alt@t`` (when <= t), first
-match wins. A request without history counts as ``G4_TREE_ADAPT_INIT`` (default 6). ``G4_TREE_ADAPT_LOG=n`` logs the
+match wins. A request without history counts as ``G4_TREE_ADAPT_INIT`` (default 6). ``G4_TREE_ADAPT_TAIL=n``: when no
+scheduled request can need more than n tokens after this step (max_tokens left minus what the step is expected to
+emit), the ``<`` budget is used whatever the acceptance: deeper drafts would be thrown away, and at a request's last
+step they would sit on the GPU in front of the next prompt. ``G4_TREE_ADAPT_LOG=n`` logs the
 accepted counts of single-request steps every n steps (measurement). Both unset: upstream behaviour.
 """
 
@@ -42,6 +45,7 @@ class _G4TreeAdapt:
             alt, thr = rest.split("@")
             self.rules.append((int(base), op, int(alt), float(thr)))
         self.alpha = float(env.get("{ENV}_ALPHA", "").strip() or 1.0)
+        self.tail = int(env.get("{ENV}_TAIL", "").strip() or 0)
         self.init = float(env.get("{ENV}_INIT", "").strip() or 6.0)
         self.log_every = int(env.get("{ENV}_LOG", "").strip() or 0)
         self.on = bool(self.rules or self.log_every)
@@ -60,12 +64,19 @@ class _G4TreeAdapt:
         if self.log_every and num_reqs == 1:
             self.seq.append([num_draft, num_accepted])
 
-    def pick(self, k, req_ids):
+    def pick(self, k, req_ids, requests=None):
         if not self.on or not req_ids:
             return k
         out = k
         if any(r[0] == k for r in self.rules):
             m = sum(self.acc.get(r, self.init) for r in req_ids) / len(req_ids)
+            if self.tail and requests is not None:
+                left = -1.0
+                for r in req_ids:
+                    q = requests[r]
+                    left = max(left, q.max_tokens - q.num_output_tokens - 1 - self.acc.get(r, 0.0))
+                if left <= self.tail:
+                    m = float("-inf")
             for base, op, alt, thr in self.rules:
                 if base == k and (m >= thr if op == ">" else m <= thr):
                     out = alt
@@ -106,7 +117,7 @@ PICK_NEW = (
         if _g4_ta is None:
             _g4_ta = self._g4_ta = _G4TreeAdapt()
         num_spec_tokens_to_schedule = _g4_ta.pick(
-            num_spec_tokens_to_schedule, list(num_scheduled_tokens)
+            num_spec_tokens_to_schedule, list(num_scheduled_tokens), self.requests
         )
 
 """
