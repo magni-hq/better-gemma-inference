@@ -1,0 +1,28 @@
+F..                                                                      [100%]
+=================================== FAILURES ===================================
+________ test_request_delivered_during_a_hold_is_scheduled_and_counted _________
+
+tmp_path = PosixPath('/tmp/pytest-of-root/pytest-0/test_request_delivered_during_0')
+
+    def test_request_delivered_during_a_hold_is_scheduled_and_counted(tmp_path):
+        core, sock, ident = make_core(tmp_path)
+        ls = new_ls(30.0)
+        ls.prev_end = busy_gpu()
+        sent = []
+        threading.Timer(0.010, lambda: (sent.append(time.monotonic()), send_request(sock, ident, "r1"))).start()
+        t0 = time.monotonic()
+        ls.before(core)
+        held = (time.monotonic() - t0) * 1e3
+>       assert sent and len(core.scheduler.waiting) == 1 and "r1" in core.scheduler.requests
+E       assert ([])
+
+tests/test_late_sched_engine.py:95: AssertionError
+----------------------------- Captured stderr call -----------------------------
+W1124 06:32:26.070000 6 torch/_opaque_base.py:6] torch._opaque_base is deprecated, use torch._custom_class_base instead
+W1124 06:32:26.071000 6 torch/_library/opaque_object.py:288] register_opaque_type is deprecated, use register_custom_class instead
+W1124 06:32:26.075000 6 torch/_library/opaque_object.py:211] typ='value' is deprecated, use typ='constant' instead
+------------------------------ Captured log call -------------------------------
+WARNING  torch._opaque_base:_opaque_base.py:6 torch._opaque_base is deprecated, use torch._custom_class_base instead
+WARNING  torch._library.opaque_object:opaque_object.py:288 register_opaque_type is deprecated, use register_custom_class instead
+WARNING  torch._library.opaque_object:opaque_object.py:211 typ='value' is deprecated, use typ='constant' instead
+1 failed, 2 passed in 22.99s
