@@ -274,6 +274,31 @@ def test_collector_end_to_end_on_cpu(monkeypatch):
     assert col.done
 
 
+def test_trace_round_trip_and_filter():
+    w = P.TraceWriter(3, steps=2)
+    assert w.add([5, 1, 2], [2, 0, 4], [2, 0, 0], [[1.0, 0.5, 0.25]] * 3) is None    # middle row: prefill chunk
+    assert w.add([7], [1], [0], [[1.0, 1.0, 1.0]]) is None and len(w.rows) == 1        # no drafts: not a step
+    line = w.add([0], [1], [3], [[float("nan"), 2.0, 0.1]])
+    steps = list(P.read_trace(["INFO x " + line, "noise"]))
+    assert [x[:, :3].tolist() for x in steps] == [[[5, 2, 2], [2, 4, 0]], [[0, 1, 3]]]
+    assert steps[0][0, 3:].tolist() == [65535, 32768, 16384] and steps[1][0, 3:5].tolist() == [0, 65535]
+    assert w.flush() is None and P.trace_requested({P.ENV_TRACE: "1"}) and not P.trace_requested({})
+
+
+def test_collector_shares_already_bound_stats_buffers(monkeypatch):
+    torch, Q, dhq, g = _dhq()
+    step = torch.tensor(0, dtype=torch.int64)
+    bound = dhq.enable_stats(step, 6, 2, P.TOPN)     # tree_spec's buffers, shallower than num_speculative_tokens
+    spec = types.SimpleNamespace(num_speculative_steps=5, max_num_reqs=6, current_draft_step=step,
+                                 model=types.SimpleNamespace(_g4_dhq=dhq))
+    runner = types.SimpleNamespace(speculator=spec, max_num_reqs=6, device=torch.device("cpu"))
+    monkeypatch.setattr(P.logger, "info", lambda *a: None)
+    col = P.Collector(runner)
+    assert dhq.stats is bound and col.dstats is bound and col.depth == col.stats.depth == 2
+    col.proposed(types.SimpleNamespace(num_reqs=2, idx_mapping=torch.tensor([3, 0])))
+    col.final()
+
+
 def test_hook_never_raises(monkeypatch):
     monkeypatch.setitem(P._STATE, "collector", None)
     monkeypatch.setitem(P._STATE, "disabled", False)

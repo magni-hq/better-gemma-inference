@@ -44,6 +44,9 @@ None and returns, so the runner behaves exactly as upstream):
   4. ``sample_tokens`` (line 2326), after the draft_tokens scatter: ``"proposed"`` (row -> slot copy).
   5. ``shutdown`` (line 2406), first statement: ``"shutdown"`` (final flush + log). An ``atexit`` hook is the
      fallback when the engine process exits without calling it.
+``G4_SPEC_STATS_TRACE=1`` additionally logs the raw per-step rows (``g4bench spec_trace: <base64 of zlib>``, one line
+per TRACE_STEPS verified steps; format: ``TraceWriter`` / ``read_trace``) for the offline adaptive-verification study
+(kernels/adaptive_sim.py): slot, num_sampled, num_rejected and the rank-1 probability of every draft depth.
 Any exception inside the runtime is logged once and disables the statistics; it never fails a step.
 
 Overhead (estimates, not measured): per draft call one extra Triton launch (M programs, re-gathers the 32 BF16 head
@@ -71,10 +74,13 @@ RELPATH = "v1/worker/gpu/model_runner.py"  # relative to the vllm package direct
 MARKER = "# g4bench:spec_stats"
 ENV = "G4_SPEC_STATS"
 ENV_EVERY = "G4_SPEC_STATS_EVERY"
+ENV_TRACE = "G4_SPEC_STATS_TRACE"
 DEFAULT_EVERY = 200
 TOPN = 8
 IDLE_FLUSH_S = 2.0
 LOG_PREFIX = "g4bench spec_stats: "
+TRACE_PREFIX = "g4bench spec_trace: "
+TRACE_STEPS = 32
 RANK_BUCKETS = ("1", "2", "3-4", "5-8", ">8")
 P1_BINS = 10
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
@@ -201,6 +207,67 @@ def requested_every(environ=None) -> int:
         return max(1, int(raw))
     except ValueError:
         raise ValueError(f"{ENV_EVERY}={raw!r} is not an integer") from None
+
+
+def trace_requested(environ=None) -> bool:
+    return (os.environ if environ is None else environ).get(ENV_TRACE, "").strip().lower() in ("1", "true", "on", "yes")
+
+
+class TraceWriter:
+    """Raw per-step rows. One log line = base64(zlib(JSON header + uint16 rows)): header ``{"depth": D, "rows": [n of
+    each step]}``, row = slot, num_sampled, num_rejected, D x rank-1 probability (65535 = 1.0; 0 also = unknown)."""
+
+    def __init__(self, depth: int, steps: int = TRACE_STEPS):
+        self.depth, self.every = int(depth), int(steps)
+        self.rows: list[int] = []
+        self.parts: list[bytes] = []
+
+    def add(self, slot, ns, nr, p1) -> str | None:
+        import numpy as np
+
+        ns, nr = np.asarray(ns, np.int64), np.asarray(nr, np.int64)
+        keep = (ns > 0) & (ns - 1 + nr > 0)
+        if not keep.any():
+            return None
+        p = np.nan_to_num(np.asarray(p1, np.float64)[keep][:, :self.depth], nan=0.0)
+        row = np.empty((int(keep.sum()), 3 + self.depth), np.uint16)
+        row[:, 0], row[:, 1], row[:, 2] = np.asarray(slot)[keep], ns[keep], nr[keep]
+        row[:, 3:] = np.rint(np.clip(p, 0.0, 1.0) * 65535)
+        self.rows.append(len(row))
+        self.parts.append(row.tobytes())
+        return self.flush() if len(self.rows) >= self.every else None
+
+    def flush(self) -> str | None:
+        if not self.rows:
+            return None
+        import base64
+        import zlib
+
+        head = json.dumps({"depth": self.depth, "rows": self.rows}).encode()
+        blob = len(head).to_bytes(4, "little") + head + b"".join(self.parts)
+        self.rows, self.parts = [], []
+        return TRACE_PREFIX + base64.b64encode(zlib.compress(blob, 6)).decode()
+
+
+def read_trace(lines):
+    """Iterate (step) arrays [n, 3 + D] uint16 from log lines (see TraceWriter); other lines are skipped."""
+    import base64
+    import zlib
+
+    import numpy as np
+
+    for line in lines:
+        i = line.find(TRACE_PREFIX)
+        if i < 0:
+            continue
+        blob = zlib.decompress(base64.b64decode(line[i + len(TRACE_PREFIX):].strip()))
+        h = int.from_bytes(blob[:4], "little")
+        head = json.loads(blob[4:4 + h])
+        data = np.frombuffer(blob[4 + h:], np.uint16).reshape(-1, 3 + head["depth"])
+        o = 0
+        for n in head["rows"]:
+            yield data[o:o + n]
+            o += n
 
 
 def rank_bucket(rank: int) -> str:
@@ -360,7 +427,12 @@ class Collector:
         step = getattr(spec, "current_draft_step", None)
         self.dstats = None
         if self.dhq is not None and step is not None and hasattr(self.dhq, "enable_stats"):
-            self.dstats = self.dhq.enable_stats(step, max(self.rows, int(spec.max_num_reqs)), self.depth, TOPN)
+            st = self.dhq.stats   # tree_spec may have bound its (shallower) buffers: share them, never replace them
+            if st is None or st["rows"] < self.rows or st["topn"] < TOPN:
+                st = self.dhq.enable_stats(step, max(self.rows, int(spec.max_num_reqs)), self.depth, TOPN)
+            self.dstats = st
+            self.depth = min(self.depth, int(st["depth"]))
+            self.stats = SpecStats(self.depth)
         else:
             logger.warning("%s: no mtp_draft_head_q runtime (G4_DRAFT_HEAD_Q unset or not Gemma4 MTP); recording "
                            "acceptance histograms only, no draft candidates / probabilities", NAME)
@@ -371,6 +443,8 @@ class Collector:
         self.h_int = torch.zeros((self.rows, 4 + TOPN), dtype=torch.int64, pin_memory=pin)
         self.h_p1 = torch.zeros((self.rows, self.depth), dtype=torch.float32, pin_memory=pin)
         self.event = torch.cuda.Event() if pin else None
+        self.trace = TraceWriter(self.depth) if trace_requested() and self.dstats is not None else None
+        self.h_slot = None          # request slots of the pending rows (host array; trace only)
         self.pending = 0            # rows waiting in the pinned buffers
         self.last_step_t = time.monotonic()
         self.dirty = False          # counters changed since the last log line
@@ -394,12 +468,19 @@ class Collector:
         have = self.dstats is not None
         rows = self.stats.add(hi[:, 0], hi[:, 1], tgt=hi[:, 2], cand=hi[:, 4:] if have else None, dtok=hi[:, 3],
                               p1=self.h_p1[:n].numpy() if have else None)
+        if self.trace is not None and self.h_slot is not None:
+            line = self.trace.add(self.h_slot[:n], hi[:, 0], hi[:, 1], self.h_p1[:n].numpy())
+            if line:
+                logger.info("%s", line)
         if rows:
             self.dirty = True
             if self.stats.steps % self.every == 0:
                 self._log(False)
 
     def _log(self, final: bool) -> None:
+        line = self.trace.flush() if self.trace is not None else None
+        if line:
+            logger.info("%s", line)
         logger.info("%s", format_line(self.stats.snapshot(final)))
         self.dirty = False
 
@@ -454,6 +535,10 @@ class Collector:
                 self.h_p1[:n].copy_(self.slot_p1[idx], non_blocking=True)
             if self.event is not None:
                 self.event.record()
+            if self.trace is not None:
+                import numpy as np
+
+                self.h_slot = np.array(input_batch.idx_mapping_np[:n], np.int64)
             self.pending = n
 
     def proposed(self, input_batch) -> None:
@@ -463,8 +548,8 @@ class Collector:
         if n == 0:
             return
         idx = input_batch.idx_mapping[:n]
-        self.slot_ids[idx] = self.dstats["ids"][:n]
-        self.slot_p1[idx] = self.dstats["p1"][:n]
+        self.slot_ids[idx] = self.dstats["ids"][:n, :self.depth]
+        self.slot_p1[idx] = self.dstats["p1"][:n, :self.depth]
 
 
 _STATE: dict = {"collector": None, "disabled": False}
