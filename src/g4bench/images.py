@@ -46,6 +46,12 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "verify_head",
                                                      # schedule just in time while the drafter runs (engine/core.py only)
                                                      "late_sched",
+                                                     # outputs sent by the busy loop (D-146; core.py only)
+                                                     "core_inline_send",
+                                                     # short prompts tokenized on the event loop (renderers/base.py)
+                                                     "render_inline",
+                                                     # API-server event loop polls while serving (async_llm.py)
+                                                     "frontend_spin",
                                                      # finish -> next arrival timeline (measurement only; core.py, async_llm.py)
                                                      "latency_trace", "latency_trace_fe",
                                                      # per-step GPU busy / idle timing (measurement only; model_runner.py)

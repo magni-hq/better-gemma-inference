@@ -18,7 +18,8 @@ KNOWN = ("sm120_attn_tiles", "mtp_draft_prefill_last", "mtp_draft_head_q", "spli
          "hybrid_tokenizer", "max3d_qlen", "mtp_draft_fp8", "prefill_gemm_tune", "spec_stats", "tree_spec",
          "tree_attn", "tree_draft", "tree_draft_graphs", "tree_target_graphs", "stagger_finish", "admit_wait",
          "prefill_cap", "fused_mlp", "step_timing", "draft_kv_fp8",
-         "verify_head", "late_sched", "latency_trace", "latency_trace_fe")
+         "verify_head", "late_sched", "latency_trace", "latency_trace_fe",
+         "core_inline_send", "render_inline", "frontend_spin")
 
 
 def load_patch(name: str):
