@@ -1550,3 +1550,9 @@ about 0.45 ms per pass of a 23 ms step (from decode time / steps). Logged accept
 / 1.055 (AB), seed 0, acceptance 9.91-10.10; gate 8/8 probes, divergences near-ties only (identical prompts 3/8 at the first and 4/8 at the
 second; `-d16` 2/8, lead 4/8). The first `-d16` run failed at capture (parent lookup sized for the shallow budget, fixed in 6498b47b).
 Not adopted yet: 2-4 requests, a deeper top level and other seeds follow.
+Later the same day (`…-lmhq`, same GPU, seed 0): `-ta2` adds the rule at 2-4 requests (44 / 45 / 46 and 24 / 25 / 26, depth 8 / 12 / 18-20): 8K x 4 1.053
+(BA) / 1.029 (AB). `-ta3` (28 levels at the top, 1 request): 1K x 1 1.103 (BA) / 1.124 (AB) but mean TTFT 1.051 / 1.039 - inferred: the useless
+deep draft of a finished request still runs when the next prompt arrives. `G4_TREE_ADAPT_TAIL=8` uses the shallow budget when a request has at
+most 8 tokens left. `-ta4` (8 / 12 / 20 / 28 by average <= 4 / >= 8 / >= 13, tail): 1K x 1 1.120 (AB; the second pair did not fit the job) with
+TTFT 0.987, 8K x 1 1.056 / 1.043 with TTFT 1.00, 1K x 4 1.000 / 1.005 (a tie: tokens per step +5.6 %, step time +3.5 %; median TTFT 1.042-1.051).
+Gate: near-ties only everywhere, 3 to 5 of 8 prompts identical.
