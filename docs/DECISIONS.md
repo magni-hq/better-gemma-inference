@@ -1627,3 +1627,6 @@ Follow-up on the 3.125 gap (out-of-tolerance tokens, 64 concurrent requests): 38
 recipe) 43 (max 7.625), `…-dkv8a` (no `verify_head`) 5 (max 0.625). 768 prompts (196608 tokens): `…-lmhq` 22 (max 3.625), `…-dkv8a` 17 (max 3.125). With the larger set the
 two are close (22 vs 17; the 384-prompt gap did not repeat) and both are below the article recipe's rate, so the misses are not specific to our patches or to `verify_head`. Cause not isolated;
 the re-score path's own numerics are not separated from the decode path's, and the misses were not traced to a step.
+`-ta6av7` gate, 768 prompts (196608 tokens): 18 not (max 1.625; one gap >= 1) vs `…-lmhq` 22, `…-dkv8a` 17: no sign of extra errors from trimmed steps.
+`-ta6av7` vs v1 at 1K x 64, seeds 0, 1 (AB) and 5, 6 (BA), throughput: 1.079 / 1.079 / 1.078 / 1.077 (geometric mean 1.078, "Now" 1.11); mean TTFT
+0.966 / 0.945 / 0.954 / 0.959 of v1, median 1.00 / 0.975 / 1.00 / 1.00, p90 0.738 / 0.954 / 0.905 / 0.991.
