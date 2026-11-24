@@ -1630,3 +1630,22 @@ the re-score path's own numerics are not separated from the decode path's, and t
 `-ta6av7` gate, 768 prompts (196608 tokens): 18 not (max 1.625; one gap >= 1) vs `…-lmhq` 22, `…-dkv8a` 17: no sign of extra errors from trimmed steps.
 `-ta6av7` vs v1 at 1K x 64, seeds 0, 1 (AB) and 5, 6 (BA), throughput: 1.079 / 1.079 / 1.078 / 1.077 (geometric mean 1.078, "Now" 1.11); mean TTFT
 0.966 / 0.945 / 0.954 / 0.959 of v1, median 1.00 / 0.975 / 1.00 / 1.00, p90 0.738 / 0.954 / 0.905 / 0.991.
+
+**D-152 (2026-11-25) Batch-global node budget for the dynamic trees at 3-4 requests: not enough headroom, not built.** Idea: share the step's tree rows between requests by path
+probability instead of 25 nodes each. Measurement without building it (`tree_trace`, env `G4_TREE_TRACE`, configs `…-ta6av7-gtem` / `-gtgm`): 56-59 node trees are verified, and the accepted
+path is cut to what 24-27 nodes per request (equal), or the best sum of those across the batch (global), would have accepted, so each run's steps start where its policy would start;
+draft passes are unchanged (the pool holds 116-276 candidates per request). Two servers per policy, seeds 2, 3 and then 4, 7, 8 (equal first, then global first), 40 prompts each, greedy; tokens per request-step over the whole point:
+
+| | seed 2 | 3 | 4 | 7 | 8 | mean |
+|---|---|---|---|---|---|---|
+| 1K x 4 equal -> global | 8.284 -> 8.412 | 8.346 -> 8.365 | 8.192 -> 8.319 | 7.950 -> 7.999 | 8.043 -> 8.175 | |
+| ratio | 1.015 | 1.002 | 1.015 | 1.006 | 1.016 | 1.011 (sd 0.7 %) |
+| 8K x 4 equal -> global | 7.179 -> 7.365 | 8.445 -> 8.512 | 8.213 -> 8.471 | 7.874 -> 7.898 | 7.239 -> 7.790 | |
+| ratio | 1.026 | 1.008 | 1.031 | 1.003 | 1.076 | 1.029 (sd 2.9 %) |
+
+The 8K spread is not policy: the runs diverge to different texts (5-14 of 40 identical; in seed 8 the accepted length of the full 56-59 node tree is 7.51 vs 8.06, which no node allocation
+changes). The same steps re-scored under both budgets (20 workload-runs, about 1100 four-request steps each) give global / equal 1.002-1.012 (mean 1.006, standard error about 0.15 % each). The ceiling is low too: an oracle that
+knows the accepted paths reaches 1.04-1.05 at the same rows, and all 56-59 nodes 1.05-1.06. With 12 nodes per request the global budget would gain 2-6 %, but 25 is what serves. Stop rule
+(3 % tokens per step at 4 requests) not met: 1K x 4 is 1.1 %, 8K x 4 2.9 % with the confounded seed 8 and 1.7 % without it; re-scored both are below 1 %. A build would also need per-request tree sizes up to 59, varlen
+graphs and device-side topology. Verified: torch tests of the trace (77 passed, 1 skipped with tree_spec's in the engine image), probes 8/8 in all four runs, on-policy totals above. Not measured: 2-request steps (45 nodes each), and
+throughput of any build. The runs used seeds 2, 3, 4, 7, 8 only; timings of these runs mean nothing (one device sync per step).

@@ -85,7 +85,7 @@ def read(lines):
 
     for line in lines:
         i = line.find(PREFIX)
-        if i < 0:
+        if i < 0 or line[i + len(PREFIX):].startswith("on ("):
             continue
         blob = zlib.decompress(base64.b64decode(line[i + len(PREFIX):].strip()))
         h = int.from_bytes(blob[:4], "little")
