@@ -46,6 +46,8 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "verify_head",
                                                      # schedule just in time while the drafter runs (engine/core.py only)
                                                      "late_sched",
+                                                     # finish -> next arrival timeline (measurement only; core.py, async_llm.py)
+                                                     "latency_trace", "latency_trace_fe",
                                                      # per-step GPU busy / idle timing (measurement only; model_runner.py)
                                                      "step_timing")
 # Experimental image only: cuBLAS builds installed next to (not over) the image's own, selected per config through
