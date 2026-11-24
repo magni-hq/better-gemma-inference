@@ -62,6 +62,9 @@ def send_request(sock, ident, rid):
 def busy_gpu(ms=60.0):
     """Queue roughly ``ms`` of GPU work and return an event behind it (as late_sched's prev_end)."""
     x = torch.randn(4096, 4096, device="cuda", dtype=torch.bfloat16)
+    for _ in range(40):  # clocks and first-call costs, so the calibration below is not too slow
+        x @ x
+    torch.cuda.synchronize()
     ev0 = torch.cuda.Event(enable_timing=True)
     ev1 = torch.cuda.Event(enable_timing=True)
     ev0.record()
