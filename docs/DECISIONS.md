@@ -1537,3 +1537,16 @@ prompt runs alone; never two such steps in a row. Config `…-lmhq-sp` (16) vs `
 AB 0.974; 0.891 / 0.938 / 0.665, seed 0 BA 0.986; 0.930 / 0.947 / 0.988 (the fourth pair did not fit the job); 1K x 16 seed 0
 BA 0.966; 0.917 / 0.883 / 0.897, AB 0.969; 0.926 / 0.880 / 0.760. Median TTFT falls about 6 % at 1K x 4 and 12 % at 1K x 16 in
 every pair, throughput falls in every pair. Acceptance is unchanged, so the cost is the extra step. Kept as a variant, off by default.
+
+**D-149 (2026-11-24) Draft depth chosen from recent acceptance (`tree_adapt`, `G4_TREE_DEPTHS`).** At 1-4 requests 33-35 % of the tree
+steps accept all 12 drafted levels and 28-37 % at most 3 (last server logs of 1K / 8K x 1 / 4). A budget can now have its own draft
+depth (the draft graphs are captured per budget); the scheduler maps the table's budget to a shallow / deep one by an exponential
+average of the accepted counts (host values, no sync; the choice made while scheduling a step applies to the drafts proposed after it,
+so it rests on acceptance one verify earlier). Which drafts are proposed changes, outputs do not.
+Fixed depth at 1K x 1 vs `…-lmhq` (seed 0): 16 1.022 (BA) / 1.039 (AB), 20 1.022 (AB) / 1.005 (BA); acceptance 8.99 -> 10.14 -> 10.38,
+about 0.45 ms per pass of a 23 ms step (from decode time / steps). Logged acceptance (depth 20, n = 2554 steps): autocorrelation 0.63 / 0.53 /
+0.44 at lags 1 / 2 / 3; a simulated rule gave 1.148 but the same simulation gave 1.050 / 1.072 for fixed 16 / 20 (measured means 1.030 / 1.013).
+`…-ta1` (depth 8 / 12 / 20 for budgets 62 / 63 / 64; average 0.4, <= 4 -> 8, >= 8 -> 20): 1K x 1 1.108 (AB) / 1.094 (BA), 8K x 1 1.044 (BA)
+/ 1.055 (AB), seed 0, acceptance 9.91-10.10; gate 8/8 probes, divergences near-ties only (identical prompts 3/8 at the first and 4/8 at the
+second; `-d16` 2/8, lead 4/8). The first `-d16` run failed at capture (parent lookup sized for the shallow budget, fixed in 6498b47b).
+Not adopted yet: 2-4 requests, a deeper top level and other seeds follow.
