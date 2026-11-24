@@ -1451,3 +1451,25 @@ ruled out (the patch's unit tests use a stand-in queue). Gate as the lead: probe
 launch, taken at the launch, i.e. after input preparation, is 0.057 ms per decode step at 1K x 4 and 0.29 ms at 1K x 64 (`-ls0`): D-138's reading that the GPU is
 almost never idle holds at 1K x 4, although its start event was recorded before input preparation and could have hidden more. First `-ls` /
 `-ls0` configs (on dkv8a) lacked the patch in `image_patches`; never run, removed.
+
+**D-145 (2026-11-24) v2 lead vs v1 (gemma4-inference) on Backboard's heatmap seeds; audit of their numbers.** The owner
+supplied a heatmap (said to have been in Backboard's post and removed; not confirmed) of Backboard over "Magni", i.e. our v1 (`best-e8-pfa2-sync-hybtok` assumed; which config they ran is not established), with a
+"Before" table (seeds 0-9) and a "Now" table (seeds 0, 1, 5, 6). Same-GPU pairs v1 (A) vs `…-dkv8a-lmhq` (B), seeds 0, 1, 5,
+6, one repeat each, **all AB (v1 first; not counterbalanced)**; means over seeds. Speed-up over v1, ours (Now / Before):
+
+| | throughput | mean TTFT | p90 TTFT |
+|---|---|---|---|
+| 1K x 1 | 1.398 (1.46 / 1.29) | 1.004 (1.04 / 1.03) | 1.028 (1.06 / 1.06) |
+| 1K x 4 | 1.221 (1.29 / 1.14) | 0.919 (1.22 / 1.21) | 0.836 (1.05 / 1.27) |
+| 1K x 16 | 1.177 (1.19 / 1.12) | 1.044 (1.29 / 1.30) | 0.995 (1.21 / 1.08) |
+| 1K x 64 | 1.047 (1.11 / 1.08) | 1.037 (1.13 / 1.11) | 1.147 (1.17 / 1.20) |
+| 8K x 1 | 1.347 (1.44 / 1.27) | 1.055 (1.07 / 1.06) | 1.050 (1.07 / 1.06) |
+| 8K x 4 | 1.156 (1.19 / 1.13) | 0.994 (1.08 / 1.08) | 0.813 (1.13 / 1.17) |
+| 8K x 16 | 1.114 (1.13 / 1.09) | 1.018 (1.11 / 1.10) | 0.842 (1.17 / 1.12) |
+| 8K x 64 | 1.069 (1.06 / 1.05) | 1.089 (1.12 / 1.10) | 1.345 (1.33 / 1.16) |
+
+Behind "Now" on throughput at 7 of 8 by 1-7 % (1K x 16 and 8K x 16 within 1.5 %, unsettled without counterbalancing), ahead at 8K x 64 by
+0.8 %; ahead of "Before" except 1K x 64. After the first burst: 1K x 4 median TTFT 95 (v1) -> 106 ms (v2), a uniform shift with mean engine step 24.5 -> 30.0 ms; 8K x 4 554 -> 548,
+8K x 16 574 -> 552 ms, p90 within 2 %: the 8K whole-run p90 losses are the first burst and collisions. Audit: the 2026-11-09 article states seed 0 and one run per
+point (8K x 4: seeds 0-2 averaged); the 2026-11-18 article states seeds only for the original evaluation, so its own seeds are an inference. The saved 2026-11-18 20:21 UTC text capture equals today's page apart from
+table formatting; it has no images, so it neither confirms nor rules out the heatmap. p90 TTFT at >= 4 requests varies 10-20 % between identical runs (CV), so single-run p90 comparisons settle little.
