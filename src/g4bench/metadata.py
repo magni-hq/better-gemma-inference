@@ -35,6 +35,7 @@ ENV_ALLOWLIST = (
     "G4_STAGGER_FINISH_MAX_DEPTH", "G4_STAGGER_FINISH_RANKED",
     "G4_STAGGER_FINISH_RANKED_MIN_PROMPT",  # stagger_finish (benchmark-specific)
     "G4_ADMIT_WAIT_MS", "G4_ADMIT_WAIT_MAX_RUNNING", "G4_ADMIT_WAIT_LOG_EVERY",  # admit_wait (D-126, closed-loop)
+    "G4_SPLIT_PREFILL",  # split_prefill: prompt in its own step up to this load (D-147)
     "G4_PREFILL_CAP", "G4_PREFILL_CAP_MAX_LOAD",  # prefill_cap: max new requests per scheduler step (D-128)
     "G4_TREE_TVA", "G4_TVA_CHAIN", "G4_TVA_CHAIN_MIN_REQS", "G4_TVA_CHAIN_MAX_Q",  # tree_spec: tva attention
     "G4_TVA_VARIANT_GLOBAL", "G4_TVA_VARIANT_SLIDING", "G4_TVA_SPLITS_GLOBAL", "G4_TVA_SPLITS_SLIDING",
