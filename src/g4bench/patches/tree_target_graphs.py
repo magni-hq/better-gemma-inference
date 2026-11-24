@@ -27,8 +27,11 @@ def _g4_tree_capture_ks(ks) -> set:
     import os
 
     ks = set(ks)
-    if os.environ.get("G4_TREE_BUDGETS", "").strip():
+    raw = os.environ.get("G4_TREE_BUDGETS", "").strip()
+    if raw:
         ks.add(int(os.environ.get("G4_TREE_DEPTH", "").strip() or 12))
+        if os.environ.get("G4_TREE_ADAPT", "").strip():  # budgets only tree_adapt picks are not in the table
+            ks |= {{int(x) for x in raw.split(",") if x.strip()}}
     return ks
 
 

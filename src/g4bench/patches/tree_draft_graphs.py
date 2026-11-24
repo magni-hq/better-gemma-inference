@@ -32,8 +32,9 @@ def _g4_tree_draft_ks(dense_schedule) -> set:
     depth = int(os.environ.get("G4_TREE_DEPTH", "").strip() or 12)
     dyn = os.environ.get("G4_TREE_DYN", "").strip().lower() in ("1", "true", "on", "yes")
     if dyn or int(os.environ.get("G4_TREE_SIDE", "").strip() or 0) > 0:
-        # side chains / dynamic tree: the budget itself selects their decode graphs; D for the chain fallback
-        return ks | {{depth}}
+        # side chains / dynamic tree: the budget itself selects their decode graphs; D for the chain fallback;
+        # budgets only tree_adapt picks are not in the table
+        return ks | {{depth}} | {{int(x) for x in raw.split(",") if x.strip()}}
     budgets = {{int(x) for x in raw.split(",") if x.strip()}}
     return (ks - budgets) | {{depth}}  # leaf trees and the chain fallback both run D passes
 

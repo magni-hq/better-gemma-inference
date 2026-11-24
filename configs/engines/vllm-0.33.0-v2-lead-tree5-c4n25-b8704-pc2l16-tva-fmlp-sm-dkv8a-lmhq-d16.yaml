@@ -1,4 +1,5 @@
-# TREE DEPTH 16 (D-149): vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq with G4_TREE_DEPTH=16 (measurement of the accepted-depth tail; fixed depth at 1-4 requests).
+# TREE DEPTH 16 (D-149): vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq with the 64-node budget (1 request) at depth 16 (G4_TREE_DEPTHS) and tree_adapt logging accepted
+#   counts (measurement of the accepted-depth tail).
 # VERIFY HEAD (D-143): vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a plus image patch verify_head: exact
 #   softcap table at every size; at <= 104 logits rows of argmax-only batches a certified INT8 scan + BF16 rescore
 #   replaces the 2 GB BF16 head read (1 GiB INT8 copy).
@@ -42,7 +43,7 @@
 #   shape passes a load-time paged numerics check or falls back to the v1 winners (logged). Same math, different
 #   reduction order: class unchanged from E8a. Variants: the v2 bench winners (results/kernels/*prefill_attn_v2_bench*).
 name: vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-d16
-image_patches: [mtp_draft_prefill_last, splitk_per_group, mtp_draft_head_q, prefill_attn_g4, hybrid_tokenizer, max3d_qlen, mtp_draft_fp8, tree_spec, tree_attn, tree_draft, tree_draft_graphs, tree_target_graphs, prefill_cap, fused_mlp, draft_kv_fp8, verify_head]
+image_patches: [mtp_draft_prefill_last, splitk_per_group, mtp_draft_head_q, prefill_attn_g4, hybrid_tokenizer, max3d_qlen, mtp_draft_fp8, tree_spec, tree_attn, tree_draft, tree_draft_graphs, tree_target_graphs, prefill_cap, fused_mlp, draft_kv_fp8, verify_head, tree_adapt]
 role: variant            # baseline = article's published recipe; variant = our experiment
 admissibility: b       # DECISIONS D-011: a like-for-like, b output-preserving but InferenceX-inadmissible, c not comparable
 experiment: TREE-5-c4n25-budget-8704-prefill-cap-2-load-16-TVA-FMLP-SM-DKV8A-LMHQ-D16
@@ -68,6 +69,8 @@ args:
   - [--host, 0.0.0.0]
   - [--port, "{port}"]
 env:
+  G4_TREE_DEPTHS: "64:16"       # tree_spec: depth of single budgets
+  G4_TREE_ADAPT_LOG: "200"     # tree_adapt: log accepted counts (measurement)
   G4_VERIFY_HEAD_LUT: "1"       # verify_head: target softcap as one exact BF16 table pass
   G4_VERIFY_HEAD_Q: "int8"      # verify_head: certified INT8 scan + exact rescore (argmax-only batches)
   G4_VERIFY_HEAD_Q_MAX_M: "104" # verify_head: up to this many logits rows; above: table only
@@ -80,7 +83,7 @@ env:
   G4_TREE_DYN: "1"              # Phase 3b dynamic (EAGLE-2-style) tree
   G4_TREE_BEAM: "4"             # frontier nodes expanded per draft pass (draft rows per request)
   G4_TREE_TOPK: "4"             # candidates per expanded node
-  G4_TREE_DEPTH: "16"           # chain depth = draft passes per tree step
+  G4_TREE_DEPTH: "12"           # chain depth = draft passes per tree step
   G4_TVA_CHAIN: "global,sliding"  # chain verify attention on the tva kernel (>= 4 requests)
   G4_TREE_TVA: "1"              # tree verify attention on the tva kernel (global + sliding)
   G4_TREE_MAX_CTX: "1048576"    # no context gating: trees at every context length

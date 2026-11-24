@@ -43,6 +43,7 @@ Env:
   G4_TREE_DRAFT_ATTN  1 = the draft's attention in multi-row passes runs the tree kernel without tree keys (rows of a
                     request at position p over [0, p], K/V read once per request); unset = vLLM's kernel per row.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
+  G4_TREE_DEPTHS    "72:20,...": depths of single dynamic-tree budgets (tree_adapt picks the budget; D-149).
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
   G4_TREE_MIN_SPLIT_TOKENS   minimum context tokens per split, applied on the device (default 128).
@@ -267,6 +268,10 @@ class TreeConfig:
         env = os.environ if environ is None else environ
         raw = env.get(ENV, "").strip()
         self.depth = int(env.get("G4_TREE_DEPTH", "").strip() or 12)
+        # per-budget depths of the dynamic tree ("72:20,40:8"); other budgets and the chain fallback use depth
+        self.depths = {int(n): int(d) for n, d in
+                       (x.split(":") for x in env.get("G4_TREE_DEPTHS", "").replace(" ", "").split(",") if x)}
+        self.max_depth = max([self.depth, *self.depths.values()])
         self.side = int(env.get("G4_TREE_SIDE", "").strip() or 0)
         self.sibs = int(env.get("G4_TREE_SIBS", "").strip() or 1)  # side mode: sibling ranks 2 .. sibs + 1
         self.dyn = env.get("G4_TREE_DYN", "").strip().lower() in ("1", "true", "on", "yes")
@@ -290,16 +295,19 @@ class TreeConfig:
         if self.side < 0 or self.side > 7:
             raise ValueError("G4_TREE_SIDE must be 0..7")
         self.k = {}
+        if self.depths and not (self.dyn and set(self.depths) <= set(self.budgets) and min(self.depths.values()) >= 2):
+            raise ValueError("G4_TREE_DEPTHS needs G4_TREE_DYN, listed budgets and depths >= 2")
         if self.dyn:
             if self.side:
                 raise ValueError("G4_TREE_DYN and G4_TREE_SIDE are exclusive")
             if not (1 <= self.beam <= 16 and 1 <= self.topk <= 8):
                 raise ValueError("G4_TREE_BEAM must be 1..16 and G4_TREE_TOPK 1..8")
             self.rows_per_req = self.beam
-            self.cands = self.topk + (self.depth - 1) * self.beam * self.topk
+            self.cands = self.cands_of(self.max_depth)
             for n in self.budgets:
-                if not (1 <= n <= self.cands) or n + 1 > MAX_NODES:
-                    raise ValueError(f"{ENV}: dynamic budget {n} must be in [1, {self.cands}] (K + (D - 1) B K) and "
+                most = self.cands_of(self.depth_of(n))
+                if not (1 <= n <= most) or n + 1 > MAX_NODES:
+                    raise ValueError(f"{ENV}: dynamic budget {n} must be in [1, {most}] (K + (D - 1) B K) and "
                                      f"N + 1 <= {MAX_NODES}")
                 self.k[n] = self.topk
         elif self.side:
@@ -347,6 +355,13 @@ class TreeConfig:
                 raise ValueError(f"G4_TVA_VARIANT_{k.upper()}: unknown variant {name!r}; known: {sorted(TVA_VARIANTS)}")
         if any(v < 0 for v in self.tva_splits.values()):
             raise ValueError("G4_TVA_SPLITS_* must be >= 1 (0 / unset = rule)")
+
+    def depth_of(self, n) -> int:
+        """Draft passes of node budget n (dynamic tree)."""
+        return self.depths.get(int(n), self.depth)
+
+    def cands_of(self, depth: int) -> int:
+        return self.topk + (depth - 1) * self.beam * self.topk
 
 
 def _kinds(raw: str, env_name: str) -> frozenset:
@@ -1436,8 +1451,8 @@ class TreeRuntime:
             raise RuntimeError(f"{NAME}: needs the mtp_draft_head_q runtime (G4_DRAFT_HEAD_Q) for the candidates")
         kmax = max(self.cfg.k.values())
         st = dhq.stats
-        if st is None or st["depth"] < self.cfg.depth or st["topn"] < kmax or st["rows"] < runner.max_num_reqs:
-            st = dhq.enable_stats(spec.current_draft_step, int(runner.max_num_reqs), self.cfg.depth, 8)
+        if st is None or st["depth"] < self.cfg.max_depth or st["topn"] < kmax or st["rows"] < runner.max_num_reqs:
+            st = dhq.enable_stats(spec.current_draft_step, int(runner.max_num_reqs), self.cfg.max_depth, 8)
         self.dstats = st
         self.vocab = int(getattr(dhq, "V", 0) or getattr(runner, "vocab_size", 0) or 262144)
         if self.cfg.dyn:
@@ -1674,7 +1689,7 @@ class TreeRuntime:
         if self.cfg.dyn:
             self._inputs_dyn(runner, idx[:n_d], kinds, qlen, rows)
             self.n_draft = n_d
-            self.max_path = int(max(self.cfg.depth + 1, int(qlen[kinds == 0].max()) if (kinds == 0).any() else 0))
+            self.max_path = int(max(self.cfg.max_depth + 1, int(qlen[kinds == 0].max()) if (kinds == 0).any() else 0))
             self.step = TreeStep(n_tree=n_d, pure=n_d == n, max_nodes=int(qlen.max()),
                                  sample_tree=bool(kinds.any()))
             return
@@ -2178,7 +2193,7 @@ class TreeRuntime:
                     cg_mode, N) -> None:
         """Passes 1..D-1 over R x B rows (captured as the draft decode graph for budget N), then the N best
         candidates -> sorted-by-depth tree (tokens, parent indices, depths, ancestor bitmasks) in the sel_* buffers."""
-        D, B, K = self.cfg.depth, self.cfg.beam, self.cfg.topk
+        B = self.cfg.beam
         self.draft_group = B
         try:
             self._dyn_loop(spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
@@ -2188,7 +2203,7 @@ class TreeRuntime:
 
     def _dyn_loop(self, spec, num_rows, num_tokens_padded, attn_metadata, slot_mappings, num_tokens_across_dp,
                   cg_mode, N) -> None:
-        D, B, K = self.cfg.depth, self.cfg.beam, self.cfg.topk
+        D, B, K = self.cfg.depth_of(N), self.cfg.beam, self.cfg.topk
         idx_mapping = spec.idx_mapping[:num_rows]
         positions = spec.input_buffers.positions[:num_rows]
         query_start_loc = spec.input_buffers.query_start_loc[: num_rows + 1]
@@ -2227,7 +2242,8 @@ class TreeRuntime:
             self._dyn_select(R, N)
 
     def _dyn_select(self, R, N) -> None:
-        C = self.cfg.cands
+        D = self.cfg.depth_of(N)
+        C = self.cfg.cands_of(D)
         score = self.cand_score[:R, :C]
         _, top = torch.topk(score, N, dim=1)                             # candidate indices (node id - 1)
         dep = self.cand_dep[:R, :C].gather(1, top)
@@ -2249,7 +2265,7 @@ class TreeRuntime:
         anc[:, 0] = own[0]
         idx = torch.cat([torch.zeros((R, 1), dtype=torch.int64, device=score.device), par], 1)
         depth = torch.cat([torch.zeros((R, 1), dtype=torch.int64, device=score.device), dep], 1)
-        for d in range(1, self.cfg.depth + 1):                          # parents are final one level earlier
+        for d in range(1, D + 1):                                       # parents are final one level earlier
             cand = anc.gather(1, idx[:, :, None].expand(R, N + 1, MASK_WORDS)) | own[None]
             anc = torch.where((depth == d)[:, :, None], cand, anc)
         self.sel_anc[:R, :N + 1] = torch.where(anc >= 2 ** 31, anc - 2 ** 32, anc).to(torch.int32)

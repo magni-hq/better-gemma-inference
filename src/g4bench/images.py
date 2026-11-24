@@ -40,6 +40,8 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "prefill_cap",
                                                      # admitted prompt in its own step (D-147; scheduler.py)
                                                      "split_prefill",
+                                                     # draft budget from recent acceptance (D-149; scheduler.py)
+                                                     "tree_adapt",
                                                      # fused target MLP gate_up + GELU*mul (D-136; gemma4.py only)
                                                      "fused_mlp",
                                                      # draft reads an FP8 shadow of the shared target KV (model_runner.py)
