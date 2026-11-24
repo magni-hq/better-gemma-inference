@@ -1623,3 +1623,7 @@ at CONC concurrent requests (ids only, EOS ignored, 256 tokens) and re-scores ev
 passes as argmax or within 0.25 nats. 128 prompts at 64, 32768 tokens each: `-ta6av7` 32706 argmax, 61 near-tie, 1 not (gap 0.3125); `…-lmhq` 32710, 54,
 4 not (0.27, 0.375, 0.375, 3.125). No evidence that trimmed steps add errors. The 3.125 gap (prompt b047, position 181, a "1" where the re-score prefers "0") is
 not a near tie and is in the lead; cause open. Identical texts between the two: 56 of 128.
+Follow-up on the 3.125 gap (out-of-tolerance tokens, 64 concurrent requests): 384 prompts (98304 tokens): `…-lmhq` 16 (max 3.125), `vllm-0.33.0-mtp4` (article
+recipe) 43 (max 7.625), `…-dkv8a` (no `verify_head`) 5 (max 0.625). 768 prompts (196608 tokens): `…-lmhq` 22 (max 3.625), `…-dkv8a` 17 (max 3.125). With the larger set the
+two are close (22 vs 17; the 384-prompt gap did not repeat) and both are below the article recipe's rate, so the misses are not specific to our patches or to `verify_head`. Cause not isolated;
+the re-score path's own numerics are not separated from the decode path's, and the misses were not traced to a step.
