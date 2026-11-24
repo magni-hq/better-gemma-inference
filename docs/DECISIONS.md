@@ -1574,3 +1574,6 @@ Throughput: ahead at 1K x 1; 8K x 4 (+0.6 %) and 8K x 1 (-0.6 %) are level withi
 at all four. The 8K x 4 p90 is worse than v1 in all four seeds (1.04, 1.56, 1.57, 1.64): 976-1026 vs 608-652 ms in three of them, so it is not
 run-to-run noise; with 40 requests the p90 rank sits at the edge of the 4-request first burst (mechanism inferred, not traced). 1K x 4 p90 is mixed
 (0.75-1.23). Median TTFT at 1K x 4 is 106-107 vs 93-96 ms. Gate: 8/8 probes, near-ties only, 4 to 5 of 8 prompts identical.
+`-ta7` (40 levels at 1 request from an average of 18) vs `-ta6`, seeds 2 and 3 (not heatmap seeds), throughput: 8K x 1 0.982 / 0.993 (AB), 0.982 / 0.991 (BA);
+1K x 1 0.981 / 0.986 (BA), 0.997 (AB; the last pair did not fit the job). Acceptance is unchanged (9.97-10.91 vs 10.01-10.76), so the extra levels cost
+draft time without adding tokens. Rejected: 28 is deep enough.
