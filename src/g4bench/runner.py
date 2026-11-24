@@ -52,6 +52,7 @@ class RunOptions:
     correctness: bool = True
     greedy: bool = True                   # token-level greedy-equivalence capture (correctness.greedy_run)
     greedy_reference: str | None = None   # reference JSON; default data/greedy_reference/vllm-0.33.0-nospec.json
+    batched_gate: str | None = None       # "N:CONCURRENCY": correctness.batched_run after the greedy gate
     correctness_only: bool = False        # start the server for the first point, run the gates, no benchmark
     notes: str = ""
     profile: dict[str, Any] | None = None  # E5g: {"key": "8192x4", "warmup_s": 30, "duration_s": 4}
@@ -198,7 +199,7 @@ def run_point(prep: Prepared, pdir: Path, p: Point, *, server: Server, start_s: 
 
 def correctness_gate(prep: Prepared) -> None:
     _correctness(prep.run_dir, prep.base_url, prep.model_name, greedy=prep.opts.greedy,
-                 reference=prep.opts.greedy_reference)
+                 reference=prep.opts.greedy_reference, batched=prep.opts.batched_gate)
 
 
 def finish(prep: Prepared) -> None:
@@ -398,7 +399,7 @@ def _run_point(run_dir: Path, pdir: Path, p: Point, *, eng: EngineConfig, base_u
 
 
 def _correctness(run_dir: Path, base_url: str, model: str, *, greedy: bool = True,
-                 reference: str | None = None) -> None:
+                 reference: str | None = None, batched: str | None = None) -> None:
     """Probes + token-level greedy capture; compared in-job with the reference file when one is present."""
     from . import correctness
 
@@ -417,12 +418,17 @@ def _correctness(run_dir: Path, base_url: str, model: str, *, greedy: bool = Tru
             else:
                 out["greedy_compare"] = {"pass": None, "error": f"no reference at "
                                          f"{reference or correctness.reference_path()}"}
+        if batched:
+            n, conc = (int(x) for x in batched.split(":"))
+            out["batched"] = correctness.batched_run(base_url, model, n, conc)
     except Exception as e:  # noqa: BLE001 - recorded, and the run is flagged by analysis
         out["error"] = repr(e)[:2000]
     (run_dir / "correctness.json").write_text(json.dumps(out, indent=1))
     msg = f"[g4bench] correctness: {out.get('probes', {}).get('n_ok')}/{len(correctness.PROBES)} probes ok"
     if "greedy_compare" in out:
         msg += "; " + correctness.summary_line(out["greedy_compare"])
+    if "batched" in out:
+        msg += "; " + correctness.batched_summary(out["batched"])
     if "greedy_ids_compare" in out:
         msg += "; ids only: " + correctness.summary_line(out["greedy_ids_compare"])
     print(msg + (f" ERROR {out['error'][:200]}" if "error" in out else ""), flush=True)

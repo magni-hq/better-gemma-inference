@@ -66,7 +66,7 @@ def run_job(spec: dict[str, Any], results_root: Path, clock: Callable[[], float]
         # metadata.git_info falls back to G4_CODE_SHA (no .git inside Modal); the spec value cannot be lost to
         # image-env import order the way the image's ENV can (modal_run.main).
         os.environ["G4_CODE_SHA"] = str(spec["code_sha"])
-    for k in ("greedy", "greedy_reference", "correctness_only"):
+    for k in ("greedy", "greedy_reference", "correctness_only", "batched_gate"):
         if k in spec and spec[k] is not None:
             runner_overrides.setdefault(k, spec[k])
     remaining = float(spec["deadline_unix"]) - clock() - DEADLINE_HEADROOM_S

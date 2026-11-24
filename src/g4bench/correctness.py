@@ -228,6 +228,94 @@ def greedy_run(base_url: str, model: str, prompts: list[dict[str, str]] | None =
             "elapsed_s": round(time.monotonic() - t0, 2), "items": items}
 
 
+# ------------------------------------------------------------------ batched gate
+def batched_prompts(n: int) -> list[dict[str, str]]:
+    """Distinct prompts of mixed length: a third short, a third about 1K, a third about 2K tokens."""
+    out = []
+    for i in range(n):
+        q = EQUIV_PROMPTS[i % len(EQUIV_PROMPTS)]
+        text = f"{q} (Variant {i}.)"
+        if i % 3:
+            text = ("The following is an inventory log.\n\n" + inventory_log(32 * (i % 3), 100 + i)
+                    + f"\n\nEnd of log.\n\nQuestion: {LONG_SPECS[i % 4][3]} (Variant {i}.)")
+        out.append({"id": f"b{i:03d}", "prompt": text})
+    return out
+
+
+def rescore_gaps(prompt_logprobs: list[Any], n_prompt: int, ids: list[int]) -> list[float | None]:
+    """Per generated token: logprob(best recorded) - logprob(generated) of a ``prompt_logprobs`` re-score."""
+    gaps: list[float | None] = []
+    for k, tok in enumerate(ids):
+        row = prompt_logprobs[n_prompt + k] if n_prompt + k < len(prompt_logprobs) else None
+        lps = {int(t): v["logprob"] for t, v in (row or {}).items() if v.get("logprob") is not None}
+        gaps.append(None if tok not in lps else round(max(lps.values()) - lps[tok], 5))
+    return gaps
+
+
+def _batched_request(base_url: str, model: str, prompt: str, max_tokens: int, timeout: float) -> dict[str, Any]:
+    r = requests.post(f"{base_url.rstrip('/')}/v1/chat/completions", timeout=timeout,
+                      json={"model": model, "messages": _chat(prompt), "temperature": 0.0, "max_tokens": max_tokens,
+                            "seed": 0, "ignore_eos": True, "return_token_ids": True})
+    r.raise_for_status()
+    j = r.json()
+    return {"prompt_token_ids": j["prompt_token_ids"], "token_ids": j["choices"][0]["token_ids"]}
+
+
+def batched_run(base_url: str, model: str, n: int, concurrency: int, max_tokens: int = GREEDY_MAX_TOKENS,
+                timeout: float = 900) -> dict[str, Any]:
+    """``n`` greedy completions at ``concurrency`` (ids only, EOS ignored so the batch stays full), then every output
+    re-scored alone with ``prompt_logprobs``: each generated token must be the argmax or a near tie of it."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    prompts = batched_prompts(n)
+    t0 = time.monotonic()
+
+    def one(p: dict[str, str]) -> dict[str, Any]:
+        try:
+            return {"id": p["id"], **_batched_request(base_url, model, p["prompt"], max_tokens, timeout)}
+        except Exception as e:  # noqa: BLE001 - recorded, counted as an error
+            return {"id": p["id"], "error": repr(e)[:500]}
+
+    with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        items = list(ex.map(one, prompts))
+    gen_s = time.monotonic() - t0
+    bad: list[dict[str, Any]] = []
+    n_tok = n_argmax = n_tie = n_unknown = 0
+    for it in items:
+        if it.get("error"):
+            continue
+        pids, ids = it["prompt_token_ids"], it["token_ids"]
+        try:
+            r = requests.post(f"{base_url.rstrip('/')}/v1/completions", timeout=timeout,
+                              json={"model": model, "prompt": pids + ids, "max_tokens": 1, "temperature": 0.0,
+                                    "prompt_logprobs": 1})
+            r.raise_for_status()
+            gaps = rescore_gaps(r.json()["choices"][0]["prompt_logprobs"], len(pids), ids)
+        except Exception as e:  # noqa: BLE001
+            it["rescore_error"] = repr(e)[:500]
+            continue
+        n_tok += len(gaps)
+        n_unknown += sum(g is None for g in gaps)
+        n_argmax += sum(g is not None and g <= 0 for g in gaps)
+        n_tie += sum(g is not None and 0 < g <= NEAR_TIE_NATS for g in gaps)
+        bad += [{"id": it["id"], "pos": k, "gap": g} for k, g in enumerate(gaps)
+                if g is not None and g > NEAR_TIE_NATS]
+    errors = [i.get("error") or i.get("rescore_error") for i in items if i.get("error") or i.get("rescore_error")]
+    return {"n": n, "concurrency": concurrency, "max_tokens": max_tokens, "gen_s": round(gen_s, 2),
+            "n_error": sum(bool(i.get("error")) for i in items),
+            "n_rescore_error": sum(bool(i.get("rescore_error")) for i in items),
+            "n_tokens": n_tok, "n_argmax": n_argmax, "n_near_tie": n_tie, "n_not_near_tie": len(bad),
+            "n_unknown": n_unknown, "max_gap": max([b["gap"] for b in bad], default=0.0),
+            "not_near_tie": bad[:200], "errors": errors[:5],
+            "token_ids": {i["id"]: i.get("token_ids") for i in items}}
+
+
+def batched_summary(b: dict[str, Any]) -> str:
+    return (f"batched {b['n']} @ {b['concurrency']}: {b['n_tokens']} tokens, {b['n_argmax']} argmax, "
+            f"{b['n_near_tie']} near-tie, {b['n_not_near_tie']} not (max gap {b['max_gap']}), {b['n_unknown']} unknown, "
+            f"{b['n_error']} request / {b['n_rescore_error']} re-score errors")
+
+
 # ------------------------------------------------------------------ comparison
 def first_divergence(a: list[int], b: list[int]) -> int | None:
     """Index of the first differing token (len of the shorter one if one is a prefix); None if equal."""

@@ -294,7 +294,8 @@ def main(args) -> int:
         spec = {"engine": args.engine, "matrix": args.matrix, "notes": args.notes,
                 "seeds": [int(x) for x in args.seeds.split(",")] if args.seeds else None,
                 "only": args.only.split(",") if args.only else None, "code_sha": code_sha,
-                "greedy": not args.no_greedy, "correctness_only": bool(args.correctness_only)}
+                "greedy": not args.no_greedy, "correctness_only": bool(args.correctness_only),
+                "batched_gate": args.batched_gate}
         if args.greedy_reference:  # repo-relative path; the repo (minus results/) is uploaded to /repo
             ref = Path(args.greedy_reference)
             if ref.is_absolute() or not (REPO / ref).is_file() or ref.parts[0] == "results":
@@ -348,6 +349,7 @@ def add_parser(sub) -> None:
     j.add_argument("--no-greedy", action="store_true", help="skip the token-level greedy-equivalence capture")
     j.add_argument("--correctness-only", action="store_true",
                    help="start the server for the first selected point, run probes + greedy gate, no benchmark")
+    j.add_argument("--batched-gate", help="N:CONCURRENCY, e.g. 128:64: greedy under load, every output re-scored")
     j.add_argument("--greedy-reference", help="repo-relative reference JSON (default "
                    "data/greedy_reference/vllm-0.33.0-nospec.json)")
     pr = ms.add_parser("pair", help="GPU: engines A and B interleaved on ONE GPU in one container (D-061)")
