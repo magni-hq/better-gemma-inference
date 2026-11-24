@@ -87,6 +87,8 @@ def main(path, skip=0, take=10 ** 9, conc=4):
              "srv_out": "SERVER OUT: outputs queued -> end of body", "client": "CLIENT: end of body -> first request bytes", "srv_in": "SERVER IN: first bytes -> input queue",
              "total_put": "TOTAL: outputs queued -> next request in input queue", "total_pull": "TOTAL: outputs queued -> pulled"}
     table("finish -> next arrival", [(names[k], v) for k, v in h.items()])
+    hit = sum(x < 10.0 for x in h["total_pull"])
+    print(f"  joined the next batch (pulled < 10 ms after the outputs): {hit} of {len(h['total_pull'])}")
     tot = sorted(h["total_put"])
     if tot:
         print("  TOTAL percentiles:", " ".join(f"p{q}={pct(tot, q / 100):.2f}" for q in (5, 10, 25, 50, 75, 90, 95)))
