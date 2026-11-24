@@ -26,10 +26,10 @@ class AsyncLLM:
 @pytest.mark.parametrize("mod,src", [(P, CORE), (F, FE)])
 def test_patch_applies_once_and_is_idempotent(mod, src):
     out, changed = mod.patch_text(src)
-    assert changed and out.count(P.MARKER) == 1
+    assert changed and out.count(mod.MARKER) == 1
     assert mod.patch_text(out) == (out, False)
     compile(out, "m.py", "exec")
-    with pytest.raises(P.PatchError):
+    with pytest.raises(mod.PatchError):
         mod.patch_text(src.replace(mod.ANCHOR, "        pass\n"))
 
 
