@@ -44,6 +44,7 @@ Env:
                     request at position p over [0, p], K/V read once per request); unset = vLLM's kernel per row.
   G4_TREE_DEPTH     D, the chain depth = draft passes per tree step (default 12).
   G4_TREE_DEPTHS    "72:20,...": depths of single dynamic-tree budgets (tree_adapt picks the budget; D-149).
+  G4_TREE_TRACE     measurement only (tree_trace.py, D-152): verify large dynamic trees, accept what a policy would.
   G4_TREE_ATTN_GLOBAL / G4_TREE_ATTN_SLIDING   verify-attention variant names (kernels/tree_verify_attn.py).
   G4_TREE_SPLITS_GLOBAL / G4_TREE_SPLITS_SLIDING   context split count ("auto" or an int; 1 = DIRECT).
   G4_TREE_MIN_SPLIT_TOKENS   minimum context tokens per split, applied on the device (default 128).
@@ -1384,6 +1385,19 @@ class TreeStep:
                 f"sample_tree={self.sample_tree})")
 
 
+def _load_trace():
+    """tree_trace.Trace when G4_TREE_TRACE is set (measurement), else None (nothing imported)."""
+    if not os.environ.get("G4_TREE_TRACE", "").strip():
+        return None
+    import importlib.util
+
+    p = pathlib.Path(__file__).resolve().parent / "tree_trace.py"
+    spec = importlib.util.spec_from_file_location("g4patch_runtime_tree_trace", p)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.from_env()
+
+
 class TreeRuntime:
     def __init__(self, cfg: TreeConfig | None = None):
         self.cfg = cfg or TreeConfig()
@@ -1400,6 +1414,7 @@ class TreeRuntime:
             self.templates = {n: Shape(leaf_template(self.cfg.depth, k)) for n, k in self.cfg.k.items()}
         self.side_R = None
         self.chain = Shape(chain_parents(MAX_NODES))
+        self.trace = _load_trace()
         self.force_last_row = False  # adaptive_verify: a trimmed chain step (no uniform draft-prefill graph)
         self.budget_set = set(self.cfg.budgets)
         self.step = None            # None: capture / dummy (shape rule) | NOT_TREE | TreeStep
@@ -1617,6 +1632,8 @@ class TreeRuntime:
         if torch.device(dev).type == "cuda":
             self.flat_host = self.flat_host.pin_memory()
         self.flat_key = None
+        if self.trace is not None:
+            self.trace.bind(MR, nmax, mr, dev)
 
     def _shape(self, kind, R, max_nodes, group, kvh, hd):
         """(variant tuple, splits, min split tokens) for one launch shape; cached (host only, no device work)."""
@@ -1852,6 +1869,7 @@ class TreeRuntime:
             return None
         if invalid_drafts is not None:
             raise RuntimeError(f"{NAME}: structured-output requests in a tree step")
+        import numpy as np
         from vllm.v1.worker.gpu.input_batch import get_num_sampled_and_rejected
         from vllm.v1.worker.gpu.metrics.logits import get_num_nans
         from vllm.v1.worker.gpu.sample.gumbel import gumbel_sample
@@ -1875,6 +1893,10 @@ class TreeRuntime:
         cu_q = input_batch.query_start_loc
         _tree_accept[(R,)](argmax, tok, input_batch.cu_num_logits, cu_q, self.parent_b, sampled, num_sampled, path,
                            acc, sampled.stride(0), path.stride(0), W=W, NPAD=triton.next_power_of_2(max(W, 2)))
+        if self.trace is not None and self.n_draft:
+            idx_np = np.asarray(input_batch.idx_mapping_np[:self.n_draft])
+            ns = np.where(self.slot_kind[idx_np] > 0, self.slot_n[idx_np], 0)
+            acc, num_sampled = self.trace.truncate(input_batch.idx_mapping, idx_np, ns, path, acc, num_sampled)
         num_sampled, num_rejected = get_num_sampled_and_rejected(
             num_sampled, input_batch.seq_lens, input_batch.cu_num_logits, input_batch.idx_mapping,
             runner.req_states.prefill_len.gpu)
@@ -2073,6 +2095,8 @@ class TreeRuntime:
             self.par_s[sl, :N + 1] = self.sel_par[:n, :N + 1]
             self.dep_s[sl, :N + 1] = self.sel_dep[:n, :N + 1]
             self.anc_s[sl, :N + 1] = self.sel_anc[:n, :N + 1]
+            if self.trace is not None:
+                self.trace.proposed(sl, n, N)
             self.slot_kind[idx] = 2
             self.slot_n[idx] = N
             return
@@ -2246,9 +2270,11 @@ class TreeRuntime:
         D = self.cfg.depth_of(N)
         C = self.cfg.cands_of(D)
         score = self.cand_score[:R, :C]
-        _, top = torch.topk(score, N, dim=1)                             # candidate indices (node id - 1)
+        vals, top = torch.topk(score, N, dim=1)                          # candidate indices (node id - 1)
         dep = self.cand_dep[:R, :C].gather(1, top)
         order = torch.argsort(dep * (2 * C) + top, dim=1)                # by depth, then candidate index
+        if self.trace is not None:
+            self.trace.select(vals, order, R, N)
         top = top.gather(1, order)
         dep = dep.gather(1, order)
         tok = self.cand_tok[:R, :C].gather(1, top)
