@@ -239,10 +239,15 @@ def reconcile(entries: list[dict[str, Any]], rows: list[dict[str, Any]], path: P
     written = []
     for lid, r in launches(entries).items():
         app = r.get("app_id")
-        if not app or app not in by_app or abs(float(r.get("billed_usd") or -1) - by_app[app]) < 1e-6:
+        if not app or app not in by_app:
+            continue
+        expired = r.get("status") == "reserved" and (
+            time.time() > float(r.get("deadline_unix", 0)) + SCALEDOWN_MARGIN_S)
+        # an unchanged bill still settles a reservation first billed before its deadline
+        if not expired and abs(float(r.get("billed_usd") or -1) - by_app[app]) < 1e-6:
             continue
         upd: dict[str, Any] = {"launch_id": lid, "event": "reconcile", "billed_usd": round(by_app[app], 6)}
-        if r.get("status") == "reserved" and time.time() > float(r.get("deadline_unix", 0)) + SCALEDOWN_MARGIN_S:
+        if expired:
             upd["status"] = "settled-from-billing"
         written.append(append(upd, path))
     return written

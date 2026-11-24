@@ -102,3 +102,15 @@ def test_final_bill_replaces_estimate_only_after_six_hours():
     assert S.launch_cost({**rec, "billed_usd": None}, now) == 0.5      # never billed: estimate stays
     assert S.launch_cost({**rec, "billed_usd": 0.9}, now) == pytest.approx(0.9)  # bill above estimate always counts
     assert S.launch_cost({"status": "reserved", "worst_usd": 2.0, "billed_usd": 0.1}, now) == 2.0  # open: worst
+
+
+def test_reconcile_settles_expired_reservation_with_unchanged_bill(tmp_path):
+    L = tmp_path / "ledger.jsonl"
+    rows = [{"app_id": "ap-9", "cost": "0.18", "object_id": "ap-9"}]
+    S.append({"launch_id": "x", "status": "reserved", "worst_usd": 2.0, "app_id": "ap-9",
+              "deadline_unix": time.time() + 500}, L)
+    S.append({"launch_id": "x", "event": "reconcile", "billed_usd": 0.18}, L)
+    assert S.reconcile(S.read(L), rows, L) == []  # still inside its deadline: stays at the worst case
+    S.append({"launch_id": "x", "deadline_unix": time.time() - 500}, L)
+    assert S.reconcile(S.read(L), rows, L)[0]["status"] == "settled-from-billing"
+    assert S.reconcile(S.read(L), rows, L) == []
