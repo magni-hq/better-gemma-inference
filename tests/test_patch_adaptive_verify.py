@@ -46,14 +46,14 @@ def test_registered_and_gated(monkeypatch):
 
 def test_configs_differ_from_the_lead_only_in_the_chain_rule():
     lead = EngineConfig.load(LEAD)
-    for sfx in ("av6", "av7"):
+    for sfx, ranges in (("av6", [(33, 4096)]), ("av7", [(33, 4096)]), ("av716", [(16, 16), (33, 4096)])):
         e = EngineConfig.load(f"{LEAD}-{sfx}")
         assert e.raw["image_patches"] == lead.raw["image_patches"] + [P.NAME]
         env = dict(e.env)
         rules = P.parse_rules(env.pop(P.ENV))
-        assert env == dict(lead.env) and [(r.lo, r.hi) for r in rules] == [(33, 4096)]
+        assert env == dict(lead.env) and [(r.lo, r.hi) for r in rules] == ranges
         diff = [(a, b) for a, b in zip(lead.args, e.args) if a != b]
-        assert len(diff) == 1 and f"[33,4096,{rules[0].k}]" in str(diff[0][1])
+        assert len(diff) == 1 and all(f"[{r.lo},{r.hi},{r.k}]" in str(diff[0][1]) for r in rules)
 
 
 def test_rules():
