@@ -1385,6 +1385,7 @@ class TreeRuntime:
             self.templates = {n: Shape(leaf_template(self.cfg.depth, k)) for n, k in self.cfg.k.items()}
         self.side_R = None
         self.chain = Shape(chain_parents(MAX_NODES))
+        self.force_last_row = False  # adaptive_verify: a trimmed chain step (no uniform draft-prefill graph)
         self.budget_set = set(self.cfg.budgets)
         self.step = None            # None: capture / dummy (shape rule) | NOT_TREE | TreeStep
         self.n_draft = 0
@@ -2090,7 +2091,7 @@ class TreeRuntime:
         lti[:R] = rows
 
     def prefill_last_row(self) -> bool:
-        return self.verified_tree
+        return self.verified_tree or self.force_last_row
 
     # ---------------------------------------------------------------------------------------------- side chains
     def is_side_budget(self, k) -> bool:

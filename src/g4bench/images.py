@@ -46,6 +46,8 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "draft_kv_fp8",
                                                      # exact softcap table + certified INT8 target head (model_runner.py)
                                                      "verify_head",
+                                                     # confidence-ranked verification of chain drafts (D-148; model_runner.py)
+                                                     "adaptive_verify",
                                                      # schedule just in time while the drafter runs (engine/core.py only)
                                                      "late_sched",
                                                      # outputs sent by the busy loop (D-146; core.py only)
