@@ -1556,3 +1556,6 @@ deep draft of a finished request still runs when the next prompt arrives. `G4_TR
 most 8 tokens left. `-ta4` (8 / 12 / 20 / 28 by average <= 4 / >= 8 / >= 13, tail): 1K x 1 1.120 (AB; the second pair did not fit the job) with
 TTFT 0.987, 8K x 1 1.056 / 1.043 with TTFT 1.00, 1K x 4 1.000 / 1.005 (a tie: tokens per step +5.6 %, step time +3.5 %; median TTFT 1.042-1.051).
 Gate: near-ties only everywhere, 3 to 5 of 8 prompts identical.
+`-ta5` (3-4 requests: 16 deep from an average of 9.5, 8 up to 5): 1K x 4 1.031 (AB) / 1.043 (BA), mean TTFT 1.018 / 0.999, p90 1.24 / 1.14 (worse in both,
+inside the known swing but not settled); 8K x 4 1.018 / 1.007. `-ta6` (from 4096 tokens of context: 18 deep from 8): 8K x 4 1.035 (BA) / 1.040 (AB),
+mean TTFT 1.026 / 1.009, p90 1.62 / 1.00. Gate: near-ties only, 4 to 5 of 8 prompts identical. Not adopted yet: direct pairs vs v1 and other seeds follow.
