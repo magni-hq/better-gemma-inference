@@ -1473,3 +1473,59 @@ Behind "Now" on throughput at 7 of 8 by 1-7 % (1K x 16 and 8K x 16 within 1.5 %,
 8K x 16 574 -> 552 ms, p90 within 2 %: the 8K whole-run p90 losses are the first burst and collisions. Audit: the 2026-11-09 article states seed 0 and one run per
 point (8K x 4: seeds 0-2 averaged); the 2026-11-18 article states seeds only for the original evaluation, so its own seeds are an inference. The saved 2026-11-18 20:21 UTC text capture equals today's page apart from
 table formatting; it has no images, so it neither confirms nor rules out the heatmap. p90 TTFT at >= 4 requests varies 10-20 % between identical runs (CV), so single-run p90 comparisons settle little.
+
+**D-146 (2026-11-24) Where the 4-8 ms between a last token and the next arrival go; host-latency patches; nothing adopted.**
+Patches `latency_trace` / `latency_trace_fe` (env `G4_LATENCY_TRACE`, measurement only) stamp one finish -> next-arrival cycle
+in both server processes; `kernels/trace_arrivals.py` reads them. Lead (`…-dkv8a-lmhq-lt`, one run with the unchanged client, seed 0; 28 matched pairs at 1K x 4, 128 at 1K x 16; matched in finish order), ms median / p90:
+
+| hop | 1K x 4 | 1K x 16 |
+|---|---|---|
+| core: outputs queued -> output thread has them | 0.45 / 0.66 | 0.87 / 1.18 |
+| core msgpack + zmq send | 0.07 / 0.29 | 0.08 / 0.28 |
+| zmq -> frontend, decode, output handler | 0.26 / 0.33 | 0.28 / 0.35 |
+| frontend: process_outputs, finish chunk, usage / [DONE] / end | 0.64 / 0.69 | 0.96 / 1.86 |
+| **server out, total** | **1.42 / 1.66** | **2.25 / 3.06** |
+| **client + loopback: end of body -> first request bytes** | **2.30 / 2.44** | **2.58 / 3.25** |
+| API server: body, routing, parse, validate | 0.72 / 0.77 | 0.68 / 0.77 |
+| tokenize (render) | 1.53 / 1.71 | 1.44 / 2.25 |
+| SamplingParams, response start (access log), add_request, zmq send | 0.92 / 1.00 | 0.83 / 1.02 |
+| zmq -> core, decode, preprocess, input queue | 0.37 / 0.42 | 0.37 / 0.47 |
+| **server in, total** | **3.50 / 3.81** | **3.29 / 4.34** |
+| **outputs queued -> next request in the core's input queue** | **7.23 / 7.74** | **8.14 / 10.54** |
+
+Component medians do not add exactly to total medians. About 70 % of the 1K x 4 total is the server's; the client part includes loopback TCP
+and uvicorn's accept, not separated. GC is ruled out (no pause over 0.6 ms in the window at 1K x 4). The window: the drafter ends on the
+GPU 7.6 ms (1K x 4, p90 7.7) / 6.1 ms (1K x 16) after the outputs; host prep of a step that admits a prompt takes 0.34 + 2.1 ms (schedule
++ forward launch), so an arrival costs no GPU idle up to about 5.1 ms at 1K x 4 and 3.3 ms at 1K x 16. The 1K x 4 distribution (p5 6.2, p95 7.7) is entirely beyond it.
+
+Tokenizer: the 0.06 ms of `hybrid_tok_probe` came from repeated prompts. Unseen text (`kernels/tok_fresh_probe.py`) costs fastokens 0.65 ms (hot) /
+0.8-1.0 ms (after 30 ms idle) at 1K and 2.8-5.2 ms at 8K (HF: 1.4 / 1.5-3.2 and 13-19 ms). In serving the call is 1.2-1.4 ms.
+
+Changes, each env-gated, off by default, output-neutral: `core_inline_send` (busy loop sends outputs when the output thread is idle), `render_inline` (prompts up to N characters
+tokenized on the event loop), `output_spin` (spinning wait for the sampled tokens), `route_first`, `--disable-uvicorn-access-log` (`…-fe`), and `frontend_spin` (event loop polls while serving; not in `…-fe`).
+Traced at 1K x 4, each run on a different GPU: lead 7.23 -> inline send + render_inline + frontend_spin 6.42 -> `…-fe-ls` 5.92 (server out 1.00, server in 2.68) -> plus
+frontend_spin 5.78 ms median (p90 7.7 / 7.8 / 6.9 / 7.2). Most useful: inline send (0.45 -> 0.08 ms at 1K x 4, 0.87 -> 0.08 at 1K x 16; host prep of decode steps 1.69 -> 1.45) and the access log (0.35 -> 0.03 ms
+response start). frontend_spin: 0.1 ms, one core, rejected. (The first `…-fe-lt` run, config hash `ea3da4b2`, had frontend_spin and the access log; the config was renamed in content afterwards.)
+
+late_sched is verified: `tests/test_late_sched_engine.py` (GPU image, vLLM's own input thread over ZMQ, `add_request`, `Scheduler.add_request` and a CUDA event behind real GPU work; 3 passed): a request sent in a
+hold is received, scheduled and counted, two in one hold too, one after it stays queued. D-144's "no request arrived inside a hold" was therefore correct. New knobs `G4_LATE_SCHED_POLL_US` / `_BACKOFF_MS` (defaults unchanged); with 50 us and 0.1 ms the holds
+last 5.3-5.6 ms (3.5 in D-144) with 0.13 ms GPU idle per decode step.
+
+Pairs vs `…-dkv8a-lmhq` (same GPU, AB + BA, seed 0, n = 2), gate as the lead (probes 8/8, 4/8 identical, 4 near-ties; B's tokens equal A's on 8/8 prompts, both passes, in every pair):
+
+| pair | trial | tok/s A -> B (B/A) | mean TTFT | median | p90 |
+|---|---|---|---|---|---|
+| `-fe` 1K x 4 | AB | 1005.5 -> 1005.7 (1.000) | 121.0 -> 114.4 (0.946) | 105.1 -> 104.8 (0.997) | 165.9 -> 109.5 (0.660) |
+|  | BA | 1016.5 -> 1022.2 (1.006) | 116.4 -> 120.0 (1.031) | 104.6 -> 104.3 (0.998) | 152.8 -> 162.5 (1.063) |
+| `-fe-ls` 1K x 4 | AB | 1004.9 -> 1010.4 (1.005) | 116.4 -> 114.8 (0.986) | 105.9 -> 107.1 (1.012) | 117.6 -> 118.3 (1.006) |
+|  | BA | 1024.6 -> 1014.3 (0.990) | 118.7 -> 115.5 (0.973) | 105.8 -> 106.3 (1.005) | 163.0 -> 115.5 (0.709) |
+| `-fe` 1K x 16 | AB | 2609.5 -> 2631.6 (1.008) | 173.2 -> 170.9 (0.986) | 114.2 -> 113.8 (0.996) | 223.9 -> 221.4 (0.989) |
+|  | BA | 2649.7 -> 2642.1 (0.997) | 173.9 -> 175.1 (1.007) | 114.3 -> 114.1 (0.998) | 220.5 -> 204.4 (0.927) |
+| `-fe` 1K x 1 | AB | 326.8 -> 330.7 (1.012) | 70.1 -> 71.4 (1.019) | 69.8 -> 70.2 (1.007) | 76.2 -> 77.1 (1.011) |
+|  | BA | 330.5 -> 330.6 (1.000) | 73.0 -> 72.2 (0.989) | 72.2 -> 72.3 (1.002) | 79.6 -> 77.0 (0.968) |
+
+Ties everywhere (the p90 ratios are the usual swing). Without late_sched a faster host cannot help at 4 or 16 requests: arrivals still miss the frozen batch. With it, 10 of 28 (traced, `-fe-ls`), 7 of 28
+(with frontend_spin) and 2 and 4 of about 36 (untraced pair, two trials) arrivals joined the next batch; a hold cannot be longer without idling the GPU every step. 1K x 1 shows no TTFT gain from 1 ms less server time (noise about +-2 %), which is unexplained. Nothing adopted.
+Not enough remains: a typical arrival is still 0.5-1 ms late, and the rest is the client (about 2.0-2.3 ms), new-text tokenization, and ordinary FastAPI / msgpack / asyncio work in cold caches. At 8K (D-126: 8-16 ms) it is out of reach.
+Not tried: splitting a prefill from the decode step it joins (a mixed 1K step takes 71-76 ms against an estimated 50-55 ms for the prefill alone; inferred from 1K x 1, costs throughput), a C++ / Rust front end, pairing at 8K or 1K x 64, `-fe-ls` at 1K x 16 (its window is 3.3 ms against p5 5.7).
+One probe launch was cut off by a shell timeout (`tok_fresh_probe`, 06:55 UTC); its app was stopped and the run repeated.
