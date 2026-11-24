@@ -1617,3 +1617,9 @@ draft time without adding tokens. Rejected: 28 is deep enough.
 Tests for the D-149 code (2026-11-24): selftest 407 passed, 190 skipped (before the capture fix below); engine tests in the vLLM image (draft_kv_fp8, tree_adapt,
 tree_spec, verify_head) first 131 passed, 2 failed: 23abc1f6 captured every listed budget's draft graph even with `G4_TREE_ADAPT` unset. Now gated on
 `G4_TREE_ADAPT` like the target graphs: 133 passed, 1 skipped (needs `G4_VLLM_SRC`). The `-ta` configs set it, so their captures do not change.
+
+**D-151 (2026-11-24) Batched greedy gate; `-ta6av7` (D-148 + D-149 in one config).** `g4bench modal job --batched-gate N:CONC` sends N distinct prompts (short, ~1K, ~2K)
+at CONC concurrent requests (ids only, EOS ignored, 256 tokens) and re-scores every generated token alone on the same server with `prompt_logprobs`; a token
+passes as argmax or within 0.25 nats. 128 prompts at 64, 32768 tokens each: `-ta6av7` 32706 argmax, 61 near-tie, 1 not (gap 0.3125); `…-lmhq` 32710, 54,
+4 not (0.27, 0.375, 0.375, 3.125). No evidence that trimmed steps add errors. The 3.125 gap (prompt b047, position 181, a "1" where the re-score prefers "0") is
+not a near tie and is in the lead; cause open. Identical texts between the two: 56 of 128.
