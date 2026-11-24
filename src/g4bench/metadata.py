@@ -43,9 +43,11 @@ ENV_ALLOWLIST = (
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
     "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS",  # draft_kv_fp8: draft attention on an FP8 shadow of the shared KV
     "G4_VERIFY_HEAD_LUT", "G4_VERIFY_HEAD_Q", "G4_VERIFY_HEAD_Q_MAX_M", "G4_VERIFY_HEAD_STATS",  # verify_head
-    "G4_CORE_INLINE_SEND", "G4_RENDER_INLINE_CHARS", "G4_FRONTEND_SPIN_MS",  # host-latency patches (D-146)
+    "G4_CORE_INLINE_SEND", "G4_RENDER_INLINE_CHARS", "G4_FRONTEND_SPIN_MS",
+    "G4_OUTPUT_SPIN", "G4_ROUTE_FIRST",  # host-latency patches (D-146)
     "G4_LATENCY_TRACE",  # latency_trace: finish -> next arrival timeline (measurement)
-    "G4_LATE_SCHED_MAX_MS", "G4_LATE_SCHED_MIN_RUNNING", "G4_LATE_SCHED_LOG_EVERY",  # late_sched: late binding
+    "G4_LATE_SCHED_MAX_MS", "G4_LATE_SCHED_MIN_RUNNING", "G4_LATE_SCHED_LOG_EVERY",
+    "G4_LATE_SCHED_POLL_US", "G4_LATE_SCHED_BACKOFF_MS",  # late_sched: late binding
 )
 
 NVSMI_FIELDS = (

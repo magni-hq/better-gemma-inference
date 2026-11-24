@@ -15,7 +15,9 @@ from g4bench.metadata import ENV_ALLOWLIST
 from g4bench.patches import apply as A
 from g4bench.patches import core_inline_send as C
 from g4bench.patches import frontend_spin as F
+from g4bench.patches import output_spin as O
 from g4bench.patches import render_inline as R
+from g4bench.patches import route_first as RF
 
 CORE = f'''\
 class EngineCoreProc:
@@ -69,7 +71,16 @@ class EngineClient:
 {F.START_ANCHOR}'''
 
 
-@pytest.mark.parametrize("mod,src", [(C, CORE), (R, RENDER), (F, FE)])
+SPIN = f'''\
+class AsyncOutput:
+    def __init__(self):
+{O.ANCHOR}'''
+APP = f'''\
+def build_app(app):
+{RF.ANCHOR}'''
+
+
+@pytest.mark.parametrize("mod,src", [(C, CORE), (R, RENDER), (F, FE), (O, SPIN), (RF, APP)])
 def test_patch_applies_once_and_is_idempotent(mod, src):
     out, changed = mod.patch_text(src)
     assert changed and mod.patch_text(out) == (out, False)
@@ -79,8 +90,8 @@ def test_patch_applies_once_and_is_idempotent(mod, src):
 
 
 def test_registered():
-    names = {"core_inline_send", "render_inline", "frontend_spin"}
-    assert names <= set(A.KNOWN) & set(VLLM_PATCHES_EXP) and {C.ENV, R.ENV, F.ENV} <= set(ENV_ALLOWLIST)
+    names = {"core_inline_send", "render_inline", "frontend_spin", "output_spin", "route_first"}
+    assert names <= set(A.KNOWN) & set(VLLM_PATCHES_EXP) and {C.ENV, R.ENV, F.ENV, O.ENV, RF.ENV} <= set(ENV_ALLOWLIST)
 
 
 def core_ns():
@@ -165,3 +176,24 @@ def test_frontend_spin(monkeypatch, ms, polls):
 
     during, after, end = asyncio.run(main())
     assert (during > 20) is polls and end == after  # stops after the linger
+
+
+@pytest.mark.parametrize("gate", [None, "1"])
+def test_output_spin_and_route_first_gates(monkeypatch, gate):
+    for e in (O.ENV, RF.ENV):
+        monkeypatch.delenv(e, raising=False)
+        if gate:
+            monkeypatch.setenv(e, gate)
+    cuda = types.SimpleNamespace(Event=lambda blocking: blocking)
+    ns: dict = {"torch": types.SimpleNamespace(cuda=cuda, Tensor=object)}
+    exec(O.patch_text(SPIN)[0], ns)
+    assert ns["AsyncOutput"]().copy_event is (gate is None)
+    ns = {"sagemaker_standards_bootstrap": lambda a: a}
+    exec(RF.patch_text(APP)[0], ns)
+    routes = [types.SimpleNamespace(path=p) for p in ("/health", "/v1/models", "/v1/completions", "/x")]
+    app = types.SimpleNamespace(router=types.SimpleNamespace(routes=routes))
+    ns["build_app"](app)
+    want = ["/health", "/v1/models", "/v1/completions", "/x"]
+    if gate:
+        want = ["/v1/completions", "/health", "/v1/models", "/x"]
+    assert [r.path for r in app.router.routes] == want

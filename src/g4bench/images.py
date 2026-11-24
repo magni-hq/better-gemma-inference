@@ -52,6 +52,10 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "render_inline",
                                                      # API-server event loop polls while serving (async_llm.py)
                                                      "frontend_spin",
+                                                     # spinning wait for the sampled tokens (gpu/async_utils.py)
+                                                     "output_spin",
+                                                     # generation routes matched first (launchers/app.py)
+                                                     "route_first",
                                                      # finish -> next arrival timeline (measurement only; core.py, async_llm.py)
                                                      "latency_trace", "latency_trace_fe",
                                                      # per-step GPU busy / idle timing (measurement only; model_runner.py)
