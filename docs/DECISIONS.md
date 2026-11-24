@@ -1438,3 +1438,16 @@ the kernel saving); 1K x 4 / x 16 are positive in both trials but within ~1 %; 8
 both ways between trials (noise). 8K x 64 not run. First attempt (`…-pair-…-04db`) invalid: B crashed at startup on a swapped argument that the
 unit test's stand-in had wrong too; a test against the installed LogitsProcessor now covers it. Costs 1 GiB of KV pool. Not tried: larger shortlist
 / more candidates per tile / group 64 to cut the fallback rate.
+
+**D-144 (2026-11-23) Just-in-time scheduling (`late_sched`) rejected.** Patch on `engine/core.py` (env `G4_LATE_SCHED_MAX_MS`): keep
+taking arrivals while the GPU still runs the previous step's drafter, then schedule; the hold adapts per running-request
+bucket. Pairs (same GPU, AB + BA, seed 0, n = 2; B = `…-dkv8a-lmhq-ls`; A = `-ls0`, measure only, at 1K x 4 and 1K x 64, the
+lead at 1K x 16), B/A throughput (mean TTFT) (p90 TTFT): 1K x 4 1.024 / 1.000 (1.004 / 1.028) (1.069 / 1.433); 1K x 16 0.983 / 0.991
+(1.027 / 1.007) (1.036 / 0.816); 1K x 64 1.001 / 0.997 (1.010 / 0.992) (1.284 / 1.100). No throughput or TTFT gain, a loss at 1K x 16. The 1K x 4
+1.024 came from a slow control segment (989 vs 1009 tok/s in the other trial). The adaptive hold settled at 3.5 ms (1K x 4), 3.3
+ms (1K x 16) and 0.8 ms (1K x 64) and in the server logs read no request ever arrived inside one; clients need 4-8 ms
+(D-126), so the likely reason is that replacements arrive after the hold ends. A fault in receiving or counting arrivals was not
+ruled out (the patch's unit tests use a stand-in queue). Gate as the lead: probes 8/8, 4/8 identical, 4 near-ties. Measurement: GPU idle between the drafter's end and the target's forward
+launch, taken at the launch, i.e. after input preparation, is 0.057 ms per decode step at 1K x 4 and 0.29 ms at 1K x 64 (`-ls0`): D-138's reading that the GPU is
+almost never idle holds at 1K x 4, although its start event was recorded before input preparation and could have hidden more. First `-ls` /
+`-ls0` configs (on dkv8a) lacked the patch in `image_patches`; never run, removed.
