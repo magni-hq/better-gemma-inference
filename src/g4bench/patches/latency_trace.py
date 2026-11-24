@@ -257,8 +257,13 @@ def install_core(sink) -> None:
 
     def send(socket, buffers):
         t = now()
+        inline = getattr(C, "_G4_INLINE_OUT", None)  # core_inline_send: sent by the busy loop itself
         r = send0(socket, buffers)
         o = st["out"]
+        if inline:
+            outs = inline.pop()
+            o = [round(t, 6), round(t, 6), [x.request_id for x in outs.outputs if x.finish_reason is not None],
+                 len(outs.outputs)]
         if o is not None:
             sink.add("O", o[0], o[1], round(t, 6), round(now(), 6), o[2], o[3])
         return r
@@ -276,9 +281,12 @@ def install_frontend(sink) -> None:
     import time
 
     from uvicorn.protocols.http import httptools_impl as H
+    from vllm.entrypoints.openai.completion.serving import OpenAIServingCompletion
     from vllm.renderers.base import BaseRenderer
     from vllm.v1.engine import EngineCoreOutputs
+    from vllm.v1.engine.async_llm import AsyncLLM
     from vllm.v1.engine.core_client import AsyncMPClient
+    from vllm.v1.engine.input_processor import InputProcessor
     from vllm.v1.engine.output_processor import OutputProcessor
     from vllm.v1.serial_utils import MsgpackDecoder
 
@@ -328,6 +336,9 @@ def install_frontend(sink) -> None:
         g = getattr(self, "_g4", None)
         t = now()
         r = await send0(self, message)
+        if g is not None and message["type"] == "http.response.start":
+            g["start"] = t
+            g["start1"] = now()
         if g is not None and message["type"] == "http.response.body":
             w = g["w"]
             w.append(t)
@@ -342,6 +353,40 @@ def install_frontend(sink) -> None:
                                     for k, v in g.items() if k != "rid"}, [round(x, 6) for x in fin.pop(rid, ())])
         return r
 
+    def stamp_async(cls, name, key):
+        f0 = getattr(cls, name)
+
+        async def f(*a, **k):
+            g = cur.get()
+            if g is not None:
+                g[key + "0"] = now()
+            r = await f0(*a, **k)
+            if g is not None:
+                g[key + "1"] = now()
+            return r
+
+        setattr(cls, name, f)
+
+    def stamp_sync(cls, name, key):
+        f0 = getattr(cls, name)
+
+        def f(*a, **k):
+            g = cur.get() or last
+            g[key + "0"] = now()
+            r = f0(*a, **k)
+            g[key + "1"] = now()
+            return r
+
+        setattr(cls, name, f)
+
+    last: dict = {}  # stamps from executor threads (no request context there)
+    stamp_async(OpenAIServingCompletion, "create_completion", "cc")
+    stamp_async(BaseRenderer, "render_prompts_async", "rp")
+    stamp_async(BaseRenderer, "process_for_engine_async", "pe")
+    stamp_async(AsyncLLM, "add_request", "ar")
+    stamp_sync(BaseRenderer, "_tokenize_prompt", "tok")
+    stamp_sync(InputProcessor, "process_inputs", "pi")
+    stamp_sync(OutputProcessor, "add_request", "op")
     rc0 = BaseRenderer.render_cmpl_async
 
     async def render_cmpl_async(self, *a, **k):
@@ -351,6 +396,9 @@ def install_frontend(sink) -> None:
         r = await rc0(self, *a, **k)
         if g is not None:
             g["render1"] = now()
+            for k in ("tok0", "tok1"):
+                if k not in g and k in last:
+                    g[k] = last[k]
         return r
 
     ar0 = AsyncMPClient.add_request_async
