@@ -1559,3 +1559,18 @@ Gate: near-ties only everywhere, 3 to 5 of 8 prompts identical.
 `-ta5` (3-4 requests: 16 deep from an average of 9.5, 8 up to 5): 1K x 4 1.031 (AB) / 1.043 (BA), mean TTFT 1.018 / 0.999, p90 1.24 / 1.14 (worse in both,
 inside the known swing but not settled); 8K x 4 1.018 / 1.007. `-ta6` (from 4096 tokens of context: 18 deep from 8): 8K x 4 1.035 (BA) / 1.040 (AB),
 mean TTFT 1.026 / 1.009, p90 1.62 / 1.00. Gate: near-ties only, 4 to 5 of 8 prompts identical. Not adopted yet: direct pairs vs v1 and other seeds follow.
+
+**D-150 (2026-11-24) `-ta6` vs v1 on seeds 0, 1, 5, 6 (the heatmap's "Now" seeds).** Same-GPU pairs v1 (A) vs `…-lmhq-ta6` (B), one repeat per seed,
+two seeds AB and two BA per workload; geometric means of B/A over seeds (min-max). Speed-up over v1, heatmap convention (TTFT = A/B):
+
+| | throughput | "Now" | mean TTFT | "Now" | p90 TTFT |
+|---|---|---|---|---|---|
+| 1K x 1 | 1.563 (1.519-1.588) | 1.46 | 1.004 | 1.04 | 1.023 |
+| 8K x 1 | 1.432 (1.424-1.438) | 1.44 | 1.057 | 1.07 | 1.054 |
+| 1K x 4 | 1.272 (1.249-1.309) | 1.29 | 0.929 | 1.22 | 1.013 |
+| 8K x 4 | 1.197 (1.176-1.212) | 1.19 | 0.980 | 1.08 | 0.699 |
+
+Throughput: ahead at 1K x 1; 8K x 4 (+0.6 %) and 8K x 1 (-0.6 %) are level within the seed spread; 1K x 4 is 1.4 % behind. Mean TTFT is behind "Now"
+at all four. The 8K x 4 p90 is worse than v1 in all four seeds (1.04, 1.56, 1.57, 1.64): 976-1026 vs 608-652 ms in three of them, so it is not
+run-to-run noise; with 40 requests the p90 rank sits at the edge of the 4-request first burst (mechanism inferred, not traced). 1K x 4 p90 is mixed
+(0.75-1.23). Median TTFT at 1K x 4 is 106-107 vs 93-96 ms. Gate: 8/8 probes, near-ties only, 4 to 5 of 8 prompts identical.
