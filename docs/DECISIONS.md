@@ -1529,3 +1529,38 @@ Ties everywhere (the p90 ratios are the usual swing). Without late_sched a faste
 Not enough remains: a typical arrival is still 0.5-1 ms late, and the rest is the client (about 2.0-2.3 ms), new-text tokenization, and ordinary FastAPI / msgpack / asyncio work in cold caches. At 8K (D-126: 8-16 ms) it is out of reach.
 Not tried: splitting a prefill from the decode step it joins (a mixed 1K step takes 71-76 ms against an estimated 50-55 ms for the prefill alone; inferred from 1K x 1, costs throughput), a C++ / Rust front end, pairing at 8K or 1K x 64, `-fe-ls` at 1K x 16 (its window is 3.3 ms against p5 5.7).
 One probe launch was cut off by a shell timeout (`tok_fresh_probe`, 06:55 UTC); its app was stopped and the run repeated.
+
+**D-148 (2026-11-24) Confidence-ranked verification above 32 requests (`adaptive_verify`): wins at 64 requests, loses at 16; variant `…-lmhq-av7`, not adopted here.** Headroom first
+(`…-lmhq-avm`, 1K seed 0, uniform chains K = 8 at 64 and 12 at 16, raw trace `G4_SPEC_STATS_TRACE`, `kernels/adaptive_sim.py`): 1077 full steps x 64 requests, 1302 x 16. The draft's rank-1 probability
+(softmax over its 32 rescored candidates) ranks well: 71 % of reached depths have p >= 0.999 (accepted 99.7 %), p in 0.5-0.9 is over-confident by 10-20 points (0.8-0.9 -> 63 %), AUC of cumprod p for "depth 4 / 8 accepted"
+0.94 / 0.95; per-depth recalibration adds <= 0.3 %. Simulated tokens per step at 64 (uniform 4 = 3.96): best 4R of K = 6 4.44 (1.12x), 4.5R of K = 7 4.83 (1.22x); oracle 4.64 / 5.05. With 1.4 ms per draft pass (measured) and
+0.07-0.09 ms per verify row (inferred from earlier depth pairs) that is an estimated +4 to +6 %, flat around K = 6-7, 4-4.5R. At 16: 8R of K = 12 1.04x the tokens of uniform 10 with 32 fewer rows.
+
+Patch (env `G4_ADAPT_VERIFY=lo:hi:K:drafts per request`, unset = upstream): vLLM 0.33 already has the device-side path (trimmed query_start_loc / cu_num_logits; input ids, positions, rejection, KV accounting follow; the scheduler counts
+rejected = scheduled - accepted); the patch supplies a fixed-budget manager ranking on the draft head's stats buffers, one FULL graph per (R, R + budget, q <= K + 1) beside the uniform ones (the tva chain kernel reads row counts on the device),
+and runs draft pass 0 on the last accepted row of each request. Trees, 5-15 and 17-32 requests untouched; mixed prefill steps are trimmed too. Torch tests in the engine image: 28 passed (with spec_stats). First measured step time (`…-av6-st`, K = 6, 4R): decode GPU span 50.3 ms at 64 requests
+(lead 49.9 in D-138, before the FP8 draft KV), draft 7.8 ms, 4.56 tokens per step.
+
+Pairs vs `…-dkv8a-lmhq` (same GPU; tokens per step A -> B):
+
+| pair | trial | B/A tok/s | tokens/step | mean TTFT ms |
+|---|---|---|---|---|
+| `av6` (K 6, 4R) 1K x 64 s0 | AB | 1.026 | 4.21 -> 4.58 | 402 -> 387 |
+|  | BA | 1.027 | 4.21 -> 4.57 | 399 -> 393 |
+| `av7` (K 7, 4.5R) 1K x 64 s0 | AB | 1.027 | 4.21 -> 4.93 | 418 -> 402 |
+|  | BA | 1.046 (A low: 4046) | 4.20 -> 4.93 | 410 -> 399 |
+| `av716` (K 7, 4.5R) 1K x 64 s1 | BA | 1.032 | 4.18 -> 4.89 | 417 -> 403 |
+|  | AB | 1.029 | 4.17 -> 4.91 | 411 -> 400 |
+| `av716` (K 12, 8R) 1K x 16 s1 | BA | 0.969 | 6.38 -> 6.33 | 181 -> 177 |
+|  | AB | 0.983 | 6.39 -> 6.39 | 174 -> 177 |
+| `av7` 8K x 64 s0 | AB | 1.013 | 4.09 -> 4.83 | 2483 -> 2514 |
+|  | BA | 1.014 | 4.09 -> 4.84 | 2531 -> 2519 |
+| `av7` 8K x 64 s1 | BA | 1.016 | 4.05 -> 4.82 | 2491 -> 2508 |
+|  | AB | 1.014 | 4.07 -> 4.81 | 2493 -> 2479 |
+
+1K x 64: 6 of 6 trials 1.026-1.046 (av7: 1.027 / 1.046 / 1.032 / 1.029); 8K x 64: 4 of 4 trials 1.013-1.016. 16 requests rejected: the simulated token gain did not appear (next steps start where the last one was cut, at the uncertain tokens, while a fixed
+depth keeps restarting inside easy runs: the simulation undershot the uniform baseline by 3 % there (6.17 vs 6.38) and by 6 % at 64 (3.96 vs 4.20) but the ranked policies by only 1-3 %). The same effect takes the 64-request estimate from +5 to the measured +3 %.
+Gate per pair: probes 8/8, 4/8 identical, 4 near-ties <= 0.25 nats, as the lead; it runs at 1 request (trees), so it does not touch trimmed steps. Evidence for those: generated texts at 64 requests, identical-text counts of 640 per workload, lead vs lead / lead vs variant:
+1K s0 165, 173 / 145-170 (av6, av7), 1K s1 199 / 157-177, 8K s0 187 / 152-171, 8K s1 153 / 137-149, so agreement with the lead is at the lead's own repeat level or up to 15 % below it (batch composition changes with step timing); it is not token-level proof.
+Limits: n = 2 per seed and order, two seeds; structured outputs, logprobs and sampling (temperature > 0) with trimmed steps untested at runtime (layout covered by unit tests only); batches above 96-102 requests fall back to piecewise graphs (no varlen capture); 17-63 requests and other workloads not paired; K = 7 charges
+512 tokens per step against the 8704 budget, which leaves exactly 8192 for a prompt. Not tried: a budget that adapts per step (only a fixed one per request), K = 8 with 5R, ranking on a second feature, dropping requests from late draft passes, 33-63 requests with their own rule.
