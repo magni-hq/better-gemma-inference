@@ -24,6 +24,10 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         async_output = object()
         ec_connector_output = None
         model_runner_output = type("O", (), {})()
+        if self.speculator is not None:
+            spec_hidden_states = get_drafter_hidden_states(
+                self.model, draft_hidden_states
+            )
         model_runner_output.ec_connector_output = ec_connector_output
 
         return async_output
@@ -35,7 +39,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
 
 def test_patch_applies_once_and_is_idempotent():
     out, changed = P.patch_text(UPSTREAM)
-    assert changed and out.count(P.MARKER) == 3
+    assert changed and out.count(P.MARKER) == 4
     assert P.patch_text(out) == (out, False)
     compile(out, "model_runner.py", "exec")
 
