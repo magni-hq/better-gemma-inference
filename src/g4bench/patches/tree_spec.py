@@ -2252,7 +2252,8 @@ class TreeRuntime:
         dep = dep.gather(1, order)
         tok = self.cand_tok[:R, :C].gather(1, top)
         par_id = self.cand_par[:R, :C].gather(1, top)                    # 0 = root
-        pos_of = torch.zeros((R, C + 1), dtype=torch.int64, device=score.device)
+        # sized for the deepest budget: while graphs are captured the frontier rows can hold its node ids
+        pos_of = torch.zeros((R, self.cfg.cands + 1), dtype=torch.int64, device=score.device)
         pos_of.scatter_(1, top + 1, torch.arange(1, N + 1, device=score.device).expand(R, N))
         par = pos_of.gather(1, par_id)                                   # new parent index (root = 0)
         self.sel_tok[:R, :N] = torch.where((tok >= 0) & (tok < self.vocab), tok, 0)
