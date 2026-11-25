@@ -1681,3 +1681,9 @@ delayed prompts among 40 straddles the p90 rank) and v1 is in the high mode in 2
 acts above 32 requests, so a loss at 4 would come from its per-step host path or be spread: four ratios from 0.960 to 1.020 do not settle it, seeds 2 and 3 follow. `-ta6` itself accepts 9.76 / 8.44 here against 10.17 / 8.83 in D-150 (same seeds; same GPU type but another
 host, and the code changed in between): not explained, and it means the 8K x 1 drop in D-154 is not from `-av7`.
 Selftest on 4c165571: 418 passed, 195 skipped (the `batched_gate` fixture fix included).
+
+**D-156 (2026-11-25) `-ta6av7` adopted as the lead.** `-ta6` vs `-ta6av7` at 1K x 4, seeds 2 and 3 (n = 1 per seed and order): 1.039 / 1.019 (AB), 1.010 / 0.981 (BA). With D-155's 1.020 / 0.985 / 0.969 / 0.960, the eight ratios have geometric mean
+0.997 (spread about +-3 %), so no cost at 4 requests shows; 8K x 1 was 1.000-1.012 (D-155). Gains over the previous lead are +2.6 to +4.6 % at 1K x 64 and +1.3 to +1.6 % at 8K x 64 (D-148). Evidence for adoption: greedy gate and probes in every pair, batched gate (768 prompts
+at 64) not worse than the lead (D-151), engine tests 118 passed, selftest 418 passed. Not established: 1K x 1, 8K x 4 and the 16-request workloads were compared only with v1, and structured output, logprobs and temperature > 0 on trimmed steps are untested.
+Absolute throughput from the v1 pairs (mean of seeds 0, 1, 5, 6) over Backboard's published 2026-11-18 figures: 1K x 1 1.165, 1K x 4 1.045, 1K x 16 1.001, 1K x 64 0.997, 8K x 1 1.048, 8K x 4 1.036, 8K x 16 0.994, 8K x 64 1.033. These are not
+calibrated: our GPUs run the article's recipe 1-3 % faster than the article did, so a same-GPU ratio to `mtp4` is needed (next). Mean p90 TTFT over the same figures (Backboard / ours would be below 1): ours is higher at every workload, 77 vs 71 ms at 1K x 1 to 151 vs 80 ms at 1K x 4.
