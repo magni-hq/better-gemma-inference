@@ -1668,3 +1668,10 @@ n = 1 per seed and order: throughput 1.003 / 1.014 (AB), 1.009 / 1.011 (BA), geo
 all four), median 1.029-1.041, p90 0.90-1.17. Throughput gains 0.9 % and TTFT loses 2.3 %: the longer step delays arrivals, and TTFT is the larger gap. 8K x 64 not run. The 64-request throughput gap stays at about 3 %.
 Tests (2026-11-25): selftest 417 passed, 195 skipped, 1 failed (stale argument namespace in `tests/test_greedy_gate.py` without `batched_gate`; fixed in a58b47b9 and the test run directly passes, full rerun pending);
 engine tests (adaptive_verify, tree_adapt, tree_spec, verify_head, draft_kv_fp8) 118 passed, 1 skipped (needs `G4_VLLM_SRC`).
+
+**D-154 (2026-11-25) `-ta6av7` vs v1 at 1 and 4 requests, seeds 0, 1, 5, 6, the opposite order per seed to D-150.** One repeat per seed; D-150's `-ta6` pairs plus these make each seed measured in both orders.
+Throughput over v1 (`-ta6av7` / `-ta6` of D-150 / "Now"): 1K x 1 1.558 / 1.563 / 1.46; 8K x 1 1.413 / 1.432 / 1.44; 1K x 4 1.261 / 1.272 / 1.29; 8K x 4 1.196 / 1.197 / 1.19. Mean TTFT speed-up (same order): 0.994 / 1.004 / 1.04;
+1.050 / 1.057 / 1.07; 0.896 / 0.929 / 1.22; 1.039 / 0.980 / 1.08. At 8K x 1 acceptance is lower in all four seeds (9.76, 8.44, 9.93, 9.77 vs 10.17, 8.83, 9.97, 10.04) and all four ratios are 0.2-2.7 % lower: not explained (different GPU and texts, or the
+adaptive_verify patch costing something outside its range); a direct `-ta6` vs `-ta6av7` pair follows.
+8K x 4 p90: correction to D-150, which called our p90 loss real. Absolute p90 over all 8 seed-runs per side: `-ta6`/`-ta6av7` 976, 1006, 632, 1026, 1034, 653, 585, 590 ms; v1 626, 613, 608, 652, 673, 655, 1025, 1084 ms. The metric is bimodal (about 600 or about 1030, as the count of
+delayed prompts among 40 straddles the p90 rank) and v1 is in the high mode in 2 of 8, ours in 4 of 8: no reliable difference in 8 runs per side. 1K x 4: median 107 vs 93-96 ms in all 8 pairs, p90 112-165 vs 99-158, so there the slower arrival is real.
