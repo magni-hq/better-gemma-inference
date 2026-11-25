@@ -310,6 +310,102 @@ def batched_run(base_url: str, model: str, n: int, concurrency: int, max_tokens:
             "token_ids": {i["id"]: i.get("token_ids") for i in items}}
 
 
+MIXED_KINDS = ("greedy", "logprobs", "json", "sample")
+MIXED_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["title", "year", "tags", "summary"],
+                "properties": {"title": {"type": "string", "maxLength": 80}, "year": {"type": "integer"},
+                               "tags": {"type": "array", "items": {"type": "string", "maxLength": 20},
+                                        "minItems": 3, "maxItems": 3},
+                               "summary": {"type": "string", "maxLength": 400}}}
+
+
+def mixed_json_ok(text: str) -> bool:
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return False
+    return (isinstance(d, dict) and set(d) == set(MIXED_SCHEMA["required"]) and isinstance(d["title"], str)
+            and isinstance(d["summary"], str) and type(d["year"]) is int and isinstance(d["tags"], list)
+            and len(d["tags"]) == 3 and all(isinstance(t, str) for t in d["tags"]))
+
+
+def mixed_run(base_url: str, model: str, n: int, concurrency: int, max_tokens: int = GREEDY_MAX_TOKENS,
+              timeout: float = 900) -> dict[str, Any]:
+    """Greedy, greedy + logprobs, JSON-schema and temperature 0.8 requests in one batch (what the argmax-only fast paths
+    and the trimmed verify steps have to survive). Outputs re-scored alone: greedy kinds must be argmax or near ties,
+    returned logprobs must match the re-score, JSON must parse to the schema; sampled tokens get their mean logprob
+    (compare with an upstream run of the same gate)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    prompts = batched_prompts(n)
+    url = base_url.rstrip("/")
+
+    def one(i: int) -> dict[str, Any]:
+        kind = MIXED_KINDS[i % 4]
+        body: dict[str, Any] = {"model": model, "messages": _chat(prompts[i]["prompt"]), "temperature": 0.0, "seed": i,
+                                "max_tokens": max_tokens, "ignore_eos": True, "return_token_ids": True}
+        if kind == "logprobs":
+            body.update(logprobs=True, top_logprobs=2)
+        elif kind == "sample":
+            body.update(temperature=0.8, top_p=0.95)
+        elif kind == "json":
+            body.update(ignore_eos=False, max_tokens=512, messages=_chat(f"Invent a short film number {i} as JSON."),
+                        response_format={"type": "json_schema",
+                                         "json_schema": {"name": "film", "schema": MIXED_SCHEMA, "strict": True}})
+        try:
+            r = requests.post(f"{url}/v1/chat/completions", timeout=timeout, json=body)
+            r.raise_for_status()
+            j = r.json()
+            ch = j["choices"][0]
+            lp = [x["logprob"] for x in (ch.get("logprobs") or {}).get("content") or []]
+            return {"kind": kind, "pids": j["prompt_token_ids"], "ids": ch["token_ids"], "lp": lp,
+                    "text": ch["message"]["content"] or "", "finish": ch["finish_reason"]}
+        except Exception as e:  # noqa: BLE001 - recorded, counted as an error
+            return {"kind": kind, "error": repr(e)[:500]}
+
+    with ThreadPoolExecutor(max_workers=concurrency) as ex:
+        items = list(ex.map(one, range(n)))
+    out: dict[str, Any] = {"n": n, "concurrency": concurrency, "max_tokens": max_tokens, "kinds": {}}
+    for kind in MIXED_KINDS:
+        its = [i for i in items if i["kind"] == kind]
+        ok = [i for i in its if "error" not in i]
+        k: dict[str, Any] = {"n": len(its), "n_error": len(its) - len(ok), "n_rescore_error": 0,
+                             "errors": [i["error"] for i in its if "error" in i][:3]}
+        out["kinds"][kind] = k
+        if kind == "json":
+            bad = [i["text"][:300] for i in ok if not mixed_json_ok(i["text"])]
+            k.update(n_valid=len(ok) - len(bad), n_length=sum(i["finish"] == "length" for i in ok), invalid=bad[:5])
+            continue
+        gaps: list[float | None] = []
+        lps: list[float] = []
+        diffs: list[float] = []
+        k["n_bad_length"] = sum(len(i["ids"]) != max_tokens for i in ok)
+        k["n_bad_logprob_count"] = sum(kind == "logprobs" and len(i["lp"]) != len(i["ids"]) for i in ok)
+        for i in ok:
+            try:
+                r = requests.post(f"{url}/v1/completions", timeout=timeout,
+                                  json={"model": model, "prompt": i["pids"] + i["ids"], "max_tokens": 1,
+                                        "temperature": 0.0, "prompt_logprobs": 1})
+                r.raise_for_status()
+                plp = r.json()["choices"][0]["prompt_logprobs"]
+            except Exception as e:  # noqa: BLE001
+                k["n_rescore_error"] += 1
+                k["errors"].append(repr(e)[:300])
+                continue
+            gaps += rescore_gaps(plp, len(i["pids"]), i["ids"])
+            rows = [((plp[len(i["pids"]) + t] or {}).get(str(tok)) or {}).get("logprob")
+                    for t, tok in enumerate(i["ids"])]
+            lps += [x for x in rows if x is not None]
+            diffs += [abs(a - b) for a, b in zip(i["lp"], rows) if b is not None]
+        known = [g for g in gaps if g is not None]
+        k.update(n_tokens=len(gaps), n_unknown=len(gaps) - len(known), n_argmax=sum(g <= 0 for g in known),
+                 n_near_tie=sum(0 < g <= NEAR_TIE_NATS for g in known),
+                 n_not_near_tie=sum(g > NEAR_TIE_NATS for g in known), max_gap=max(known, default=0.0),
+                 mean_logprob=sum(lps) / max(len(lps), 1))
+        if diffs:
+            k.update(logprob_mean_abs_diff=sum(diffs) / len(diffs), logprob_max_abs_diff=max(diffs))
+    return out
+
+
 def batched_summary(b: dict[str, Any]) -> str:
     return (f"batched {b['n']} @ {b['concurrency']}: {b['n_tokens']} tokens, {b['n_argmax']} argmax, "
             f"{b['n_near_tie']} near-tie, {b['n_not_near_tie']} not (max gap {b['max_gap']}), {b['n_unknown']} unknown, "

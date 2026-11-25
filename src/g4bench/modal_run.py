@@ -349,7 +349,8 @@ def add_parser(sub) -> None:
     j.add_argument("--no-greedy", action="store_true", help="skip the token-level greedy-equivalence capture")
     j.add_argument("--correctness-only", action="store_true",
                    help="start the server for the first selected point, run probes + greedy gate, no benchmark")
-    j.add_argument("--batched-gate", help="N:CONCURRENCY, e.g. 128:64: greedy under load, every output re-scored")
+    j.add_argument("--batched-gate", help="N:CONCURRENCY[:mixed], e.g. 128:64: greedy under load, every output re-scored; mixed adds "
+                   "logprobs, JSON-schema and sampled requests")
     j.add_argument("--greedy-reference", help="repo-relative reference JSON (default "
                    "data/greedy_reference/vllm-0.33.0-nospec.json)")
     pr = ms.add_parser("pair", help="GPU: engines A and B interleaved on ONE GPU in one container (D-061)")

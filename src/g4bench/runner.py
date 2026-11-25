@@ -419,14 +419,19 @@ def _correctness(run_dir: Path, base_url: str, model: str, *, greedy: bool = Tru
                 out["greedy_compare"] = {"pass": None, "error": f"no reference at "
                                          f"{reference or correctness.reference_path()}"}
         if batched:
-            n, conc = (int(x) for x in batched.split(":"))
-            out["batched"] = correctness.batched_run(base_url, model, n, conc)
+            n, conc, *mode = batched.split(":")
+            if mode == ["mixed"]:
+                out["mixed"] = correctness.mixed_run(base_url, model, int(n), int(conc))
+            else:
+                out["batched"] = correctness.batched_run(base_url, model, int(n), int(conc))
     except Exception as e:  # noqa: BLE001 - recorded, and the run is flagged by analysis
         out["error"] = repr(e)[:2000]
     (run_dir / "correctness.json").write_text(json.dumps(out, indent=1))
     msg = f"[g4bench] correctness: {out.get('probes', {}).get('n_ok')}/{len(correctness.PROBES)} probes ok"
     if "greedy_compare" in out:
         msg += "; " + correctness.summary_line(out["greedy_compare"])
+    if "mixed" in out:
+        msg += "; mixed " + json.dumps(out["mixed"]["kinds"])[:2000]
     if "batched" in out:
         msg += "; " + correctness.batched_summary(out["batched"])
     if "greedy_ids_compare" in out:

@@ -44,3 +44,30 @@ def test_batched_run_counts(monkeypatch):
     assert (b["n_error"], b["n_rescore_error"], b["n_tokens"]) == (1, 0, 6)
     assert (b["n_argmax"], b["n_near_tie"], b["n_not_near_tie"], b["n_unknown"]) == (3, 0, 3, 0)
     assert b["max_gap"] == 1.8 and "3 not" in C.batched_summary(b)
+
+
+GOOD_JSON = '{"title": "a", "year": 1, "tags": ["x", "y", "z"], "summary": "s"}'
+
+
+def test_mixed_json_ok():
+    assert C.mixed_json_ok(GOOD_JSON)
+    for bad in (GOOD_JSON[:-1], GOOD_JSON.replace("1", '"1"'), GOOD_JSON.replace(', "z"', ""), "[]"):
+        assert not C.mixed_json_ok(bad)
+
+
+def test_mixed_run_counts(monkeypatch):
+    def post(url, json=None, timeout=None):
+        if url.endswith("/chat/completions"):
+            lp = {"content": [{"logprob": -0.1}, {"logprob": -0.5}]} if json.get("logprobs") else None
+            return _Resp({"prompt_token_ids": [1, 2], "choices": [
+                {"token_ids": [5, 6], "logprobs": lp, "finish_reason": "stop",
+                 "message": {"content": GOOD_JSON if "response_format" in json else "t"}}]})
+        plp = [None, {"2": {"logprob": -0.5}}, {"5": {"logprob": -0.1}},
+               {"6": {"logprob": -0.4}, "9": {"logprob": -0.3}}]
+        return _Resp({"choices": [{"prompt_logprobs": plp}]})
+
+    monkeypatch.setattr(C.requests, "post", post)
+    k = C.mixed_run("http://x", "m", 8, 4, 2)["kinds"]
+    assert k["json"]["n_valid"] == 2 and all(v["n_error"] == 0 and v["n"] == 2 for v in k.values())
+    assert (k["greedy"]["n_argmax"], k["greedy"]["n_near_tie"], k["logprobs"]["n_bad_logprob_count"]) == (2, 2, 0)
+    assert abs(k["logprobs"]["logprob_max_abs_diff"] - 0.1) < 1e-9 and "logprob_max_abs_diff" not in k["sample"]
