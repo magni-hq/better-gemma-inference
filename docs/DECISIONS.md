@@ -1630,6 +1630,18 @@ the re-score path's own numerics are not separated from the decode path's, and t
 `-ta6av7` gate, 768 prompts (196608 tokens): 18 not (max 1.625; one gap >= 1) vs `…-lmhq` 22, `…-dkv8a` 17: no sign of extra errors from trimmed steps.
 `-ta6av7` vs v1 at 1K x 64, seeds 0, 1 (AB) and 5, 6 (BA), throughput: 1.079 / 1.079 / 1.078 / 1.077 (geometric mean 1.078, "Now" 1.11); mean TTFT
 0.966 / 0.945 / 0.954 / 0.959 of v1, median 1.00 / 0.975 / 1.00 / 1.00, p90 0.738 / 0.954 / 0.905 / 0.991.
+`-ta6av7` vs v1 on the other heatmap points measured so far, seeds 0, 1, 5, 6, one repeat per seed, two seeds per order (8K x 64 and 8K x 16: 0, 1 BA, 5, 6 AB; 1K x 16: 0, 1 AB, 5, 6 BA).
+Throughput per seed, geometric mean, "Now"; then TTFT ratios (B/A, below 1 is better), geometric means:
+
+| | throughput (seeds 0, 1, 5, 6) | mean | "Now" | mean / median / p90 TTFT |
+|---|---|---|---|---|
+| 8K x 64 | 1.081 / 1.085 / 1.084 / 1.086 | 1.084 | 1.06 | 0.942 / 0.782 / 0.853 |
+| 1K x 16 | 1.163 / 1.198 / 1.178 / 1.184 | 1.181 | 1.19 | 0.971 / 1.039 / 1.140 |
+| 8K x 16 | 1.104 / 1.099 / 1.112 / 1.106 | 1.105 | 1.13 | 0.948 / 0.955 / 0.830 |
+
+Ahead at 8K x 64, 0.8 % behind at 1K x 16 (inside the seed spread) and 2.2 % behind at 8K x 16; every seed there is below "Now", so the earlier 1.114 (lead, all AB) was optimistic. The
+mean-TTFT speed-ups (1.062, 1.030, 1.055) trail "Now" (1.12, 1.29, 1.11) at all three. 1K x 16 p90 is 14 % worse than v1 on average (0.99 to 1.27 by seed); 8K x 16 p90 is level on seeds 0, 1
+(1.02, 1.03) and 0.64-0.71 on 5, 6. The 16-request steps use neither adaptive depth nor adaptive verification, so this also re-measures the lead there.
 
 **D-152 (2026-11-24) Batch-global node budget for the dynamic trees at 3-4 requests: not enough headroom, not built.** Idea: share the step's tree rows between requests by path
 probability instead of 25 nodes each. Measurement without building it (`tree_trace`, env `G4_TREE_TRACE`, configs `…-ta6av7-gtem` / `-gtgm`): 56-59 node trees are verified, and the accepted
