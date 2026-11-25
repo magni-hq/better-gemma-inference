@@ -1,0 +1,62 @@
+.s..................................................................FF.. [ 68%]
+.................................                                        [100%]
+=================================== FAILURES ===================================
+______________ test_v2_patched_forward_on_gpu_mixed_batch[global] ______________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x2ad73ae84b00>
+shape = {'H': 16, 'KVH': 1, 'D': 512, 'window': 0}
+
+    @pytest.mark.parametrize("shape", [dict(H=16, KVH=1, D=512, window=0), dict(H=16, KVH=8, D=256, window=40)],
+                             ids=["global", "sliding"])
+    def test_v2_patched_forward_on_gpu_mixed_batch(monkeypatch, shape):
+        torch = _cuda_gluon()
+        monkeypatch.setattr(P, "_V2_STATE", {})
+        monkeypatch.setenv(P.ENV, "1")
+        monkeypatch.setenv(P.ENV_GLOBAL, "v2:gl_m32_n32_w2x2")
+        monkeypatch.setenv(P.ENV_SLIDING, "v2:gl_m64_n32_w4x1")
+        cm, query, kc, vc = _batch(shape, MIXED + [(130, 200)], block_size=64, dtype=torch.bfloat16)
+        dev = torch.device("cuda")
+        kc, vc, query = kc.to(dev), vc.to(dev), query.to(dev)
+        cm.query_start_loc, cm.seq_lens = cm.query_start_loc.to(dev), cm.seq_lens.to(dev)
+        cm.block_table_tensor = cm.block_table_tensor.clamp(max=kc.shape[0] - 1).to(dev)
+        calls = []
+        _, out = _run(_load(PATCHED, calls), shape, cm, query, kc, vc)
+        T = cm.num_actual_tokens
+        ref = _expected(shape, cm, query.float(), kc.float(), vc.float())
+>       assert all(v is True for v in P._V2_STATE.values()) and P._V2_STATE
+E       assert (True and {})
+E        +  where True = all(<generator object test_v2_patched_forward_on_gpu_mixed_batch.<locals>.<genexpr> at 0x2ad73ae48520>)
+E        +  and   {} = P._V2_STATE
+
+tests/test_patch_prefill_attn_g4.py:714: AssertionError
+_____________ test_v2_patched_forward_on_gpu_mixed_batch[sliding] ______________
+
+monkeypatch = <_pytest.monkeypatch.MonkeyPatch object at 0x2ad73aeaede0>
+shape = {'H': 16, 'KVH': 8, 'D': 256, 'window': 40}
+
+    @pytest.mark.parametrize("shape", [dict(H=16, KVH=1, D=512, window=0), dict(H=16, KVH=8, D=256, window=40)],
+                             ids=["global", "sliding"])
+    def test_v2_patched_forward_on_gpu_mixed_batch(monkeypatch, shape):
+        torch = _cuda_gluon()
+        monkeypatch.setattr(P, "_V2_STATE", {})
+        monkeypatch.setenv(P.ENV, "1")
+        monkeypatch.setenv(P.ENV_GLOBAL, "v2:gl_m32_n32_w2x2")
+        monkeypatch.setenv(P.ENV_SLIDING, "v2:gl_m64_n32_w4x1")
+        cm, query, kc, vc = _batch(shape, MIXED + [(130, 200)], block_size=64, dtype=torch.bfloat16)
+        dev = torch.device("cuda")
+        kc, vc, query = kc.to(dev), vc.to(dev), query.to(dev)
+        cm.query_start_loc, cm.seq_lens = cm.query_start_loc.to(dev), cm.seq_lens.to(dev)
+        cm.block_table_tensor = cm.block_table_tensor.clamp(max=kc.shape[0] - 1).to(dev)
+        calls = []
+        _, out = _run(_load(PATCHED, calls), shape, cm, query, kc, vc)
+        T = cm.num_actual_tokens
+        ref = _expected(shape, cm, query.float(), kc.float(), vc.float())
+>       assert all(v is True for v in P._V2_STATE.values()) and P._V2_STATE
+E       assert (True and {})
+E        +  where True = all(<generator object test_v2_patched_forward_on_gpu_mixed_batch.<locals>.<genexpr> at 0x2ad73ae89560>)
+E        +  and   {} = P._V2_STATE
+
+tests/test_patch_prefill_attn_g4.py:714: AssertionError
+=========================== short test summary info ============================
+SKIPPED [1] tests/test_patch_prefill_attn_g4.py:182: needs G4_VLLM_TRITON_ATTN (the full pinned file)
+2 failed, 102 passed, 1 skipped in 78.79s (0:01:18)
