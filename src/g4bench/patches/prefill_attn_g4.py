@@ -114,6 +114,7 @@ same load-time paged check, falling back to the v2 bench winner, then v1. Author
 from __future__ import annotations
 
 import logging
+import sys
 import os
 import pathlib
 from typing import NamedTuple
@@ -604,6 +605,16 @@ class Plan:
         self.pf_qlen = pf_qlen      # their q_len
         self.pf_q0 = pf_q0          # their first token row
         self.tables: dict = {}      # (G, BLOCK_M, device) -> (work table, n_work)
+        self.tail_t = 0             # > 0 (last_layer_tail): requests of more rows than this keep their last row only
+        self._tail = None
+
+    def tail(self, min_t: int = 128) -> "Plan":
+        """The same step with only the last row block of every prompt (last_layer_tail, D-159)."""
+        if self._tail is None:
+            t = Plan(self.num_actual_tokens, self.max_query_len, self.rest, self.pf_reqs, self.pf_qlen, self.pf_q0)
+            t.tail_t = min_t
+            self._tail = t
+        return self._tail
 
     def __repr__(self) -> str:
         return f"Plan(rest={self.rest}, pf_reqs={self.pf_reqs}, pf_qlen={self.pf_qlen})"
@@ -617,7 +628,8 @@ class Plan:
             items = []
             for req, T in zip(self.pf_reqs, self.pf_qlen):
                 n_mb = -(-T * group // block_m)
-                items.extend((mb * block_m // group, req, mb) for mb in range(n_mb))
+                mb0 = (T - 1) * group // block_m if 0 < self.tail_t < T else 0
+                items.extend((mb * block_m // group, req, mb) for mb in range(mb0, n_mb))
             items.sort(key=lambda x: -x[0])
             flat = [v for _, req, mb in items for v in (req, mb)]
             cpu = torch.tensor(flat, dtype=torch.int32)
@@ -734,6 +746,10 @@ def run_prefill(impl, query, key_cache, value_cache, output, attn_metadata, outp
         return None
     _once(logging.INFO, ("on", head_dim, group, window, v.name), "%s: prefill rows -> packed kernel %s (head_dim %d, "
           "%d q heads per KV head, window %d)", NAME, v.name, head_dim, group, window)
+    if getattr(impl, "_g4_tail", False):  # last_layer_tail: the other rows of this layer have no reader
+        llt = sys.modules.get("g4patch_runtime_last_layer_tail")
+        if llt is not None and llt.armed():
+            p = p.tail(llt.MIN_T)
     args = (p, query, key_cache, value_cache, output, attn_metadata.block_table, attn_metadata.query_start_loc,
             attn_metadata.seq_lens, impl.scale, window)
     if on_gpu:

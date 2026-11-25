@@ -44,6 +44,8 @@ VLLM_PATCHES_EXP: tuple[str, ...] = VLLM_PATCHES + ("prefill_attn_g4", "hybrid_t
                                                      "tree_adapt",
                                                      # fused target MLP gate_up + GELU*mul (D-136; gemma4.py only)
                                                      "fused_mlp",
+                                                     # last layer: only the rows something reads (D-159; after fused_mlp)
+                                                     "last_layer_tail", "last_layer_tail_arm",
                                                      # draft reads an FP8 shadow of the shared target KV (model_runner.py)
                                                      "draft_kv_fp8",
                                                      # exact softcap table + certified INT8 target head (model_runner.py)
