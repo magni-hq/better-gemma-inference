@@ -1748,3 +1748,5 @@ Final confirmation with `-ta6av7-llt`: article recipe `mtp4` (A) vs it (B) at al
 Geometric mean 1.042 calibrated, 1.060 uncalibrated (D-157: 1.031, 1.045). Uncalibrated is above 1 at all eight; calibrated 1K x 16 and 8K x 16 are 1.3-1.4 % behind, 1K x 64 is level (0.999). One seed and two runs, so the last percent is noise: the -llt gain in the direct pairs above is 0.5-1.5 %, and
 part of the 8K x 1 rise (1.727 to 1.761) is the mean acceptance of the generated text (10.2 here, 9.8 in the lead pairs), not the patch. p90 TTFT is above theirs at seven of eight (1K x 64 is 364 vs 367.5, mean of 393 and 335), and 8K x 16 reads 1509 and 1387 ms against 1101 and 1126 in D-157; earlier runs of our configs there range about 1050 to 1790 ms and in the direct lead pairs `-llt` read 1063 and 1196 against 1134 and 1181, so the swing is not the patch.
 Not measured: lead vs `-llt` directly at 1K x 1, 1K x 4, 1K x 64 and 8K x 4.
+
+Unit tests on the patch commit (`g4bench modal selftest`): 423 passed, 197 skipped. The 2 GPU tests `test_v2_patched_forward_on_gpu_mixed_batch` fail with and without this patch (`_V2_STATE` stays empty) and are not fixed.
