@@ -1675,3 +1675,9 @@ Throughput over v1 (`-ta6av7` / `-ta6` of D-150 / "Now"): 1K x 1 1.558 / 1.563 /
 adaptive_verify patch costing something outside its range); a direct `-ta6` vs `-ta6av7` pair follows.
 8K x 4 p90: correction to D-150, which called our p90 loss real. Absolute p90 over all 8 seed-runs per side: `-ta6`/`-ta6av7` 976, 1006, 632, 1026, 1034, 653, 585, 590 ms; v1 626, 613, 608, 652, 673, 655, 1025, 1084 ms. The metric is bimodal (about 600 or about 1030, as the count of
 delayed prompts among 40 straddles the p90 rank) and v1 is in the high mode in 2 of 8, ours in 4 of 8: no reliable difference in 8 runs per side. 1K x 4: median 107 vs 93-96 ms in all 8 pairs, p90 112-165 vs 99-158, so there the slower arrival is real.
+
+**D-155 (2026-11-25) `-ta6` vs `-ta6av7` directly (one server each, same GPU): no cost at 8K x 1, 1K x 4 open.** Seeds 0 and 1, B/A throughput: 8K x 1 1.012 / 1.001 (AB), 1.000 (BA; the seed 1 BA pair is invalid (no ratios)), accepted length identical
+(9.76 / 8.44), so nothing outside the 33+ range changed there. 1K x 4: seed 0 1.020 (BA) / 0.985 (AB), seed 1 0.969 (BA) / 0.960 (AB), geometric mean 0.983, accepted length 8.14-8.23 (A) vs 8.02-8.19 (B); TTFT mean 1.02, 1.015, 1.00, 0.97. The patch only
+acts above 32 requests, so a loss at 4 would come from its per-step host path or be spread: four ratios from 0.960 to 1.020 do not settle it, seeds 2 and 3 follow. `-ta6` itself accepts 9.76 / 8.44 here against 10.17 / 8.83 in D-150 (same seeds; same GPU type but another
+host, and the code changed in between): not explained, and it means the 8K x 1 drop in D-154 is not from `-av7`.
+Selftest on 4c165571: 418 passed, 195 skipped (the `batched_gate` fixture fix included).
