@@ -1711,3 +1711,40 @@ outputs re-scored alone. No request or re-score errors, no wrong lengths, no mis
 temperature 0.8: 31690 vs 31644 argmax tokens, mean logprob -0.0897 vs -0.0931 (128 requests, 32768 tokens; the texts differ). Selftest on b5cf66f7: 420 passed, 195 skipped. JSON valid 120 of 128 in both: all 8 failures of each engine are whitespace until the token limit after the `maxLength` cut the summary (the schema
 grammar does not bound whitespace), 4 of 8 (ours) and 3 of 8 (`mtp4`) repeat when asked alone, so the model and the schema, not the batch or the trimmed steps. A first run with 128 requests (32 per kind) had one such JSON failure for us and none for `mtp4`. Single-sample
 statistics, one server per engine. This closes D-156's untested list for 64 requests at seed-varied prompts; regex / choice grammars, tool calls and penalties are still untested.
+
+**D-159 (2026-11-25) Last decoder layer computes only the rows something reads (`last_layer_tail`); the benchmark's outputs loop.** After the last layer's KV write, a prompt row that is not sampled from has no reader: the LM head and the MTP draft take the
+logits rows only. `last_layer_tail` drops that row's query attention, `o_proj` and MLP in layer 47; KV for every row is written as before, requests of up to 128 rows (decode / verify windows) are complete, and the step runs in full with prompt logprobs, aux hidden states,
+a CUDA-graphed forward or fewer than 512 rows. Same-GPU pairs `-ta6av7` (A) vs `-ta6av7-llt` (B), seed 0, n = 2, AB and BA, output tok/s B/A:
+
+| workload | run 1 | run 2 | mean TTFT B/A |
+|---|---|---|---|
+| 8K x 16 | 1.010 | 1.015 | 0.977, 0.987 |
+| 8K x 1 | 0.992 | 1.003 | 0.985, 0.980 |
+| 8K x 64 | 1.015 | 1.015 | 0.995, 0.959 |
+| 1K x 16 | 1.004 | 1.006 | 0.978, 0.963 |
+
+8K x 1 is flat in throughput. p90 TTFT is too noisy at 64 requests to read (1.22, 0.88). Probes 8/8 in all 8 runs; divergences from the no-speculation reference are the same count as the lead's in each pair (3-4 of 8 prompts), all near ties. The server logs confirm the patch was active
+(8515 of 8646 rows skipped in the first step).
+
+Looping: the client sends `ignore_eos`, and 95-100% of the generated texts (2/160, 6/160, 2/640, 31/640 and 0/10 exceptions in the runs checked) reach an exact 64-token repeat, the median loop starting about a quarter into the output (local word-piece approximation, not the model's tokenizer).
+Repeated text is easier to draft, so speculative engines, ours included, score higher here than they would on outputs that stop. How much of our adaptive-depth gain (D-149) comes from it is inferred, not measured. Drafting from the model's own repeated text was considered and not built.
+
+Mixed gate (512 requests, 64 concurrent, two runs each of `-llt` and the lead): greedy tokens beyond 0.25 nats of 65536: 9 vs 8; logprobs 5 vs 6; JSON valid 244 of 256 both; no errors, wrong lengths or missing logprobs. The first `-llt` run had one greedy token 3.125 nats off (the lead's worst is 1.0, the recipe's 4.125); the repeat peaked at 0.53.
+The gate does not save the token, so that one is unexplained; it did not recur and the recipe shows larger, so it is not counted against the patch.
+
+Final confirmation with `-ta6av7-llt`: article recipe `mtp4` (A) vs it (B) at all eight workloads, seed 0, n = 2 (one AB, one BA); 16 runs, all valid, probes 8/8, 43 of 43 greedy divergences near-ties, the patch active in all 8 of our runs. Same columns as D-157:
+
+| | B/A | mtp4 / article vLLM | calibrated / Backboard | uncalibrated / Backboard | p90 ours / Backboard (ms) |
+|---|---|---|---|---|---|
+| 1K x 1 | 1.941 | 1.018 | 1.154 | 1.175 | 75 / 70.6 |
+| 1K x 4 | 1.621 | 1.013 | 1.086 | 1.100 | 140 / 80.4 |
+| 1K x 16 | 1.397 | 1.023 | 0.986 | 1.008 | 220 / 169.3 |
+| 1K x 64 | 1.167 | 1.002 | 0.999 | 1.001 | 364 / 367.5 |
+| 8K x 1 | 1.761 | 1.032 | 1.063 | 1.097 | 503 / 501.7 |
+| 8K x 4 | 1.614 | 1.018 | 1.037 | 1.056 | 798 / 565.8 |
+| 8K x 16 | 1.414 | 1.021 | 0.987 | 1.007 | 1448 / 1040.0 |
+| 8K x 64 | 1.278 | 1.010 | 1.034 | 1.044 | 2295 / 2040.3 |
+
+Geometric mean 1.042 calibrated, 1.060 uncalibrated (D-157: 1.031, 1.045). Uncalibrated is above 1 at all eight; calibrated 1K x 16 and 8K x 16 are 1.3-1.4 % behind, 1K x 64 is level (0.999). One seed and two runs, so the last percent is noise: the -llt gain in the direct pairs above is 0.5-1.5 %, and
+part of the 8K x 1 rise (1.727 to 1.761) is the mean acceptance of the generated text (10.2 here, 9.8 in the lead pairs), not the patch. p90 TTFT is above theirs at seven of eight (1K x 64 is 364 vs 367.5, mean of 393 and 335), and 8K x 16 reads 1509 and 1387 ms against 1101 and 1126 in D-157; earlier runs of our configs there range about 1050 to 1790 ms and in the direct lead pairs `-llt` read 1063 and 1196 against 1134 and 1181, so the swing is not the patch.
+Not measured: lead vs `-llt` directly at 1K x 1, 1K x 4, 1K x 64 and 8K x 4.

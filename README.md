@@ -18,28 +18,31 @@ full history and targets the new numbers.
 ## v2 results
 
 Against Backboard's 2026-11-18 numbers ([`configs/targets/backboard-2026-11-18.json`](configs/targets/backboard-2026-11-18.json)).
-One config for all eight workloads, [`…-tva-fmlp-sm-dkv8a-lmhq-ta6av7`](configs/engines/vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7.yaml),
+One config for all eight workloads, [`…-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt`](configs/engines/vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt.yaml),
 with no scheduling tricks that depend on the benchmark's closed loop ([D-134](docs/DECISIONS.md)).
 
 | Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | Ours²<br><sub>tok/s</sub> | Throughput<br><sub>vs Backboard</sub> | v1<br><sub>tok/s</sub> | Backboard<br><sub>p90 TTFT ms</sub> | Ours³<br><sub>p90 TTFT ms</sub> |
 |---|---:|---:|---:|---:|---:|---:|
-| 1K × 1  | 314.1  | 360  | **1.15×** | 231  | 70.6   | 80   |
-| 1K × 4  | 968.7  | 1040 | **1.07×** | 816  | 80.4   | 171  |
-| 1K × 16 | 2636.7 | 2607 | 0.99×     | 2214 | 169.3  | 197  |
-| 1K × 64 | 4246.7 | 4199 | 0.99×     | 3901 | 367.5  | 383  |
-| 8K × 1  | 264.4  | 276  | **1.04×** | 203  | 501.7  | 514  |
-| 8K × 4  | 616.0  | 627  | **1.02×** | 528  | 565.8  | 1007 |
-| 8K × 16 | 1138.5 | 1121 | 0.98×     | 999  | 1040.0 | 1114 |
-| 8K × 64 | 1333.8 | 1355 | **1.02×** | 1256 | 2040.3 | 2954 |
+| 1K × 1  | 314.1  | 363  | **1.15×** | 231  | 70.6   | 75   |
+| 1K × 4  | 968.7  | 1052 | **1.09×** | 816  | 80.4   | 140  |
+| 1K × 16 | 2636.7 | 2600 | 0.99×     | 2214 | 169.3  | 220  |
+| 1K × 64 | 4246.7 | 4241 | 1.00×     | 3901 | 367.5  | 364  |
+| 8K × 1  | 264.4  | 281  | **1.06×** | 203  | 501.7  | 503  |
+| 8K × 4  | 616.0  | 639  | **1.04×** | 528  | 565.8  | 798  |
+| 8K × 16 | 1138.5 | 1123 | 0.99×     | 999  | 1040.0 | 1448 |
+| 8K × 64 | 1333.8 | 1379 | **1.03×** | 1256 | 2040.3 | 2295 |
 
-Faster than Backboard's new engine overall (geometric mean 1.03×), ahead at five of eight workloads and within 2%
-at the other three, and up to 1.56× v1.
+Faster than Backboard's new engine overall (geometric mean 1.04×), ahead at five of eight workloads and within 1.5%
+at the other three, and up to 1.57× v1.⁴
 
 ² Same-GPU speed-up over the article's vLLM recipe × the article's published vLLM figure, seed 0, two interleaved pairs
-per workload ([D-157](docs/DECISIONS.md)); the article's 8K × 4 is a mean of three seeds. Differences of 1–2% are within
+per workload ([D-159](docs/DECISIONS.md)); the article's 8K × 4 is a mean of three seeds. Differences of 1–2% are within
 run-to-run and seed variation.
-³ Measured in the same runs, not normalized; mean of two runs. Backboard's p90 TTFT is lower at every workload; ours swings between runs at
+³ Measured in the same runs, not normalized; mean of two runs. Backboard's p90 TTFT is lower at seven of eight workloads (1K × 64 is about level); ours swings between runs at
 concurrency ≥ 4.
+⁴ The benchmark asks for a fixed output length (`--ignore-eos`), and most outputs start repeating themselves about a quarter of
+the way in. Repeated text is easier to draft, so any speculative engine, ours included, scores higher here than on answers that
+stop on their own ([D-159](docs/DECISIONS.md)). We do not draft from the output's own repeats.
 
 ### What v2 added
 
@@ -55,6 +58,7 @@ concurrency ≥ 4.
 | [Fused MLP at verify sizes](src/g4bench/patches/fused_mlp.py) (72–192 rows) | patch | +1.7% at 1K × 16 ([D-139](docs/DECISIONS.md)) |
 | [FP8 copy of the draft's shared KV](src/g4bench/patches/draft_kv_fp8.py); the target's KV and attention stay BF16 | patch | +3% at 1K × 16 / 64 ([D-140](docs/DECISIONS.md), [D-141](docs/DECISIONS.md)) |
 | [Target LM head](src/g4bench/patches/verify_head.py): exact softcap table, certified INT8 scan with BF16 rescoring | patch | head 1.4 → 0.8 ms at 1 logits row ([D-143](docs/DECISIONS.md)) |
+| [Last layer on the rows something reads](src/g4bench/patches/last_layer_tail.py): prompt rows whose output nothing uses skip the last layer's attention output and MLP | patch | +1–1.5% at 8K × 16 / 64, +0.5% at 1K × 16 ([D-159](docs/DECISIONS.md)) |
 | [Draft depth from recent acceptance](src/g4bench/patches/tree_adapt.py) at 1–4 requests | patch | +12% at 1K × 1, +3–6% at 8K × 1 / 4 and 1K × 4 ([D-149](docs/DECISIONS.md)) |
 | [Confidence-ranked verification](src/g4bench/patches/adaptive_verify.py) above 32 requests: draft 7, verify the best 4.5 per request | patch | +3–5% at 1K × 64, +1.5% at 8K × 64 ([D-148](docs/DECISIONS.md)) |
 
@@ -122,7 +126,7 @@ g4bench modal prefetch --execute    # pinned weights into a Modal Volume
 # The headline table: article recipe (A) vs final config (B), interleaved on one GPU, one job per workload
 # (workloads are named <input>x<concurrency>; drop --execute to print the plan)
 for w in 1024x1 1024x4 1024x16 1024x64 8192x1 8192x4 8192x16 8192x64; do
-  g4bench modal pair --a vllm-0.33.0-mtp4 --b vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7 \
+  g4bench modal pair --a vllm-0.33.0-mtp4 --b vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt \
       --matrix backboard-repro-shared --only "$w" --repeats 2 --execute
 done
 
