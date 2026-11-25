@@ -1750,3 +1750,10 @@ part of the 8K x 1 rise (1.727 to 1.761) is the mean acceptance of the generated
 Not measured: lead vs `-llt` directly at 1K x 1, 1K x 4, 1K x 64 and 8K x 4.
 
 Unit tests on the patch commit (`g4bench modal selftest`): 423 passed, 197 skipped. The 2 GPU tests `test_v2_patched_forward_on_gpu_mixed_batch` fail with and without this patch (`_V2_STATE` stays empty) and are not fixed.
+
+**D-160 (2026-11-25) Decode at 16 requests is at the hardware floor; `kernels/trace_gaps.py`.** Torch profiles of `-ta6av7-llt` at 1K x 16 (`…-aad1`) and 8K x 16 (`…-14cb`), GPU kernels by time. 1K x 16 decode step (96 full tva
+windows, 84 used): wall 31.11 ms, busy 31.03 ms, idle 0.08 ms, 1144 kernels; the ~1.8 ms that `trace_steps.py` left uncovered was kernels it did not match to a launch, not idle time. Target linears are about 16-17 ms of the
+14.8-ms weight-read floor; attention 4.8 ms (6.6 at 8K), draft passes about 6 ms. Per layer: fused gate_up 177 us, down 95 + 4 (split-K reduce), qkv 51, o 28 + 4, attention 102, five small norm / rope / KV-write kernels 16 us.
+Closing 1.3 % needs 0.4 ms; what is left above floor is the split-K reductions (about 0.4 ms), the small kernels (about 0.8 ms, launch-bound) and GEMM efficiency that D-139's sweep could not improve at these sizes without quantizing the weights, which is out of scope.
+The 8K x 16 mixed profile holds two prefill steps with many kernels unmatched, so it says nothing about prefill. What could still move these points is draft acceptance: tried `sd1` (D-124), DFlash (D-131), trees and confidence ranking at 16 (D-120, D-148), all rejected; a draft
+distilled on chat-templated text is untried.
