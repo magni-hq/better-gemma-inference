@@ -1687,3 +1687,21 @@ Selftest on 4c165571: 418 passed, 195 skipped (the `batched_gate` fixture fix in
 at 64) not worse than the lead (D-151), engine tests 118 passed, selftest 418 passed. Not established: 1K x 1, 8K x 4 and the 16-request workloads were compared only with v1, and structured output, logprobs and temperature > 0 on trimmed steps are untested.
 Absolute throughput from the v1 pairs (mean of seeds 0, 1, 5, 6) over Backboard's published 2026-11-18 figures: 1K x 1 1.165, 1K x 4 1.045, 1K x 16 1.001, 1K x 64 0.997, 8K x 1 1.048, 8K x 4 1.036, 8K x 16 0.994, 8K x 64 1.033. These are not
 calibrated: our GPUs run the article's recipe 1-3 % faster than the article did, so a same-GPU ratio to `mtp4` is needed (next). Mean p90 TTFT over the same figures (Backboard / ours would be below 1): ours is higher at every workload, 77 vs 71 ms at 1K x 1 to 151 vs 80 ms at 1K x 4.
+
+**D-157 (2026-11-25) Final confirmation: article recipe `mtp4` (A) vs lead `-ta6av7` (B) at all eight workloads.** Seed 0, n = 2 per workload (one AB, one BA), eight GPU containers; all 16 pairs valid, probes 8/8 in all 16 runs, 58 of 58 greedy
+divergences near-ties. B/A geometric mean; calibrated = B/A x the article's published vLLM figure; uncalibrated = our absolute tok/s (mean of 2); p90 TTFT absolute ms:
+
+| | B/A | mtp4 / article vLLM | calibrated / Backboard | uncalibrated / Backboard | p90 ours / Backboard (ms) |
+|---|---|---|---|---|---|
+| 1K x 1 | 1.926 | 1.010 | 1.145 | 1.157 | 80 / 70.6 |
+| 1K x 4 | 1.602 | 1.001 | 1.073 | 1.074 | 171 / 80.4 |
+| 1K x 16 | 1.401 | 1.018 | 0.989 | 1.007 | 197 / 169.3 |
+| 1K x 64 | 1.156 | 1.016 | 0.989 | 1.005 | 383 / 367.5 |
+| 8K x 1 | 1.727 | 1.013 | 1.042 | 1.056 | 514 / 501.7 |
+| 8K x 4 | 1.584 | 1.022 | 1.017 | 1.040 | 1007 / 565.8 |
+| 8K x 16 | 1.411 | 1.021 | 0.985 | 1.006 | 1114 / 1040.0 |
+| 8K x 64 | 1.256 | 1.005 | 1.016 | 1.021 | 2954 / 2040.3 |
+
+Geometric mean 1.031 calibrated, 1.045 uncalibrated. Uncalibrated is above 1 at all eight, but our GPUs run the article's recipe 0.1-2.2 % faster than the article did, and it is seed 0 only (the 4-seed v1 pairs of D-156 gave 0.997 at 1K x 64 and 0.994 at 8K x 16),
+so it is not a win at every workload: 1K x 16, 1K x 64 and 8K x 16 are 1.1-1.5 % behind when calibrated, about the size of the run-to-run noise. The article's 8K x 4 is the mean of seeds 0, 1, 2; ours is seed 0. TTFT p90 is above theirs at every workload
+(8K x 64 2954 vs 2040 ms, 1K x 4 171 vs 80, 8K x 4 1007 vs 566, the last one bimodal, D-154); against `mtp4` the mean TTFT is 0.70-0.89x.
