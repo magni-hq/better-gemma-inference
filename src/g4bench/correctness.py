@@ -357,10 +357,10 @@ def mixed_run(base_url: str, model: str, n: int, concurrency: int, max_tokens: i
             j = r.json()
             ch = j["choices"][0]
             lp = [x["logprob"] for x in (ch.get("logprobs") or {}).get("content") or []]
-            return {"kind": kind, "pids": j["prompt_token_ids"], "ids": ch["token_ids"], "lp": lp,
+            return {"req": i, "kind": kind, "pids": j["prompt_token_ids"], "ids": ch["token_ids"], "lp": lp,
                     "text": ch["message"]["content"] or "", "finish": ch["finish_reason"]}
         except Exception as e:  # noqa: BLE001 - recorded, counted as an error
-            return {"kind": kind, "error": repr(e)[:500]}
+            return {"req": i, "kind": kind, "error": repr(e)[:500]}
 
     with ThreadPoolExecutor(max_workers=concurrency) as ex:
         items = list(ex.map(one, range(n)))
@@ -372,8 +372,12 @@ def mixed_run(base_url: str, model: str, n: int, concurrency: int, max_tokens: i
                              "errors": [i["error"] for i in its if "error" in i][:3]}
         out["kinds"][kind] = k
         if kind == "json":
-            bad = [i["text"][:300] for i in ok if not mixed_json_ok(i["text"])]
-            k.update(n_valid=len(ok) - len(bad), n_length=sum(i["finish"] == "length" for i in ok), invalid=bad[:5])
+            bad = [{"req": i["req"], "finish": i["finish"], "n_ids": len(i["ids"]), "text": i["text"][:4000]}
+                   for i in ok if not mixed_json_ok(i["text"])]
+            for b in bad[:8]:  # the same request alone: model behaviour or the batch?
+                a = one(b["req"])
+                b["alone"] = {x: a.get(x) for x in ("finish", "error")} | {"text": a.get("text", "")[:4000]}
+            k.update(n_valid=len(ok) - len(bad), n_length=sum(i["finish"] == "length" for i in ok), invalid=bad[:8])
             continue
         gaps: list[float | None] = []
         lps: list[float] = []
