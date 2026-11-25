@@ -1662,3 +1662,9 @@ knows the accepted paths reaches 1.04-1.05 at the same rows, and all 56-59 nodes
 graphs and device-side topology. Verified: torch tests of the trace (77 passed, 1 skipped with tree_spec's in the engine image), probes 8/8 in all four runs, on-policy totals above. Not measured: 2-request steps (45 nodes each), and
 throughput of any build. The runs used seeds 2, 3, 4, 7, 8 only; timings of these runs mean nothing (one device sync per step).
 Measurement code stays on branch `perf/global-tree` (3deb7279), not merged.
+
+**D-153 (2026-11-25) Deeper drafts above 32 requests (`-ta6av8`: K = 8, 5 verified per request, token budget 8768): rejected.** `-ta6av7` (A) vs `-ta6av8` (B) at 1K x 64, seeds 2 and 3 (not heatmap seeds),
+n = 1 per seed and order: throughput 1.003 / 1.014 (AB), 1.009 / 1.011 (BA), geometric mean 1.009; tokens per step 4.82-4.91 -> 5.11-5.17; mean TTFT 1.024 / 1.018 / 1.028 / 1.022 (worse in
+all four), median 1.029-1.041, p90 0.90-1.17. Throughput gains 0.9 % and TTFT loses 2.3 %: the longer step delays arrivals, and TTFT is the larger gap. 8K x 64 not run. The 64-request throughput gap stays at about 3 %.
+Tests (2026-11-25): selftest 417 passed, 195 skipped, 1 failed (stale argument namespace in `tests/test_greedy_gate.py` without `batched_gate`; fixed in a58b47b9 and the test run directly passes, full rerun pending);
+engine tests (adaptive_verify, tree_adapt, tree_spec, verify_head, draft_kv_fp8) 118 passed, 1 skipped (needs `G4_VLLM_SRC`).
