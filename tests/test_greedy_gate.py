@@ -212,8 +212,10 @@ def test_modal_main_sets_code_sha_before_gpu_kind(monkeypatch):
     monkeypatch.setattr("builtins.print", lambda *a, **k: printed.append(a[0]))
     args = argparse.Namespace(modal_cmd="job", engine="vllm-0.33.0-best-e8-all", matrix="backboard-repro", notes="",
                               seeds="0", only="1024x1", profile_key=None, max_usd=1.0, execute=False,
-                              no_greedy=False, correctness_only=True, greedy_reference=None)
+                              no_greedy=False, correctness_only=True, greedy_reference=None,
+                              batched_gate="8:4")
     assert modal_run.main(args) == 0
     assert order == ["c0ffee"]
     spec = json.loads(printed[0])["spec"]
     assert spec["code_sha"] == "c0ffee" and spec["correctness_only"] and spec["greedy"]
+    assert spec["batched_gate"] == "8:4"
