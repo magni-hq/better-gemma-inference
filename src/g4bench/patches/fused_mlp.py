@@ -37,6 +37,12 @@ the M-dependent choice happens in eager Python inside it (no symbolic-shape guar
     128x256x64 kernel at M = 4096 / 8704, 1.024x at 7234): tile 256x128x64 when ceil(M/256)*256 == ceil(M/128)*128
     (no extra tail rows), else 128x256x64 with a 2x4 warp layout (the 256-row tile loses its gain to the M tail, e.g.
     7234 rows). Unset: today's kernels only (the PP module is not even loaded).
+  * ``G4_FUSED_MLP_MT=1`` (default unset): below 3072 rows the tile comes from ``MT_TABLE`` (row ranges measured by
+    kernels/dense_gemm_pp_bench.py: e.g. 128x192x64 near 1K rows, where 128x128 tiles leave a partial 11th wave);
+    every label computes each output with the same k-order and epilogue (bit-identical to the 128x128 kernel).
+  * ``G4_PREFILL_DENSE=1`` (default unset): ``attach`` also installs the ``prefill_dense`` runtime (next to this file)
+    on the target's other BF16 linears (qkv / o / down): at prefill sizes they run the dense CuTe GEMM
+    (kernels/cute_gemm/dense_gemm_pp.py) instead of cuBLAS; see prefill_dense.py. Unset: not imported.
   * lo <= M <= hi with ``G4_FUSED_MLP_SMALL=lo-hi`` (default unset): the fused kernel on a 64x128x64 tile (spec-decode
     verify sizes, e.g. 16 requests x 11 rows = 176; kernels/cute_gemm/verify_bench.py).
   * else (decode / verify / CUDA-graph capture sizes): cuBLAS ``F.linear(x, w_interleaved)`` -> [M, 2I] interleaved,
@@ -67,12 +73,25 @@ ENV_TILE = "G4_FUSED_MLP_TILE"
 ENV_ROUND = "G4_FUSED_MLP_ROUND"
 ENV_SMALL = "G4_FUSED_MLP_SMALL"
 ENV_PP = "G4_FUSED_MLP_PP"
-ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND, ENV_SMALL, ENV_PP)
+ENV_MT = "G4_FUSED_MLP_MT"   # M-dependent tile table below BIG_TILE_M rows (MT_TABLE)
+ENV_DENSE = "G4_PREFILL_DENSE"   # prefill_dense.py: qkv / o / down on the dense CuTe GEMM at prefill sizes
+ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND, ENV_SMALL, ENV_PP, ENV_MT, ENV_DENSE)
 DEFAULT_MIN_M = 768
 BIG_TILE_M = 3072
 TILES = {"t128x128x64": (128, 128, 64), "t128x256x64": (128, 256, 64)}
 SMALL_TILE = "t64x128x64"   # verify-size band (G4_FUSED_MLP_SMALL); compiled only when the band is set
 SMALL_TILES = {SMALL_TILE: (64, 128, 64)}
+# G4_FUSED_MLP_MT: extra served-class tile, compiled only with the flag; and the table of (lo, hi, label) row ranges
+# below BIG_TILE_M (first match wins; no match -> tile_for's default). Labels: TILES, MT_TILES or PP_TILES (all the
+# same per-element k-order and epilogue math: bit-identical outputs). From kernels/dense_gemm_pp_bench.py.
+MT_TILES = {"t128x192x64": (128, 192, 64)}
+# Per 128-row bucket where a tile beat the 128x128 kernel by >= 1.5 % at both sampled rows (M = 128j - 64, 128j):
+# results/kernels/20261126T153337Z-dense_gemm_pp_bench-471e95 and 20261126T153725Z-dense_gemm_pp_bench-f70705.
+MT_TABLE: tuple[tuple[int, int, str], ...] = (
+    (769, 1024, "t128x192x64"), (1025, 1152, "pp_t128x256x64_a2x4"), (1281, 1408, "t128x192x64"),
+    (1409, 1536, "pp_t128x256x64_a2x4"), (1665, 1920, "pp_t128x256x64_a2x4"), (1921, 2048, "t128x192x64"),
+    (2049, 2304, "pp_t128x256x64_a2x4"), (2433, 2560, "pp_t256x128x64"), (2561, 2816, "t128x192x64"),
+    (2817, 2944, "pp_t128x256x64_a2x4"))
 SKIP_PARTS = ("draft_model", "vision", "audio")
 OP_NAMESPACE = "g4fmlp"
 OP_NAME = "gate_up_act"
@@ -219,6 +238,24 @@ def pp_enabled() -> bool:
     return _PP
 
 
+_MT: bool | None = None
+
+
+def mt_enabled() -> bool:
+    """G4_FUSED_MLP_MT=1 (read once per process): rows below BIG_TILE_M take MT_TABLE's tile (default off)."""
+    global _MT
+    if _MT is None:
+        _MT = os.environ.get(ENV_MT, "").strip() == "1"
+    return _MT
+
+
+def mt_tile_for(m: int) -> str | None:
+    for lo, hi, label in MT_TABLE:
+        if lo <= m <= hi:
+            return label
+    return None
+
+
 def pp_tile_for(m: int) -> str:
     """256x128x64 unless 256-row tiles add M-tail rows that 128-row tiles do not (then 128x256x64, warps 2x4)."""
     return "pp_t256x128x64" if -(-m // 256) * 256 == -(-m // 128) * 128 else "pp_t128x256x64_a2x4"
@@ -232,6 +269,8 @@ def tile_for(m: int) -> str:
         return forced
     if m >= BIG_TILE_M:
         return pp_tile_for(m) if pp_enabled() else "t128x256x64"
+    if mt_enabled():
+        return mt_tile_for(m) or "t128x128x64"
     return "t128x128x64"
 
 
@@ -353,7 +392,7 @@ class _Cute:
         except Exception:  # noqa: BLE001
             max_active = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
         pp_mod = None
-        if pp_enabled():
+        if pp_enabled() or mt_enabled():   # the MT table may name PP tiles
             pp_path = None
             for cand in [pathlib.Path("/repo/" + KERNEL_PP_REL)] + [d / KERNEL_PP_REL for d in here.parents]:
                 if cand.is_file():
@@ -376,7 +415,7 @@ class _Cute:
         os_ = torch.empty(256, i, device=dev, dtype=torch.bfloat16)
         stream = self.stream()
         rnd = round_inputs()
-        tiles = dict(TILES, **(SMALL_TILES if small_band() else {}))
+        tiles = dict(TILES, **(SMALL_TILES if small_band() else {}), **(MT_TILES if mt_enabled() else {}))
         for label, tile in tiles.items():
             kern = mod.Sm120FusedMlpKernel(cutlass.Float32, tile, round_inputs=rnd)
             with contextlib.redirect_stdout(io.StringIO()):
@@ -403,6 +442,38 @@ class _Cute:
             wct = self._w_ct[key] = self.ct(w_il)
         self.fns[label](self.ct(x2), wct, self.ct(out), self.stream())
         return out
+
+
+_DENSE = None
+_DENSE_ON: bool | None = None
+
+
+def dense_enabled() -> bool:
+    """G4_PREFILL_DENSE=1 (with G4_FUSED_MLP=1; read once per process): the prefill_dense runtime next to this file
+    (default off)."""
+    global _DENSE_ON
+    if _DENSE_ON is None:
+        _DENSE_ON = os.environ.get(ENV_DENSE, "").strip() == "1"
+    return _DENSE_ON
+
+
+def _dense():
+    """The prefill_dense runtime (src/g4bench/patches/prefill_dense.py), loaded by path once."""
+    global _DENSE
+    if _DENSE is None:
+        import importlib.util
+        import sys
+
+        name = "g4patch_runtime_prefill_dense"
+        mod = sys.modules.get(name)
+        if mod is None:
+            path = pathlib.Path(__file__).resolve().parent / "prefill_dense.py"
+            spec = importlib.util.spec_from_file_location(name, path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[name] = mod
+            spec.loader.exec_module(mod)
+        _DENSE = mod
+    return _DENSE
 
 
 _CUTE: _Cute | None = None
@@ -467,7 +538,8 @@ def _check(w_il) -> dict:
         x = torch.randn(m, w_il.shape[1], device=w_il.device, dtype=w_il.dtype, generator=gen)
         ref = reference_act(x, w_il).float()
         scale = max(float(ref.abs().max()), 1e-6)
-        labels = ((list(TILES) + (list(PP_TILES) if pp_enabled() else [])) if m >= min_m()
+        labels = ((list(TILES) + (list(PP_TILES) if pp_enabled() or mt_enabled() else [])
+                   + (list(MT_TILES) if mt_enabled() else [])) if m >= min_m()
                   else [SMALL_TILE] if in_small_band(m) else [None])
         for label in labels:
             if label is None:
@@ -498,6 +570,8 @@ def _after_load(layer) -> None:
         worst = _check(w)
         logger.info("%s: fused gate_up+GELU*mul on (min M %d, tiles %s, small band %s, pp %s); load check %s", NAME,
                     min_m(), ",".join(TILES), small_band(), pp_enabled(), worst)
+        if mt_enabled():
+            logger.info("%s: G4_FUSED_MLP_MT table %s", NAME, MT_TABLE)
 
 
 def attach(mlp, prefix: str, quant_config, hidden_activation: str) -> bool:
@@ -514,6 +588,8 @@ def attach(mlp, prefix: str, quant_config, hidden_activation: str) -> bool:
     if qm is None or type(qm).__name__ != "UnquantizedLinearMethod":
         return False
     get_op()
+    if dense_enabled():   # G4_PREFILL_DENSE=1: qkv / o / down at prefill sizes on the dense CuTe GEMM
+        _dense().install(type(qm))
     if not getattr(qm, "_g4_fmlp_wrapped", False):
         orig = qm.process_weights_after_loading
 

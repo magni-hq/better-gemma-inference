@@ -46,6 +46,8 @@ ENV_ALLOWLIST = (
     "G4_FUSED_MLP", "G4_FUSED_MLP_MIN_M", "G4_FUSED_MLP_TILE", "G4_FUSED_MLP_ROUND",  # fused_mlp (D-136)
     "G4_FUSED_MLP_SMALL",  # fused_mlp verify-size band
     "G4_FUSED_MLP_PP",  # fused_mlp: epilogue-tuned kernel at >= 3072 rows (fused_gemm_pp.py)
+    "G4_FUSED_MLP_MT",  # fused_mlp: M-dependent gate_up tile table below 3072 rows
+    "G4_PREFILL_DENSE", "G4_PREFILL_DENSE_MIN_M", "G4_PREFILL_DENSE_MAX_M", "G4_PREFILL_DENSE_TILE",  # prefill_dense: CuTe qkv / o / down
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
     "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS", "G4_DRAFT_ATTN_FP8",  # draft_kv_fp8 (+ draft_attn_fp8_rt)
     "G4_VERIFY_HEAD_LUT", "G4_VERIFY_HEAD_Q", "G4_VERIFY_HEAD_Q_MAX_M", "G4_VERIFY_HEAD_STATS",  # verify_head
