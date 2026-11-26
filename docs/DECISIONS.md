@@ -1772,3 +1772,16 @@ Confirmation, article recipe `mtp4` (A) vs `-sk32-dfa` (B), seed 0, n = 2, calib
 Target verify attention (`kernels/target_attn_bench.py`, `src/g4bench/patches/target_attn_rt.py`, bench `…-ce7e43`): this card reads 1.54 TB/s; the served Gluon tva kernel takes 96.8 us per sliding layer at 16 requests against a
 90.8 us paged-read floor, so the 40 sliding layers are at the floor. Full layers (8) are compute-bound in the mma_v2 design (81.7 / 325 us at 1.5K / 8.7K context); a stream-K kernel saves about 6 us per layer, 0.05 ms per step: not integrated.
 At 64 x 8704 three splits for the full layers measure 817 against the served 918 us (no gain at 1.5K); not tried in serving.
+
+**D-162 (2026-11-26) Epilogue-tuned fused gate_up kernel for prefill (`-gu`); mixed-step rest on tva rejected; ahead at all eight workloads.**
+8K prefill step profile (`kernels/prefill_step_profile.py`, 467 ms, 99.5% busy): fused gate_up 42% at 409 TFLOPS, down 22% (392), prefill attention 53.5% (sliding) / 60% (full) of peak, the mixed step's decode rows 9.7 ms,
+norm / RoPE / KV writes 9.3 ms. The gate_up kernel's epilogue (per-element fp32 division in GELU_tanh) was the limit: `kernels/cute_gemm/fused_gemm_pp.py` (`Sm120FusedMlpPPKernel`) tunes it, and `G4_FUSED_MLP_PP=1` uses it at
+>= 3072 rows (256x128x64 tiles when they pad no more than 128x256, else 128x256x64 with a 2x4 atom layout); below that, at verify sizes, and for unaligned strides the served kernel runs as before. Bit-identical to it
+(`kernels/fused_mlp_pp_patch_check.py`); 1.027x at M = 4096, 1.025x at 7234, 1.029x at 8704 (`kernels/fused_mlp_pp_bench.py`). A cluster-multicast variant deadlocked and is not built.
+Mixed-step rest on tva (`G4_PFA_REST_TVA=1`, `prefill_attn_g4.py` `run_rest_tva`): the decode / verify rows of mixed steps run the tva kernel with the chain mask instead of unified_attention; 11.05 -> 5.58 ms of
+attention per mixed step, 16/16 cases match (`kernels/pfa_rest_tva_check.py`). Same-GPU pairs `-sk32-dfa` (A) vs `-sk32-dfa-rt` (B), seed 0: 8K x 16 1.003 / 0.990, 1K x 16 0.990 / 1.000, 8K x 64 1.004 / 1.003,
+1K x 64 1.007 / 0.996; flat, kept off. `-sk32-dfa` vs `-sk32-dfa-rt-gu`: 8K x 16 1.007 / 1.021, 8K x 64 1.011 / 1.011, so the gain is the gate_up kernel; `-gu` (lead + `G4_FUSED_MLP_PP` only) is the new lead.
+No gates rerun: the kernel is bit-identical. Selftest: an assertion in the new rest-on-tva test re-applied the prefill patch after tree_attn, an order the image never uses; removed.
+Confirmation, article recipe `mtp4` (A) vs `-sk32-dfa-gu` (B), seed 0, n = 2, calibrated (B/A x the article's figure / Backboard): 1K x 1 1.160, 1K x 4 1.088, 1K x 16 1.017, 1K x 64 1.001, 8K x 1 1.044, 8K x 4 1.086,
+8K x 16 1.008, 8K x 64 1.049; geomean 1.055, ahead at all 8. 1K x 64 and 8K x 16 are within run-to-run noise of par (D-161 measured them at 1.002 and 0.992), and 1K x 16 moved from 0.992 more than the kernel alone explains.
+p90 TTFT (mean of two runs) is lower than Backboard's at 1K x 64 (346 vs 367.5 ms) and 8K x 1 (498 vs 501.7), higher at the other six.
