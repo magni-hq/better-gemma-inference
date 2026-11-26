@@ -109,11 +109,28 @@ accumulators, BLOCK_M up to 64 for the global layer; paged rows resolved once pe
 identical strides (vLLM's split views). Selected only by ``G4_PREFILL_ATTN_GLOBAL`` / ``_SLIDING`` = ``v4:<name>``;
 same load-time paged check, falling back to the v2 bench winner, then v1. Authored without a GPU: compile on Triton
 3.8 Gluon (static-if accumulator selection, dynamic ring-slot index, shared-memory P store) and speed unverified.
+
+Rest on tva (``G4_PFA_REST_TVA=1``, runtime only: the patched text is unchanged). In a mixed step the rest (the
+leading q_len <= RUNTIME_MIN_Q verify / decode requests) otherwise runs unified_attention (3D split-K); with the flag,
+``run_prefill`` runs it on tree_spec's packed-head split-K Gluon kernel "tva" with the causal chain mask, exactly as
+G4_TVA_CHAIN runs pure chain-verify steps (row i of request r at position seq_r - q_len_r + i; the sliding window is
+masked on context tiles, and chain keys are all inside it since window > max q_len), and returns an empty Rest, so
+the patched forward's ``g4_rest.num_reqs == 0`` branch returns without unified_attention (tree_attn's overwrite at
+that return point is kept). Variant / splits per (layer kind, requests, max q_len): the tree runtime's chain table
+and chain partial buffers when it is bound and G4_TVA_CHAIN lists the kind (same G4_TVA_VARIANT_* / G4_TVA_SPLITS_*
+overrides), else ``tva_default(kind, "chain", ...)`` with buffers of our own (grown on demand, DIRECT above tva's
+workspace cap); min split tokens (applied on the device) G4_TREE_MIN_SPLIT_TOKENS or 128. Mixed steps are eager (a
+captured stream already gets upstream above). Falls back to unified_attention (logged once per reason) for: draft
+(KV-shared) layers, non-CUDA, a cache dtype other than the BF16/FP16 query dtype (FP8 KV), heads not a multiple of
+the KV heads, head_dim not 128/256/512, a window <= G4_PFA_REST_TVA_MAX_Q, rest q_len above that bound (16),
+fewer than G4_PFA_REST_TVA_MIN_REQS (4) rest requests, a tree step (G4_TREE_BUDGETS set and the step is not
+NOT_TREE: tree_attn rewrites those rows), Gluon / tree_spec unavailable, or a failed tva launch (then for good).
 """
 
 from __future__ import annotations
 
 import logging
+import re
 import sys
 import os
 import pathlib
@@ -132,6 +149,16 @@ MIN_Q = 8   # q_len > MIN_Q -> custom kernel; == MAX_3D_QUERY_LEN (requests vLLM
 # plan() applies RUNTIME_MIN_Q and returns None (upstream) when no request exceeds it.
 RUNTIME_MIN_Q = max(MIN_Q, int(os.environ.get("G4_PREFILL_ATTN_MIN_Q") or MIN_Q))
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
+# G4_PFA_REST_TVA=1: the rest of a mixed step (the leading q_len <= RUNTIME_MIN_Q verify / decode requests) runs the
+# tree_spec tva kernel (causal chain mask) instead of unified_attention; see run_rest_tva. Read once per process.
+ENV_REST_TVA = "G4_PFA_REST_TVA"
+ENV_REST_TVA_MIN_REQS = "G4_PFA_REST_TVA_MIN_REQS"   # fewer rest requests -> unified_attention (default 4, as chain)
+ENV_REST_TVA_MAX_Q = "G4_PFA_REST_TVA_MAX_Q"         # longer rest q_len -> unified_attention (default 16)
+REST_TVA = os.environ.get(ENV_REST_TVA, "").strip() == "1"
+REST_TVA_MIN_REQS = max(1, int(os.environ.get(ENV_REST_TVA_MIN_REQS) or 4))
+REST_TVA_MAX_Q = max(1, min(128, int(os.environ.get(ENV_REST_TVA_MAX_Q) or 16)))
+TREE_RUNTIME_NAME = "g4patch_runtime_tree_spec"      # = tree_spec.RUNTIME_NAME (the patched files' module name)
+TREE_RUNTIME_PATH = str(pathlib.Path(__file__).resolve().parent / "tree_spec.py")
 LOG2E = 1.4426950408889634
 
 # --------------------------------------------------------------------------------------------------- text patch
@@ -753,20 +780,188 @@ def run_prefill(impl, query, key_cache, value_cache, output, attn_metadata, outp
     args = (p, query, key_cache, value_cache, output, attn_metadata.block_table, attn_metadata.query_start_loc,
             attn_metadata.seq_lens, impl.scale, window)
     if on_gpu:
+        done = False
         if is_v2(v):
             try:
                 prefill_gluon(*args, v)
-                return p.rest
+                done = True
             except Exception as e:  # noqa: BLE001 - e.g. a recompile for other strides failing; nothing was written
                 _v2_fail(key, f"launch failed: {type(e).__name__}: {e}"[:300])
                 v = fallback_for(window)  # straight to v1: no load-time check runs inside a step
                 if not variant_fits(v, head_dim, group):
                     return None
-        prefill_triton(*args, v)
+        if not done:
+            prefill_triton(*args, v)
     else:
         prefill_torch(p, query, key_cache, value_cache, output, attn_metadata.block_table,
                       attn_metadata.seq_lens, impl.scale, window)
+    if p.rest.num_reqs and REST_TVA and run_rest_tva(impl, query, key_cache, value_cache, output, attn_metadata,
+                                                     p.rest, window):
+        return NO_REST  # the rest's rows are written too: the patched forward skips unified_attention
     return p.rest
+
+
+# ----------------------------------------------------------------------------------- the rest on tva (G4_PFA_REST_TVA)
+NO_REST = Rest(num_reqs=0, num_tokens=0, max_query_len=0)
+_REST_OFF: dict = {}   # (kind, head_dim, group, dtype, device) -> why tva cannot run that layer shape's rest
+_REST_WS: dict = {}    # (kind, device) -> flat fp32 / int32 tva partial buffers (own path: no tree_spec chain buffers)
+_REST_CFG: dict = {}   # (kind, requests, max q_len, group, KV heads) -> (TVA_VARIANTS tuple, splits), own path
+
+
+def _tree_spec():
+    """The tree_spec runtime module (tva kernel, ``tva_default``, the chain path's buffers): the instance the patched
+    files already loaded (``g4patch_runtime_tree_spec``), else loaded by path from this directory under that name
+    (one module copy -> one Gluon compile cache). None if it cannot load."""
+    mod = sys.modules.get(TREE_RUNTIME_NAME)
+    if mod is None:
+        import importlib.util
+
+        try:
+            spec = importlib.util.spec_from_file_location(TREE_RUNTIME_NAME, TREE_RUNTIME_PATH)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules[TREE_RUNTIME_NAME] = mod
+            spec.loader.exec_module(mod)
+        except Exception as e:  # noqa: BLE001
+            sys.modules.pop(TREE_RUNTIME_NAME, None)
+            _once(logging.WARNING, "rest_ts", "%s: %s=1 but tree_spec (tva kernel) failed to load (%s); rest of "
+                  "mixed steps stays on unified_attention", NAME, ENV_REST_TVA, f"{type(e).__name__}: {e}"[:200])
+            return None
+    return mod
+
+
+def rest_tva_skip(impl, query, key_cache, rest: Rest, window: int, environ=None) -> str | None:
+    """None if the rest (leading q_len <= RUNTIME_MIN_Q requests of a mixed step) can run on tva with the causal chain
+    mask, else why not (-> unified_attention). Host values only."""
+    env = os.environ if environ is None else environ
+    if getattr(impl, "kv_sharing_target_layer_name", None):
+        return "draft (KV-shared) layer"
+    if not query.is_cuda:
+        return "not on CUDA"
+    if key_cache.dtype != query.dtype or query.dtype not in (torch.bfloat16, torch.float16):
+        return f"KV cache {key_cache.dtype} / query {query.dtype} (tva needs a BF16/FP16 cache)"
+    if getattr(impl, "_is_per_token_head_quant", False):
+        return "per-token-head quantized KV"
+    num_heads, head_dim, num_kv = query.shape[1], query.shape[2], key_cache.shape[2]
+    if num_kv <= 0 or num_heads % num_kv:
+        return f"{num_heads} q heads not a multiple of {num_kv} KV heads"
+    if head_dim not in (128, 256, 512) or key_cache.shape[-1] != head_dim:
+        return f"head_dim {head_dim} (tva: 128 / 256 / 512)"
+    sw = getattr(impl, "sliding_window", None)
+    if sw is not None and sw[1] not in (0, -1):
+        return f"sliding window {sw} with a right edge"
+    if 0 < window <= REST_TVA_MAX_Q:  # tva masks the window on context tiles only: chain keys must all be visible
+        return f"window {window} <= {REST_TVA_MAX_Q}"
+    if not 1 <= rest.max_query_len <= REST_TVA_MAX_Q:
+        return f"q_len {rest.max_query_len} outside [1, {REST_TVA_MAX_Q}]"
+    if rest.num_reqs < REST_TVA_MIN_REQS:
+        return f"{rest.num_reqs} requests < {REST_TVA_MIN_REQS}"
+    if env.get("G4_TREE_BUDGETS", "").strip():
+        ts = sys.modules.get(TREE_RUNTIME_NAME)
+        rt = ts._RT[0] if ts is not None and getattr(ts, "_RT", None) else None
+        if rt is None or not rt.bound or rt.step is not ts.NOT_TREE:
+            return "tree step (tree_attn rewrites the rest) or tree runtime not bound"
+    return None
+
+
+def _tva_fits(var: tuple, head_dim: int) -> bool:
+    """tree_ctx_attn.fit_error's rules for a TVA_VARIANTS tuple (block_m, block_n, chunk, wm, wn, stages)."""
+    bm, bn, cd, wm, wn, stages = var
+    if cd <= 0 or head_dim % cd or head_dim // cd not in (2, 4, 8) or bm != 16 * wm:
+        return False
+    if bn % 16 or bn % (8 * wn) or cd % (8 * wn) or cd % 32 or (32 // (cd // 8)) * wm * wn > min(bn, bm):
+        return False
+    smem = bm * head_dim * 2 + stages * bn * cd * 2 + (bm * bn * 2 if wn > 1 else 0) + 1024
+    return 2 <= stages <= 2 * (head_dim // cd) and smem <= SMEM_LIMIT
+
+
+def _rest_workspace(ts, kind, R, max_q, group, kvh, head_dim, var, sp, device):
+    """Own tva partial buffers (grown on demand; eager mixed steps only), or None -> DIRECT."""
+    rp = ts.rows_padded(max_q, group, var[0])
+    bh = R * kvh
+    n_acc, n_ml, n_cnt = bh * sp * rp * head_dim, bh * sp * rp, bh * -(-max_q * group // var[0])
+    if n_acc > ts.TVA_WS_CAP_FLOATS:
+        return None
+    key = (kind, str(device))
+    w = _REST_WS.get(key)
+    if w is None or n_acc > w[0].numel() or n_ml > w[1].numel() or n_cnt > w[3].numel():
+        old = (0, 0, 0) if w is None else (w[0].numel(), w[1].numel(), w[3].numel())
+        n_acc, n_ml, n_cnt = max(n_acc, old[0]), max(n_ml, old[1]), max(n_cnt, old[2])
+        w = (torch.empty(n_acc, dtype=torch.float32, device=device), torch.empty(n_ml, dtype=torch.float32,
+             device=device), torch.empty(n_ml, dtype=torch.float32, device=device),
+             torch.zeros(n_cnt, dtype=torch.int32, device=device))   # the kernel leaves counters at zero
+        _REST_WS[key] = w
+        n_acc, n_ml = bh * sp * rp * head_dim, bh * sp * rp
+    return (w[0][:n_acc].view(bh, sp, rp, head_dim), w[1][:n_ml].view(bh, sp, rp), w[2][:n_ml].view(bh, sp, rp),
+            w[3])
+
+
+def run_rest_tva(impl, query, key_cache, value_cache, output, attn_metadata, rest: Rest, window: int) -> bool:
+    """G4_PFA_REST_TVA=1: run the rest of a mixed step (its leading verify / decode requests, q_len <= 16) on the
+    tree_spec tva kernel with the causal chain mask, as pure chain-verify steps do (G4_TVA_CHAIN), instead of
+    unified_attention. True: the rest's rows of ``output`` are written. False: nothing written, caller runs upstream.
+
+    Variant / splits: the tree runtime's ``_tva_shape`` (chain mode, G4_TVA_VARIANT_* / G4_TVA_SPLITS_* overrides)
+    and its chain partial buffers when G4_TVA_CHAIN covers this layer kind, else ``tva_default(kind, "chain", ...)``
+    with buffers of our own; min split tokens (device side) = G4_TREE_MIN_SPLIT_TOKENS or 128. Eager only (the
+    caller already declines inside stream capture)."""
+    why = rest_tva_skip(impl, query, key_cache, rest, window)
+    num_heads, head_dim, kvh = query.shape[1], query.shape[2], key_cache.shape[2]
+    group = num_heads // max(kvh, 1)
+    kind = "sliding" if window else "global"
+    if why is not None:
+        _once(logging.INFO, ("rest_skip", kind, re.sub(r"\d+", "#", why)), "%s: mixed-step rest on "
+              "unified_attention (%s layer: %s)", NAME, kind, why)
+        return False
+    skey = (kind, head_dim, group, str(query.dtype), str(query.device))
+    if skey in _REST_OFF:
+        return False
+    ts = _tree_spec()
+    if ts is None or getattr(ts, "gluon", None) is None:
+        _REST_OFF[skey] = "tva kernel unavailable"
+        _once(logging.WARNING, ("rest_gluon",), "%s: %s=1 but the tva kernel is unavailable (%s); rest stays on "
+              "unified_attention", NAME, ENV_REST_TVA, getattr(ts, "GLUON_ERROR", "tree_spec not loaded"))
+        return False
+    R, mq = rest.num_reqs, rest.max_query_len
+    rt = ts._RT[0] if getattr(ts, "_RT", None) else None
+    shared = rt is not None and rt.bound and kind in rt.cfg.tva_chain
+    if shared:
+        var, sp = rt._tva_shape(kind, "chain", R, mq, group, kvh)
+        mp = rt.cfg.min_split_tokens if rt.cfg.min_split_tokens is not None else 128
+    else:
+        hit = _REST_CFG.get((kind, R, mq, group, kvh))
+        if hit is None:
+            sms = torch.cuda.get_device_properties(query.device).multi_processor_count
+            name, sp0 = ts.tva_default(kind, "chain", R, mq, group, kvh, sms)
+            hit = _REST_CFG[(kind, R, mq, group, kvh)] = (ts.TVA_VARIANTS[name], sp0)
+        var, sp = hit
+        raw = os.environ.get("G4_TREE_MIN_SPLIT_TOKENS", "").strip()
+        mp = int(raw) if raw else 128
+    if not _tva_fits(var, head_dim):
+        _REST_OFF[skey] = f"variant {var} does not fit head_dim {head_dim}"
+        _once(logging.WARNING, ("rest_fit",) + skey, "%s: tva variant %s does not fit head_dim %d; rest stays on "
+              "unified_attention", NAME, var, head_dim)
+        return False
+    ws = None
+    if sp > 1:
+        ws = (rt._tva_workspace(kind, R, mq, group, kvh, head_dim, var, sp) if shared
+              else _rest_workspace(ts, kind, R, mq, group, kvh, head_dim, var, sp, query.device))
+    if ws is None:
+        sp = 1
+    q = query if query.dim() == 3 else query.view(query.shape[0], -1, head_dim)
+    out = output if output.dim() == 3 else output.view(output.shape[0], num_heads, head_dim)
+    try:
+        ts.tva_attention(q, key_cache, value_cache, attn_metadata.block_table[:R], attn_metadata.seq_lens[:R],
+                         attn_metadata.query_start_loc[:R + 1], None, None, out, impl.scale, window, mq, sp, var, ws,
+                         mp, 0)
+    except Exception as e:  # noqa: BLE001 - compile / launch error before anything ran: upstream from now on
+        _REST_OFF[skey] = f"{type(e).__name__}: {e}"[:300]
+        _once(logging.WARNING, ("rest_fail",) + skey, "%s: tva launch for the mixed-step rest failed on %s layers "
+              "(%s); unified_attention from now on", NAME, kind, _REST_OFF[skey])
+        return False
+    _once(logging.INFO, ("rest_on", kind, head_dim, group), "%s: mixed-step rest -> tva (%s layers, head_dim %d, %d q "
+          "heads per KV head, window %d; first launch: %d requests, q_len <= %d, variant %s, splits %d, %s buffers)",
+          NAME, kind, head_dim, group, window, R, mq, var, sp, "chain" if shared else "own")
+    return True
 
 
 # ------------------------------------------------------------------------------------------- v2 enable / fallback
