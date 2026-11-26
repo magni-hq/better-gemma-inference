@@ -30,6 +30,15 @@ before any CUDA graph is captured):
     keep the BF16 cache; the full layer additionally only when the call takes the 3D split-K path (``split_k_3d``);
   * the tree runtime's KV compaction (tree_spec ``_compactor``) also moves the shadow (``_g4_dkv_shadow``), so the
     copy stays equal to FP8(target KV) slot by slot.
+  * ``G4_DRAFT_ATTN_FP8=1`` (needs the shadow): those shadow-path draft calls run our split-K FP8 decode kernel
+    (``draft_attn_fp8_rt.py`` next to this file, loaded by path; bench kernels/draft_attn_fp8_bench.py: 1K x 16 draft
+    step 3.69 -> 2.89 ms, 8K x 16 5.10 -> 3.83 ms) instead of vLLM's ``unified_attention``, with the same inputs and
+    semantics (scale, window, causal, seq_lens / query_start_loc / block_table, ``output`` written and returned). Any
+    call it does not cover (soft-cap, sinks, alibi, chunk lookback, mm-prefix / RSWA metadata, output quantisation,
+    q_len > 8, non-BF16 query, outside [min_reqs, max_num_reqs]) falls back to upstream. Every kernel variant is
+    compiled at setup (before CUDA-graph capture); the split workspace is allocated once at setup; configs are a pure
+    function of (layer kind, num_reqs, max_query_len), and the reverse walk of every other sliding layer is keyed by the
+    draft layer's index, so capture and replay launch the same grids.
 Lossless for the served output: the target never reads the shadow; its KV, weights and attention stay BF16. Only
 the draft's attention inputs are rounded (e4m3, scale 1: Gemma 4 RMS-normalises K and V), which can only move
 acceptance. Graph safety: the shadow is allocated before capture, wrappers are plain Python around fixed-shape
@@ -140,6 +149,60 @@ def split_k_3d(md, num_seqs: int, max_q: int, num_tokens: int) -> bool:
             and getattr(md, "num_par_softmax_segments", None) is not None)
 
 
+DFA_ENV = "G4_DRAFT_ATTN_FP8"
+
+
+def dfa_enabled(value: str) -> bool:
+    v = (value or "").strip().lower()
+    if v in ("", "0"):
+        return False
+    if v == "1":
+        return True
+    raise ValueError(f"{DFA_ENV}={value!r}: expected 1 or unset")
+
+
+def dfa_unsupported(dimpl, timpl) -> str:
+    """'' if draft_attn_fp8 can stand in for this draft impl's unified_attention calls on the shadow, else why not."""
+    if getattr(dimpl, "logits_soft_cap", 0) not in (0, 0.0, None):
+        return f"logits soft-cap {dimpl.logits_soft_cap}"
+    if getattr(dimpl, "sinks", None) is not None:
+        return "attention sinks"
+    if getattr(dimpl, "alibi_slopes", None) is not None:
+        return "alibi"
+    if getattr(dimpl, "chunk_lookback", -1) != -1:
+        return f"chunk_lookback {dimpl.chunk_lookback}"
+    if getattr(dimpl, "use_td", False):
+        return "tensor-descriptor loads"
+    if not str(getattr(dimpl, "attn_type", "decoder")).lower().endswith("decoder"):
+        return f"attn_type {dimpl.attn_type}"
+    if (dimpl.head_size, dimpl.num_kv_heads) != (timpl.head_size, timpl.num_kv_heads):
+        return "draft / target head shapes differ"
+    hs = dimpl.head_size
+    if hs & (hs - 1) or dimpl.num_heads % dimpl.num_kv_heads:
+        return f"head_size {hs} / heads {dimpl.num_heads}:{dimpl.num_kv_heads}"
+    sw = getattr(dimpl, "sliding_window", (-1, -1))
+    if not (sw == (-1, -1) or (_is_sliding(dimpl) and sw[1] == 0)):
+        return f"sliding_window {sw}"
+    return ""
+
+
+def dfa_output(query, md, a, kw):
+    """The forward's ``output`` tensor when this call is one draft_attn_fp8 covers, else None (-> upstream)."""
+    import torch
+
+    out = a[0] if a else kw.get("output")
+    rest = list(a[1:]) + [kw.get("output_scale"), kw.get("output_block_scale")]
+    if out is None or any(x is not None for x in rest):
+        return None
+    if (query.dtype != torch.bfloat16 or query.dim() != 3 or out.dim() != 3 or query.stride(2) != 1
+            or out.stride(2) != 1 or out.shape[1:] != query.shape[1:]):
+        return None
+    if getattr(md, "causal", True) is not True or getattr(md, "mm_prefix_range_tensor", None) is not None \
+            or getattr(md, "rswa_prefix_lens", None) is not None:
+        return None
+    return out
+
+
 def _is_sliding(impl) -> bool:
     sw = getattr(impl, "sliding_window", None)
     return isinstance(sw, tuple) and len(sw) == 2 and sw[0] >= 0
@@ -161,7 +224,7 @@ def setup(runner) -> None:
 
     ctx = runner.compilation_config.static_forward_context
     pairs: dict = {}
-    for name, layer in ctx.items():
+    for name, layer in ctx.items():  # insertion order = model order: the draft layers' index within their target
         tgt = getattr(layer, "kv_sharing_target_layer_name", None)
         if tgt and tgt in ctx:
             pairs.setdefault(tgt, []).append(layer)
@@ -194,11 +257,38 @@ def setup(runner) -> None:
                     need / 2**30, free / 2**30)
         return
     fp8 = torch.float8_e4m3fn
+    use_dfa = dfa_enabled(os.environ.get(DFA_ENV, ""))
+    dfa_rt = None
+    if use_dfa:
+        import importlib.util
+        import pathlib
+
+        rt_path = pathlib.Path(__file__).resolve().with_name("draft_attn_fp8_rt.py")
+        spec = importlib.util.spec_from_file_location("g4_draft_attn_fp8_rt", rt_path)
+        dfa_rt = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(dfa_rt)
+        max_reqs = int(getattr(runner, "max_num_reqs", 0) or getattr(getattr(runner, "scheduler_config", None),
+                                                                      "max_num_seqs", 0) or 1024)
     for tgt, tl, kv, drafts, kind in plan:
         sh = dense_like(kv, fp8)
         tl._g4_dkv_shadow = sh
         impl = tl.impl
         sk, sv = sh.transpose(1, 2).split(impl.head_size, dim=-1)
+        dfa = None
+        if dfa_rt is not None:
+            bad = [dfa_unsupported(d.impl, impl) for d in drafts]
+            if any(bad):
+                log.warning("g4bench draft_attn_fp8: %s (%s) draft layers not supported (%s); upstream attention",
+                            tgt, kind, "; ".join(b for b in bad if b))
+            else:
+                d0 = drafts[0].impl
+                window = d0.sliding_window[0] + 1 if _is_sliding(d0) else 0
+                dfa = dfa_rt.DraftAttn(kind, sk, sv, d0.head_size, d0.num_heads, d0.num_kv_heads, window, max_reqs,
+                                       min_reqs, log=log)
+                nvar = dfa.warm()
+                log.info("g4bench draft_attn_fp8: %s (%s) -> split-K FP8 draft attention for %d draft layers at "
+                         "%d-%d requests, q_len <= 8 (%d kernel variants compiled, %.1f MiB workspace)", tgt, kind,
+                         len(drafts), min_reqs, max_reqs, nvar, dfa.ws_mb)
         # setup runs once per initialize_kv_cache (MRv2 also initialises a small profiling cache first): always
         # wrap the upstream methods, never a previous wrapper
         orig_upd = impl.__dict__.setdefault("_g4_dkv_orig_upd", impl.do_kv_cache_update)
@@ -208,17 +298,22 @@ def setup(runner) -> None:
             rc(key, value, _k, _v, slot_mapping, "fp8_e4m3", layer._k_scale, layer._v_scale)
 
         impl.do_kv_cache_update = upd
-        for d in drafts:
+        for di, d in enumerate(drafts):
             dimpl = d.impl
             base_mode = dimpl.__dict__.setdefault("_g4_dkv_base_mode", dimpl._kv_quant_mode)
             orig_fwd = dimpl.__dict__.setdefault("_g4_dkv_orig_fwd", dimpl.forward)
 
             def fwd(layer, query, key, value, kv_cache, attn_metadata, *a, _o=orig_fwd, _s=sh, _i=dimpl,
-                    _m=base_mode, _full=(kind == "full"), **kw):
+                    _m=base_mode, _full=(kind == "full"), _dfa=dfa, _di=di, **kw):
                 sl = getattr(attn_metadata, "seq_lens", None)
                 mq = getattr(attn_metadata, "max_query_len", None)
                 if (sl is not None and sl.shape[0] >= min_reqs and mq is not None and mq <= 8
                         and (not _full or split_k_3d(attn_metadata, sl.shape[0], mq, query.shape[0]))):
+                    if _dfa is not None:
+                        out = dfa_output(query, attn_metadata, a, kw)
+                        if out is not None and _dfa.can_run(attn_metadata.query_start_loc.shape[0] - 1, mq):
+                            return _dfa(query, out, attn_metadata, _i.scale, getattr(layer, "_k_scale_float", 1.0),
+                                        getattr(layer, "_v_scale_float", 1.0), _di)
                     _i._kv_quant_mode = KVQuantMode.FP8_PER_TENSOR
                     try:
                         return _o(layer, query, key, value, _s, attn_metadata, *a, **kw)

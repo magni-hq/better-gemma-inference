@@ -45,7 +45,7 @@ ENV_ALLOWLIST = (
     "G4_FUSED_MLP", "G4_FUSED_MLP_MIN_M", "G4_FUSED_MLP_TILE", "G4_FUSED_MLP_ROUND",  # fused_mlp (D-136)
     "G4_FUSED_MLP_SMALL",  # fused_mlp verify-size band
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
-    "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS",  # draft_kv_fp8: draft attention on an FP8 shadow of the shared KV
+    "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS", "G4_DRAFT_ATTN_FP8",  # draft_kv_fp8 (+ draft_attn_fp8_rt)
     "G4_VERIFY_HEAD_LUT", "G4_VERIFY_HEAD_Q", "G4_VERIFY_HEAD_Q_MAX_M", "G4_VERIFY_HEAD_STATS",  # verify_head
     "G4_CORE_INLINE_SEND", "G4_RENDER_INLINE_CHARS", "G4_FRONTEND_SPIN_MS",
     "G4_OUTPUT_SPIN", "G4_ROUTE_FIRST",  # host-latency patches (D-146)
