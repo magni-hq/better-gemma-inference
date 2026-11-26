@@ -69,14 +69,14 @@ SELFTEST_TIMEOUT_S = 1200
 class Caps:
     # Owner approvals: $10 project (2026-11-10); per-job $2 -> $3 (2026-11-11, D-041); "more Modal credits beyond
     # the allowance, but do not waste them" (2026-11-11) -> project cap set to $20 by the agent (D-045); kernel-lab phase
-    # ("use a lot more", 2026-11-11) -> $50 set by the agent (D-051); $100 approved by the owner for TTFT work (2026-11-13, D-066); $120 left to the agent by the owner for the final confirmation runs (2026-11-14, D-069). $200 approved by the owner for the v2 campaign (2026-11-18, D-074); raise left to the agent (2026-11-19) -> $250 (D-095); owner: raise if needed (2026-11-20) -> $300 (D-121); owner: "do everything, test everything" (2026-11-20) -> $400 (D-122); owner approved $550 to beat every point (2026-11-23, D-137); owner approved a raise without an amount (2026-11-25), $600 set by the agent (D-159); $700 approved by the owner (2026-11-26, D-161).
-    project_usd: float = 700.0
+    # ("use a lot more", 2026-11-11) -> $50 set by the agent (D-051); $100 approved by the owner for TTFT work (2026-11-13, D-066); $120 left to the agent by the owner for the final confirmation runs (2026-11-14, D-069). $200 approved by the owner for the v2 campaign (2026-11-18, D-074); raise left to the agent (2026-11-19) -> $250 (D-095); owner: raise if needed (2026-11-20) -> $300 (D-121); owner: "do everything, test everything" (2026-11-20) -> $400 (D-122); owner approved $550 to beat every point (2026-11-23, D-137); owner approved a raise without an amount (2026-11-25), $600 set by the agent (D-159); $700 approved by the owner (2026-11-26, D-161); $800 approved by the owner for TTFT work (2026-11-26, D-163).
+    project_usd: float = 800.0
     per_job_usd: float = 8.0  # $3 -> $4 by the owner (2026-11-13, D-062); raise left to the agent (2026-11-18) -> $8 (D-076)
 
     @classmethod
     def from_env(cls) -> "Caps":
-        """Environment may only *tighten* the approved $700 / $8 (never relax it)."""
-        p = min(700.0, float(os.environ.get("G4_PROJECT_CAP_USD") or 700.0))
+        """Environment may only *tighten* the approved $800 / $8 (never relax it)."""
+        p = min(800.0, float(os.environ.get("G4_PROJECT_CAP_USD") or 800.0))
         j = min(8.0, p, float(os.environ.get("G4_PER_JOB_CAP_USD") or 8.0))
         return cls(p, j)
 
