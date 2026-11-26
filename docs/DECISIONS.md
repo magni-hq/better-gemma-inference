@@ -1758,3 +1758,17 @@ Closing 1.3 % needs 0.4 ms; what is left above floor is the split-K reductions (
 The 8K x 16 mixed profile holds two prefill steps with many kernels unmatched, so it says nothing about prefill. What could still move these points is draft acceptance: tried `sd1` (D-124), DFlash (D-131), trees and confidence ranking at 16 (D-120, D-148), all rejected. `sd1` was already trained on 75 % chat-templated prompts (`uc1`, ultrachat): held-out chat acceptance at depth 12 went
 2.56 -> 2.64 while raw text went 5.42 -> 10.37, and served throughput fell 6-8 %. Held-out chat text accepts about 2.6 tokens per step against 6.3 at 1K x 16 in serving, where the outputs loop (D-159),
 so a draft trained on genuine chat text has little to gain here and the gain that is there comes from the looping. Not retrained.
+
+**D-161 (2026-11-26) Split-K FP8 draft attention (`draft_attn_fp8`, `…-llt-sk32-dfa`): adopted; chunked prefill rejected; target verify attention is at the floor.** The project's compute cap was raised (owner-approved, `src/g4bench/spend.py`).
+Chunked prefill at 8K x 16 (`-c4k` / `-c3k`, chunks of 4096 / 3072): output tok/s B/A 1.000 / 0.992 and 0.993 / 0.997, TTFT worse; rejected. Draft sliding split-K threshold `G4_SPLITK_T_SLIDING` (8 in the lead) raised:
+64 (`-sk64`) 1K x 16 1.010 / 1.016, 8K x 16 1.002 / 0.994, 1K x 64 0.988 / 0.986, 8K x 64 0.989 / 0.988; 16 (`-sk16`) 1K x 16 1.000 / 1.002; 32 (`-sk32`) 1K x 16 1.006 / 1.013, gates clean. `-sk32` kept as the base.
+`draft_attn_fp8_rt.py` (`G4_DRAFT_ATTN_FP8=1`): Triton split-K decode attention for the draft's 3 sliding layers and 1 full layer that reads the FP8 KV copy (D-140) directly, two sliding layers per program pair, a fixed
+workspace (about 6 MiB per kind) and variants compiled at start-up; falls back to vLLM's kernel for trees (<= 4 requests), q_len > 8 and other layer settings. Kernel bench per draft step: 0.80 ms at 1K x 16, 1.27 ms at 8K x 16, 0.64 / 0.84 ms
+at 1K / 8K x 64 saved against vLLM; GPU check 56/56 cases within 0.0156 of vLLM (one BF16 step). Same-GPU pairs `-sk32` (A) vs `-sk32-dfa` (B), seed 0: 1K x 16 1.010 / 1.020, 8K x 16 1.004 / 1.004, 8K x 64 1.004 / 1.007,
+1K x 64 1.041 / 1.008 (the first A ran low). Probes 8/8; divergences from the no-speculation reference are near ties, as for the lead. Mixed gates: at 16 requests (256) greedy 4 beyond near tie (max 3.125 nats), logprobs 3 (max 0.625),
+JSON 58/64; at 64 (256) greedy 1 (max 1.0), logprobs 0, JSON 61/64. The draft does not decide which tokens are kept, so these are batch-shape numerics. Selftest 423 passed, 197 skipped.
+Confirmation, article recipe `mtp4` (A) vs `-sk32-dfa` (B), seed 0, n = 2, calibrated (B/A x the article's figure / Backboard): 1K x 1 1.161, 1K x 4 1.078, 1K x 16 0.992, 1K x 64 1.002, 8K x 1 1.062, 8K x 4 1.049, 8K x 16 0.992,
+8K x 64 1.041; geomean 1.046, ahead at 6 of 8. p90 TTFT is behind Backboard at all eight (within 1 % at 1K x 1 and 8K x 1).
+Target verify attention (`kernels/target_attn_bench.py`, `src/g4bench/patches/target_attn_rt.py`, bench `…-ce7e43`): this card reads 1.54 TB/s; the served Gluon tva kernel takes 96.8 us per sliding layer at 16 requests against a
+90.8 us paged-read floor, so the 40 sliding layers are at the floor. Full layers (8) are compute-bound in the mma_v2 design (81.7 / 325 us at 1.5K / 8.7K context); a stream-K kernel saves about 6 us per layer, 0.05 ms per step: not integrated.
+At 64 x 8704 three splits for the full layers measure 817 against the served 918 us (no gain at 1.5K); not tried in serving.
