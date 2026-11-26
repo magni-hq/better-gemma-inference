@@ -62,13 +62,22 @@ def interleave(w):
 
 
 class Sm120FusedMlpKernel:
-    def __init__(self, acc_dtype, tile_shape_mnk, round_inputs=True, max_ab_stage=8):
+    def __init__(self, acc_dtype, tile_shape_mnk, round_inputs=True, max_ab_stage=8, atom_layout=(4, 2, 1),
+                 raster_along_m=True, swizzle_size=1, epilogue="gelu"):
+        """Defaults = the served kernel (D-136). Tuning knobs (kernels/fused_mlp_tile_sweep.py): ``max_ab_stage`` caps
+        the A/B pipeline depth (smem-limited), ``atom_layout`` the 8 MMA warps' (M, N, 1) arrangement,
+        ``raster_along_m`` / ``swizzle_size`` the persistent scheduler's tile order (passed only when not default).
+        ``epilogue="store_gate"`` is a timing-only diagnostic (writes BF16(gate), no activation)."""
         self.acc_dtype = acc_dtype
         self.cluster_shape_mnk = (1, 1, 1)
         self.tile_shape_mnk = tuple(tile_shape_mnk)
         assert self.tile_shape_mnk[1] % 2 == 0
         self.round_inputs = round_inputs
         self.max_ab_stage = max_ab_stage
+        self.raster_along_m = bool(raster_along_m)
+        self.swizzle_size = int(swizzle_size)
+        assert epilogue in ("gelu", "store_gate")
+        self.epilogue = epilogue
         self.tiled_mma = None
         self.num_mcast_ctas_a = None
         self.num_mcast_ctas_b = None
@@ -76,7 +85,8 @@ class Sm120FusedMlpKernel:
         self.is_b_mcast = False
 
         self.occupancy = 1
-        self.atom_layout = (4, 2, 1)
+        self.atom_layout = tuple(atom_layout)
+        assert self.atom_layout[0] * self.atom_layout[1] * self.atom_layout[2] == 8
         self.num_mma_warps = (
             self.atom_layout[0] * self.atom_layout[1] * self.atom_layout[2]
         )
@@ -551,14 +561,18 @@ class Sm120FusedMlpKernel:
                             crd = tCcC[(2 * vh, mi, ni)]
                             g = accumulators[(2 * vh, mi, ni)]
                             u = accumulators[(2 * vh + 1, mi, ni)]
-                            if cutlass.const_expr(self.round_inputs):
-                                g = g.to(cutlass.BFloat16).to(cutlass.Float32)
-                                u = u.to(cutlass.BFloat16).to(cutlass.Float32)
-                            v = cutlass.Float32(0.7978845608028654) * (
-                                g + cutlass.Float32(0.044715) * g * g * g)
-                            act = g * u / (cutlass.Float32(1.0) + cute.math.exp(cutlass.Float32(-2.0) * v))
-                            if crd[0] < m_rem:
-                                gO_slice[(crd[0], crd[1] // 2)] = act.to(self.c_dtype)
+                            if cutlass.const_expr(self.epilogue == "store_gate"):
+                                if crd[0] < m_rem:
+                                    gO_slice[(crd[0], crd[1] // 2)] = g.to(self.c_dtype)
+                            else:
+                                if cutlass.const_expr(self.round_inputs):
+                                    g = g.to(cutlass.BFloat16).to(cutlass.Float32)
+                                    u = u.to(cutlass.BFloat16).to(cutlass.Float32)
+                                v = cutlass.Float32(0.7978845608028654) * (
+                                    g + cutlass.Float32(0.044715) * g * g * g)
+                                act = g * u / (cutlass.Float32(1.0) + cute.math.exp(cutlass.Float32(-2.0) * v))
+                                if crd[0] < m_rem:
+                                    gO_slice[(crd[0], crd[1] // 2)] = act.to(self.c_dtype)
 
                 # Advance to the next work tile
                 tile_sched.advance_to_next_work()
@@ -628,8 +642,8 @@ class Sm120FusedMlpKernel:
             cute.arch.setmaxregister_decrease(self.load_register_requirement)
         return
 
-    @staticmethod
     def _compute_grid(
+        self,
         c: cute.Tensor,
         tile_shape_mnk: tuple[int, int, int],
         max_active_clusters: cutlass.Constexpr,
@@ -649,9 +663,15 @@ class Sm120FusedMlpKernel:
         gc = cute.zipped_divide(c, tiler=c_shape)
         num_ctas_mnl = gc[(0, (None, None, None))].shape
         cluster_shape_mnl = (1, 1, 1)
-        tile_sched_params = utils.PersistentTileSchedulerParams(
-            num_ctas_mnl, cluster_shape_mnl
-        )
+        if self.raster_along_m and self.swizzle_size == 1:
+            tile_sched_params = utils.PersistentTileSchedulerParams(
+                num_ctas_mnl, cluster_shape_mnl
+            )
+        else:  # raises TypeError on a CuTe DSL without these knobs (no silent fallback)
+            tile_sched_params = utils.PersistentTileSchedulerParams(
+                num_ctas_mnl, cluster_shape_mnl,
+                swizzle_size=self.swizzle_size, raster_along_m=self.raster_along_m,
+            )
         grid = utils.StaticPersistentTileScheduler.get_grid_shape(
             tile_sched_params, max_active_clusters
         )

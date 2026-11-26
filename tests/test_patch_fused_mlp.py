@@ -136,3 +136,25 @@ def test_interleave_in_place():
     x = torch.randn(5, 2)
     gu = x @ w.t()
     assert torch.allclose(gu[:, 0::2], x @ ref[:3].t()) and torch.allclose(gu[:, 1::2], x @ ref[3:].t())
+
+
+def test_pp_flag(monkeypatch):
+    """G4_FUSED_MLP_PP=1: rows >= BIG_TILE_M take the PP kernels; < 3072, forced tiles and the default are unchanged."""
+    assert P.ENV_PP in P.ENVS and P.ENV_PP in ENV_ALLOWLIST
+    monkeypatch.delenv(P.ENV_TILE, raising=False)
+    monkeypatch.setattr(P, "_PP", None)
+    monkeypatch.delenv(P.ENV_PP, raising=False)
+    assert not P.pp_enabled()
+    assert P.tile_for(4096) == "t128x256x64" and P.tile_for(8704) == "t128x256x64" and P.tile_for(2048) == "t128x128x64"
+    monkeypatch.setattr(P, "_PP", None)
+    monkeypatch.setenv(P.ENV_PP, "1")
+    assert P.pp_enabled()
+    assert P.tile_for(4096) == "pp_t256x128x64" and P.tile_for(8704) == "pp_t256x128x64"
+    assert P.tile_for(3072) == "pp_t256x128x64" and P.tile_for(3200) == "pp_t128x256x64_a2x4"
+    assert P.tile_for(7234) == "pp_t128x256x64_a2x4" and P.tile_for(7300) == "pp_t256x128x64"
+    assert P.tile_for(3071) == "t128x128x64" and P.tile_for(2048) == "t128x128x64"
+    monkeypatch.setenv(P.ENV_TILE, "t128x256x64")
+    assert P.tile_for(8704) == "t128x256x64"
+    assert set(P.PP_TILES) == {"pp_t256x128x64", "pp_t128x256x64_a2x4"} and not set(P.PP_TILES) & set(P.TILES)
+    assert all("cluster_n" not in kw for kw in P.PP_TILES.values())
+    monkeypatch.setattr(P, "_PP", None)

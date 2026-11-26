@@ -42,8 +42,10 @@ ENV_ALLOWLIST = (
     "G4_PREFILL_CAP", "G4_PREFILL_CAP_MAX_LOAD",  # prefill_cap: max new requests per scheduler step (D-128)
     "G4_TREE_TVA", "G4_TVA_CHAIN", "G4_TVA_CHAIN_MIN_REQS", "G4_TVA_CHAIN_MAX_Q",  # tree_spec: tva attention
     "G4_TVA_VARIANT_GLOBAL", "G4_TVA_VARIANT_SLIDING", "G4_TVA_SPLITS_GLOBAL", "G4_TVA_SPLITS_SLIDING",
+    "G4_PFA_REST_TVA", "G4_PFA_REST_TVA_MIN_REQS", "G4_PFA_REST_TVA_MAX_Q",  # prefill_attn_g4: mixed-step rest on tva
     "G4_FUSED_MLP", "G4_FUSED_MLP_MIN_M", "G4_FUSED_MLP_TILE", "G4_FUSED_MLP_ROUND",  # fused_mlp (D-136)
     "G4_FUSED_MLP_SMALL",  # fused_mlp verify-size band
+    "G4_FUSED_MLP_PP",  # fused_mlp: epilogue-tuned kernel at >= 3072 rows (fused_gemm_pp.py)
     "G4_STEP_TIMING", "G4_STEP_TIMING_EVERY",  # step_timing: per-step GPU busy / idle / host time (measurement)
     "G4_DRAFT_KV_FP8", "G4_DRAFT_KV_FP8_MIN_REQS", "G4_DRAFT_ATTN_FP8",  # draft_kv_fp8 (+ draft_attn_fp8_rt)
     "G4_VERIFY_HEAD_LUT", "G4_VERIFY_HEAD_Q", "G4_VERIFY_HEAD_Q_MAX_M", "G4_VERIFY_HEAD_STATS",  # verify_head

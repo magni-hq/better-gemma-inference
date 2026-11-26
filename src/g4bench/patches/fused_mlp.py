@@ -31,7 +31,12 @@ Unset env: ``_g4_fmlp`` is False everywhere, the forward is upstream's; nothing 
 The op ``torch.ops.g4fmlp.gate_up_act(x, w_interleaved) -> [M, I]`` (fake impl -> empty) is opaque to torch.compile, so
 the M-dependent choice happens in eager Python inside it (no symbolic-shape guards, no recompiles). M = rows of x:
   * M >= ``G4_FUSED_MLP_MIN_M`` (default 768): the fused CuTe kernel (tile 128x128x64 below M = 3072, 128x256x64 from
-    3072; ``G4_FUSED_MLP_TILE`` forces one).
+    3072; ``G4_FUSED_MLP_TILE`` forces one). With ``G4_FUSED_MLP_PP=1`` the rows >= 3072 instead run the epilogue-tuned
+    ``Sm120FusedMlpPPKernel`` (kernels/cute_gemm/fused_gemm_pp.py: 64x64 warp tiles, split k-tile boundary, 16 B
+    stores, branch-free exact division; bit-identical outputs; kernels/fused_mlp_pp_bench.py: 1.025-1.029x the
+    128x256x64 kernel at M = 4096 / 8704, 1.024x at 7234): tile 256x128x64 when ceil(M/256)*256 == ceil(M/128)*128
+    (no extra tail rows), else 128x256x64 with a 2x4 warp layout (the 256-row tile loses its gain to the M tail, e.g.
+    7234 rows). Unset: today's kernels only (the PP module is not even loaded).
   * lo <= M <= hi with ``G4_FUSED_MLP_SMALL=lo-hi`` (default unset): the fused kernel on a 64x128x64 tile (spec-decode
     verify sizes, e.g. 16 requests x 11 rows = 176; kernels/cute_gemm/verify_bench.py).
   * else (decode / verify / CUDA-graph capture sizes): cuBLAS ``F.linear(x, w_interleaved)`` -> [M, 2I] interleaved,
@@ -61,7 +66,8 @@ ENV_MIN_M = "G4_FUSED_MLP_MIN_M"
 ENV_TILE = "G4_FUSED_MLP_TILE"
 ENV_ROUND = "G4_FUSED_MLP_ROUND"
 ENV_SMALL = "G4_FUSED_MLP_SMALL"
-ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND, ENV_SMALL)
+ENV_PP = "G4_FUSED_MLP_PP"
+ENVS = (ENV, ENV_MIN_M, ENV_TILE, ENV_ROUND, ENV_SMALL, ENV_PP)
 DEFAULT_MIN_M = 768
 BIG_TILE_M = 3072
 TILES = {"t128x128x64": (128, 128, 64), "t128x256x64": (128, 256, 64)}
@@ -72,6 +78,13 @@ OP_NAMESPACE = "g4fmlp"
 OP_NAME = "gate_up_act"
 KERNEL_REL = "kernels/cute_gemm/fused_gemm.py"
 KERNEL_REMOTE = "/repo/" + KERNEL_REL   # modal_app.REPO_REMOTE: the repo is mounted in every container
+# G4_FUSED_MLP_PP: prefill-size (>= BIG_TILE_M rows) kernels from the epilogue-tuned file next to fused_gemm.py
+KERNEL_PP_REL = "kernels/cute_gemm/fused_gemm_pp.py"
+_PP_KNOBS = {"vec_store": "ptr", "fast_div": True, "batch_epi": True}   # no cluster (cluster_n=2 is disabled there)
+PP_TILES = {
+    "pp_t256x128x64": dict(tile_shape_mnk=(256, 128, 64), **_PP_KNOBS),
+    "pp_t128x256x64_a2x4": dict(tile_shape_mnk=(128, 256, 64), atom_layout=(2, 4, 1), **_PP_KNOBS),
+}
 CHECK_M = (1, 300, 777, 1024, 3100)     # load-time check: both paths, both tiles, M tails
 CHECK_TOL = 0.02                        # max |fused - unfused| <= tol * max |unfused| (bf16 output, ~1 ulp)
 RUNTIME_PATH = str(pathlib.Path(__file__).resolve())
@@ -195,13 +208,31 @@ def min_m() -> int:
     return _MIN_M
 
 
+_PP: bool | None = None
+
+
+def pp_enabled() -> bool:
+    """G4_FUSED_MLP_PP=1 (read once per process): rows >= BIG_TILE_M take the PP kernel (default off)."""
+    global _PP
+    if _PP is None:
+        _PP = os.environ.get(ENV_PP, "").strip() == "1"
+    return _PP
+
+
+def pp_tile_for(m: int) -> str:
+    """256x128x64 unless 256-row tiles add M-tail rows that 128-row tiles do not (then 128x256x64, warps 2x4)."""
+    return "pp_t256x128x64" if -(-m // 256) * 256 == -(-m // 128) * 128 else "pp_t128x256x64_a2x4"
+
+
 def tile_for(m: int) -> str:
     forced = os.environ.get(ENV_TILE, "").strip()
     if forced:
         if forced not in TILES:
             raise ValueError(f"{ENV_TILE}={forced!r}; known: {', '.join(TILES)}")
         return forced
-    return "t128x256x64" if m >= BIG_TILE_M else "t128x128x64"
+    if m >= BIG_TILE_M:
+        return pp_tile_for(m) if pp_enabled() else "t128x256x64"
+    return "t128x128x64"
 
 
 _SMALL: tuple[int, int] | None | bool = False
@@ -321,6 +352,22 @@ class _Cute:
             max_active = cutlass.utils.HardwareInfo().get_max_active_clusters(1)
         except Exception:  # noqa: BLE001
             max_active = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
+        pp_mod = None
+        if pp_enabled():
+            pp_path = None
+            for cand in [pathlib.Path("/repo/" + KERNEL_PP_REL)] + [d / KERNEL_PP_REL for d in here.parents]:
+                if cand.is_file():
+                    pp_path = cand
+                    break
+            if pp_path is None:
+                raise FileNotFoundError(f"{KERNEL_PP_REL} not found (looked in /repo and next to this patch)")
+            pp_name = "g4_fused_gemm_pp"
+            pp_mod = sys.modules.get(pp_name)
+            if pp_mod is None:
+                spec = importlib.util.spec_from_file_location(pp_name, pp_path)
+                pp_mod = importlib.util.module_from_spec(spec)
+                sys.modules[pp_name] = pp_mod
+                spec.loader.exec_module(pp_mod)
         self.fns = {}
         k, i = 3840, 15360   # tracing shapes only: layouts are dynamic, so the kernel is not specialised on them
         dev = torch.device("cuda", torch.cuda.current_device())
@@ -334,6 +381,11 @@ class _Cute:
             kern = mod.Sm120FusedMlpKernel(cutlass.Float32, tile, round_inputs=rnd)
             with contextlib.redirect_stdout(io.StringIO()):
                 self.fns[label] = cute.compile(kern, self.ct(xs), self.ct(ws), self.ct(os_), max_active, stream)
+        if pp_mod is not None:
+            for label, kw in PP_TILES.items():
+                kern = pp_mod.Sm120FusedMlpPPKernel(cutlass.Float32, round_inputs=rnd, **kw)
+                with contextlib.redirect_stdout(io.StringIO()):
+                    self.fns[label] = cute.compile(kern, self.ct(xs), self.ct(ws), self.ct(os_), max_active, stream)
         self._w_ct = {}
 
     def stream(self):
@@ -371,7 +423,10 @@ def gate_up_act_impl(x, w):
         raise RuntimeError(f"{NAME}: gate_up weight was not interleaved at load (process_weights_after_loading hook)")
     out = torch.empty(m, i, device=x.device, dtype=x.dtype)
     if m >= min_m() and _CUTE is not None:
-        _CUTE.run(x2, w, out, tile_for(m))
+        label = tile_for(m)
+        if label in PP_TILES and (i % 8 or out.data_ptr() % 16):
+            label = "t128x256x64"
+        _CUTE.run(x2, w, out, label)
     elif _CUTE is not None and in_small_band(m):
         _CUTE.run(x2, w, out, SMALL_TILE)
     elif m:
@@ -412,7 +467,8 @@ def _check(w_il) -> dict:
         x = torch.randn(m, w_il.shape[1], device=w_il.device, dtype=w_il.dtype, generator=gen)
         ref = reference_act(x, w_il).float()
         scale = max(float(ref.abs().max()), 1e-6)
-        labels = list(TILES) if m >= min_m() else [SMALL_TILE] if in_small_band(m) else [None]
+        labels = ((list(TILES) + (list(PP_TILES) if pp_enabled() else [])) if m >= min_m()
+                  else [SMALL_TILE] if in_small_band(m) else [None])
         for label in labels:
             if label is None:
                 got = gelu_pairs(F.linear(x, w_il), torch.empty_like(ref, dtype=x.dtype))
@@ -440,8 +496,8 @@ def _after_load(layer) -> None:
         _CUTE = _Cute()
     if not _CHECKED:
         worst = _check(w)
-        logger.info("%s: fused gate_up+GELU*mul on (min M %d, tiles %s, small band %s); load check %s", NAME,
-                    min_m(), ",".join(TILES), small_band(), worst)
+        logger.info("%s: fused gate_up+GELU*mul on (min M %d, tiles %s, small band %s, pp %s); load check %s", NAME,
+                    min_m(), ",".join(TILES), small_band(), pp_enabled(), worst)
 
 
 def attach(mlp, prefix: str, quant_config, hidden_activation: str) -> bool:
