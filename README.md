@@ -1,49 +1,48 @@
 # better-gemma-inference
 
-**Stock vLLM 0.33.0, a tuned config and patches on one GPU, chasing Backboard's revised Gemma 4 12B engine.**
+**Gemma 4 12B on one RTX PRO 6000: vLLM 0.33.0 with a tuned config and patches, 1.52× the output throughput of vLLM's own MTP recipe.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0-30a2ff.svg)](https://github.com/vllm-project/vllm/releases/tag/v0.33.0)
 [![GPU: RTX PRO 6000 Blackwell](https://img.shields.io/badge/GPU-RTX%20PRO%206000%20Blackwell-76b900.svg)](#setup)
 
-[v2 results](#v2-results) · [v1 results](#v1-results) · [What we changed](#what-we-changed) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
+[v2 results](#v2-results) · [What changed since v1](#what-changed-since-v1) · [v1 results](#v1-results) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
 
-Backboard's [Gemma 4 12B benchmark](https://backboard.io/blog/gemma-4-12b-vllm-sglang-inference) (2026-11-09)
-showed its engine beating vLLM and SGLang everywhere. Our first round, [gemma4-inference](https://github.com/amw720386/gemma4-inference),
-tuned and patched stock vLLM until it matched or beat those numbers: +5.4% throughput (geometric mean) and lower p90
-TTFT at 7 of 8 workloads. Backboard then shipped a new engine version,
-[Gemma 4 Revisited](https://backboard.io/blog/gemma-4-revisited) (2026-11-18). This repository continues from v1 with
-full history and targets the new numbers.
+In November we tuned and patched stock vLLM to serve Gemma 4 12B on a single RTX PRO 6000 Blackwell, and published it as
+[gemma4-inference](https://github.com/amw720386/gemma4-inference) (v1). This repository is v2, the same project revisited with
+its full history: dynamic speculation trees, a long-context tree attention kernel, fused MLP kernels and an FP8 copy of the
+draft's KV cache take the same GPU to 1.25× v1's output throughput as a geometric mean over eight workloads, and up to 1.58×.
 
 ## v2 results
 
-Against Backboard's 2026-11-18 numbers ([`configs/targets/backboard-2026-11-18.json`](configs/targets/backboard-2026-11-18.json)).
-One config for all eight workloads, [`…-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu`](configs/engines/vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu.yaml),
-with no scheduling tricks that depend on the benchmark's closed loop ([D-134](docs/DECISIONS.md)).
+Same-GPU pairs against vLLM 0.33.0's MTP recipe (4 draft tokens). One config for all eight workloads,
+[`…-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu`](configs/engines/vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu.yaml), with no scheduling tricks that depend on the
+benchmark's closed loop ([D-134](docs/DECISIONS.md)).
 
-| Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | Ours²<br><sub>tok/s</sub> | Throughput<br><sub>vs Backboard</sub> | v1<br><sub>tok/s</sub> | Backboard<br><sub>p90 TTFT ms</sub> | Ours³<br><sub>p90 TTFT ms</sub> |
+Table: output tokens per second and p90 time to first token, seed 0, mean of two interleaved pairs per workload. Higher
+throughput and lower TTFT are better.
+
+| Workload<br><sub>input × conc.</sub> | vLLM MTP recipe<br><sub>tok/s</sub> | v2<br><sub>tok/s</sub> | v2<br><sub>speed-up</sub> | v1<br><sub>speed-up</sub> | vLLM MTP recipe<br><sub>p90 TTFT ms</sub> | v2<br><sub>p90 TTFT ms</sub> |
 |---|---:|---:|---:|---:|---:|---:|
-| 1K × 1  | 314.1  | 364  | **1.16×** | 231  | 70.6   | 77   |
-| 1K × 4  | 968.7  | 1054 | **1.09×** | 816  | 80.4   | 158  |
-| 1K × 16 | 2636.7 | 2681 | **1.02×** | 2214 | 169.3  | 221  |
-| 1K × 64 | 4246.7 | 4252 | **1.00×** | 3901 | 367.5  | **346** |
-| 8K × 1  | 264.4  | 276  | **1.04×** | 203  | 501.7  | **498** |
-| 8K × 4  | 616.0  | 669  | **1.09×** | 528  | 565.8  | 601  |
-| 8K × 16 | 1138.5 | 1147 | **1.01×** | 999  | 1040.0 | 1300 |
-| 8K × 64 | 1333.8 | 1399 | **1.05×** | 1256 | 2040.3 | 2539 |
+| 1K × 1  | 189.9 | **370.3**  | **1.95×** | 1.24× | 101  | **77**   |
+| 1K × 4  | 657.0 | **1066.7** | **1.62×** | 1.26× | 176  | **158**  |
+| 1K × 16 | 1879  | **2707**   | **1.44×** | 1.19× | 276  | **221**  |
+| 1K × 64 | 3679  | **4304**   | **1.17×** | 1.07× | 680  | **346**  |
+| 8K × 1  | 164.6 | **284.7**  | **1.73×** | 1.27× | 651  | **498**  |
+| 8K × 4  | 402.9 | **681.3**  | **1.69×** | 1.33× | 1187 | **601**  |
+| 8K × 16 | 809.0 | **1168**   | **1.44×** | 1.26× | 1676 | **1300** |
+| 8K × 64 | 1104  | **1430**   | **1.30×** | 1.16× | 4268 | **2539** |
 
-Faster than Backboard's new engine at all eight workloads (geometric mean 1.06×), and up to 1.58× v1.⁴
+1.52× the recipe's output throughput as a geometric mean, against 1.22× for v1, with lower p90 TTFT at every workload and a
+median TTFT 17–36% lower. Speed-ups are per-pair ratios on one GPU (v1's from its own pairs against the same recipe,
+[`results/pairs/`](results/pairs/)). The two pairs agree within 2% at every workload but 8K × 4, where they differ by 6%.
 
-² Same-GPU speed-up over the article's vLLM recipe × the article's published vLLM figure, seed 0, two interleaved pairs
-per workload ([D-162](docs/DECISIONS.md)); the article's 8K × 4 is a mean of three seeds. Differences of 1–2% are within
-run-to-run and seed variation, so 1K × 64 (+0.1%) and 8K × 16 (+0.8%) are on par rather than clearly ahead.
-³ Measured in the same runs, not normalized; mean of two runs. Ours is lower at 1K × 64 and 8K × 1, Backboard's at the other six; ours swings between runs at
-concurrency ≥ 4.
-⁴ The benchmark asks for a fixed output length (`--ignore-eos`), and most outputs start repeating themselves about a quarter of
-the way in. Repeated text is easier to draft, so any speculative engine, ours included, scores higher here than on answers that
-stop on their own ([D-159](docs/DECISIONS.md)). We do not draft from the output's own repeats.
+> [!NOTE]
+> The benchmark asks for a fixed output length (`--ignore-eos`), and most outputs start repeating themselves about a quarter
+> of the way in. Repeated text is easier to draft, so deep speculation scores higher here than on answers that stop on their
+> own ([D-159](docs/DECISIONS.md)). We do not draft from the output's own repeats.
 
-### What v2 added
+## What changed since v1
 
 | Change | Kind | Effect |
 |---|---|---|
@@ -69,28 +68,30 @@ closed-loop clients (D-126–D-134), a DFlash drafter (D-131), a distilled draft
 
 ## v1 results
 
-Against Backboard's 2026-11-09 numbers. One frozen config, [`vllm-0.33.0-best-e8-pfa2-sync-hybtok`](configs/engines/vllm-0.33.0-best-e8-pfa2-sync-hybtok.yaml),
-for all eight workloads.
+One frozen config, [`vllm-0.33.0-best-e8-pfa2-sync-hybtok`](configs/engines/vllm-0.33.0-best-e8-pfa2-sync-hybtok.yaml), for
+all eight workloads, in same-GPU pairs against the same recipe.
 
-| Workload<br><sub>input × conc.</sub> | Backboard<br><sub>tok/s</sub> | Ours¹<br><sub>tok/s</sub> | Throughput<br><sub>speed-up</sub> | Backboard<br><sub>p90 TTFT ms</sub> | Ours<br><sub>p90 TTFT ms</sub> | TTFT<br><sub>speed-up</sub> |
-|---|---:|---:|---:|---:|---:|---:|
-| 1K × 1  | 204  | 231  | **1.14×** | 85   | 81   | **1.05×** |
-| 1K × 4  | 779  | 816  | **1.05×** | 176  | 152  | **1.16×** |
-| 1K × 16 | 2082 | 2214 | **1.06×** | 245  | 218  | **1.12×** |
-| 1K × 64 | 3822 | 3901 | **1.02×** | 547  | 510  | **1.07×** |
-| 8K × 1  | 179  | 203  | **1.14×** | 549  | 552  | 0.99×     |
-| 8K × 4  | 530  | 528  | 1.00×     | 724  | 656  | **1.10×** |
-| 8K × 16 | 962  | 999  | **1.04×** | 1537 | 1327 | **1.16×** |
-| 8K × 64 | 1254 | 1256 | 1.00×     | 3102 | 3005 | **1.03×** |
+Table: output tokens per second and p90 time to first token, seed 0, mean of one to four pairs per workload. Higher
+throughput and lower TTFT are better.
 
-Gemma 4 12B-it BF16 + MTP draft, 1024 output tokens, InferenceX client, as in the article. p99 TPOT and p99
-end-to-end latency per workload: [`results/summary/SUMMARY.md`](results/summary/SUMMARY.md).
+| Workload<br><sub>input × conc.</sub> | vLLM MTP recipe<br><sub>tok/s</sub> | v1<br><sub>tok/s</sub> | v1<br><sub>speed-up</sub> | vLLM MTP recipe<br><sub>p90 TTFT ms</sub> | v1<br><sub>p90 TTFT ms</sub> |
+|---|---:|---:|---:|---:|---:|
+| 1K × 1  | 189.8 | **234.9** | **1.24×** | 104  | **81**   |
+| 1K × 4  | 651.4 | **819.2** | **1.26×** | 190  | **152**  |
+| 1K × 16 | 1890  | **2248**  | **1.19×** | 261  | **218**  |
+| 1K × 64 | 3672  | **3942**  | **1.07×** | 686  | **510**  |
+| 8K × 1  | 162.3 | **206.8** | **1.27×** | 658  | **552**  |
+| 8K × 4  | 400.9 | **534.7** | **1.33×** | 1031 | **656**  |
+| 8K × 16 | 800.4 | **1007**  | **1.26×** | 1637 | **1327** |
+| 8K × 64 | 1086  | **1264**  | **1.16×** | 5799 | **3005** |
 
-¹ Same-GPU speed-up over the article's vLLM recipe × the article's published vLLM figure; see [Notes](#notes).
+Gemma 4 12B-it BF16 + MTP draft, 1024 output tokens, InferenceX client. p99 TPOT and p99 end-to-end latency per workload:
+[`results/summary/SUMMARY.md`](results/summary/SUMMARY.md).
 
-## What we changed
+## What v1 changed
 
-v1 changes, all still in the v2 config. Configuration alone reaches 97.7% of Backboard ([config only, no patches](configs/engines/vllm-0.33.0-best-e6b.yaml)).
+All still in the v2 config. Flags alone go part of the way ([config only, no patches](configs/engines/vllm-0.33.0-best-e6b.yaml)).
+
 The patches live in [`src/g4bench/patches/`](src/g4bench/patches/), are applied at image build and each sits behind
 its own switch.
 
@@ -114,6 +115,8 @@ hardware limit on this GPU (decode at the weight-read floor, prefill at 400–43
 - **Engine:** vLLM v0.33.0 (digest-pinned image) plus the patches above; SGLang v0.5.23 for the baseline.
 - **Model:** [`google/gemma-4-12B-it`](https://huggingface.co/google/gemma-4-12B-it) in BF16 with the
   [`gemma-4-12B-it-assistant`](https://huggingface.co/google/gemma-4-12B-it-assistant) MTP draft, revisions pinned.
+- **Workloads:** the eight from Backboard's [Gemma 4 12B benchmark](https://backboard.io/blog/gemma-4-12b-vllm-sglang-inference)
+  (2026-11-09), with its vLLM and SGLang recipes as baselines.
 - **Client:** [InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `bench_serving` ([vendored](third_party/inferencex/)
   @ `0b991451`): random prompts of 1K or 8K tokens, 1024 output tokens, concurrency 1 / 4 / 16 / 64, 10 requests per
   unit of concurrency.
@@ -124,7 +127,7 @@ hardware limit on this GPU (decode at the weight-read floor, prefill at 400–43
 scripts/setup.sh                    # venv, pinned-revision and engine-flag checks
 g4bench modal prefetch --execute    # pinned weights into a Modal Volume
 
-# The headline table: article recipe (A) vs final config (B), interleaved on one GPU, one job per workload
+# The headline table: vLLM MTP recipe (A) vs final config (B), interleaved on one GPU, one job per workload
 # (workloads are named <input>x<concurrency>; drop --execute to print the plan)
 for w in 1024x1 1024x4 1024x16 1024x64 8192x1 8192x4 8192x16 8192x64; do
   g4bench modal pair --a vllm-0.33.0-mtp4 --b vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu \
@@ -139,21 +142,20 @@ Modal credentials go in an untracked `.env` (`MODAL_TOKEN_ID`, `MODAL_TOKEN_SECR
 
 ## How we measured
 
-- **Same-GPU A/B pairs.** Cloud GPUs of one SKU vary 5–15%, so every number is a pair: the article's vLLM recipe
-  and our config on one GPU, interleaved ABBA / BAAB. Pairs at one workload agree within 0.1–1% (3% at 8K × 4). All pair
-  results: [`results/pairs/`](results/pairs/).
-- **Baselines reproduced first.** The article's vLLM recipe lands within +0.9% to +3.1% of its published throughput
-  at all 8 workloads; its SGLang recipe runs 7–17% faster than published (below).
+- **Same-GPU A/B pairs.** Cloud GPUs of one SKU vary 5–15%, so every number is a pair: the vLLM MTP recipe and our config on
+  one GPU, interleaved ABBA / BAAB. All pair results: [`results/pairs/`](results/pairs/).
+- **Baselines reproduced first.** The vLLM recipe lands within +0.9% to +3.1% of the benchmark's published vLLM throughput at
+  all 8 workloads, and its SGLang recipe runs 7–17% faster than published (below).
 - **Adoption rules written before each run**, and configs tuned on seed 0 then confirmed on held-out seeds 1 and 2.
-- **Held-out batch sizes.** At concurrencies never used for tuning (8, 32, 48) the final config runs 1.07–1.28×
-  the article recipe, on the curve through the tuned points ([D-072](docs/DECISIONS.md)).
-- **Outputs checked.** Every config is compared with a greedy, no-speculation BF16 reference on 8 prompts up to
-  7.9K tokens; the only divergences, the article's recipe included, are near-ties between the top two tokens.
+- **Held-out batch sizes.** At concurrencies never used for tuning (8, 32, 48) the v1 config runs 1.07–1.28× the recipe, on
+  the curve through the tuned points ([D-072](docs/DECISIONS.md)).
+- **Outputs checked.** Every config is compared with a greedy, no-speculation BF16 reference on 8 prompts up to 7.9K tokens,
+  and the only divergences, the recipe's included, are near-ties between the top two tokens.
 
 <details>
 <summary>Baseline reproduction (output tok/s, seed 0)</summary>
 
-| Workload | vLLM ours | vLLM article | Δ | SGLang ours | SGLang article | Δ |
+| Workload | vLLM ours | vLLM published | Δ | SGLang ours | SGLang published | Δ |
 |---|---:|---:|---:|---:|---:|---:|
 | 1K × 1 | 190.4 | 186.8 | +1.9% | 136.9 | 122.6 | +11.7% |
 | 1K × 4 | 655.0 | 649.0 | +0.9% | 499.1 | 456.8 | +9.3% |
@@ -164,23 +166,19 @@ Modal credentials go in an untracked `.env` (`MODAL_TOKEN_ID`, `MODAL_TOKEN_SECR
 | 8K × 16 | 801.9 | 794.5 | +0.9% | 587.5 | 533.7 | +10.1% |
 | 8K × 64 | 1095 | 1079 | +1.5% | 728.6 | 673.6 | +8.2% |
 
-Recipes as in the article: vLLM MTP with 4 draft tokens; SGLang NEXTN with 5 steps / 6 tokens.
+Recipes as published: vLLM MTP with 4 draft tokens; SGLang NEXTN with 5 steps / 6 tokens.
 </details>
 
 ### Notes
 
-- Backboard's engine is not public, so throughput is normalized through the article's vLLM figure (¹); TTFT is
-  measured directly.
-- p99 TPOT trails Backboard at 8K × 4 (11.3 vs 10.3 ms), 8K × 16 and 8K × 64 (+4%); the config favours TTFT there.
-- p90 TTFT at concurrency ≥ 4 is dominated by the first burst of simultaneous requests; median TTFT is 16–26% below
-  the article recipe's at every workload.
+- p90 TTFT at concurrency ≥ 4 is dominated by the first burst of simultaneous requests, so it swings between runs.
 - Prompts are random tokens with range ratio 0.8 and ignore-EOS, following InferenceX.
 
 ## Repository layout
 
 ```
-configs/engines/        engine configs: the article's recipes and every experiment
-configs/targets/        the article's published numbers, transcribed and test-checked
+configs/engines/        engine configs: the baseline recipes and every experiment
+configs/targets/        published reference numbers, transcribed and test-checked
 src/g4bench/            harness: runner, client, stats, analysis, Modal launcher, vLLM patches (patches/)
 kernels/                GPU micro-benchmarks and the prefill-attention kernels
 results/pairs/          same-GPU paired comparisons
@@ -193,14 +191,13 @@ docs/                   decision log, experiment plan, claims register, sources
 
 Built on [vLLM](https://github.com/vllm-project/vllm), [SGLang](https://github.com/sgl-project/sglang),
 [InferenceX](https://github.com/SemiAnalysisAI/InferenceX), [Triton](https://github.com/triton-lang/triton) and
-Gluon, [fastokens](https://pypi.org/project/fastokens/) and [Modal](https://modal.com). Thanks to Backboard for
-publishing detailed numbers to compare against.
+Gluon, [fastokens](https://pypi.org/project/fastokens/) and [Modal](https://modal.com).
 
 ## Citation
 
 ```bibtex
 @misc{better-gemma-inference,
-  title  = {better-gemma-inference: Open-source vLLM against Backboard's Gemma 4 12B serving numbers},
+  title  = {better-gemma-inference: Gemma 4 12B serving on vLLM, revisited},
   author = {Wajibu, Ahamed Mohamed},
   year   = {2026},
   url    = {https://github.com/amw720386/better-gemma-inference}
