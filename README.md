@@ -200,7 +200,7 @@ Gluon, [fastokens](https://pypi.org/project/fastokens/) and [Modal](https://moda
   title  = {better-gemma-inference: Gemma 4 12B serving on vLLM, revisited},
   author = {Wajibu, Ahamed Mohamed},
   year   = {2026},
-  url    = {https://github.com/amw720386/better-gemma-inference}
+  url    = {https://github.com/magni-hq/better-gemma-inference}
 }
 ```
 
