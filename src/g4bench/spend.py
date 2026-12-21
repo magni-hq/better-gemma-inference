@@ -208,10 +208,18 @@ def check_launch(worst_usd: float, caps: Caps, entries: list[dict[str, Any]],
 def modal_billing(since: str = "2026-11-01") -> list[dict[str, Any]]:
     """Rows of ``modal billing report`` for this project's apps (daily, per app). Needs Modal credentials.
 
-    ``--start`` alone omits the current (partial) UTC day, so ``--for today`` is queried too; rows are de-duplicated
-    by (app, day)."""
+    Full days come from 30-day ``--start``/``--end`` windows (Modal caps a daily report at 31 days), the current
+    (partial) UTC day from ``--for today``; rows are de-duplicated by (app, day)."""
     rows: dict[tuple, dict[str, Any]] = {}
-    for args in (["--start", since], ["--for", "today"]):
+    # Modal refuses daily reports spanning more than 31 days (seen 2026-12-20), so query [since, today) in 30-day windows.
+    import datetime as _dt
+    start, today = _dt.date.fromisoformat(since), _dt.datetime.now(_dt.timezone.utc).date()
+    windows = []
+    while start < today:
+        end = min(start + _dt.timedelta(days=30), today)
+        windows.append(["--start", start.isoformat(), "--end", end.isoformat()])
+        start = end
+    for args in (*windows, ["--for", "today"]):
         p = subprocess.run([sys.executable, "-m", "modal", "billing", "report", *args, "--json"], capture_output=True,
                            text=True, timeout=120, env={**os.environ, "PYTHONIOENCODING": "utf-8"})
         if p.returncode != 0:
