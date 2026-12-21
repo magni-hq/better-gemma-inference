@@ -1,17 +1,40 @@
 # better-gemma-inference
 
-**Gemma 4 12B on one RTX PRO 6000: vLLM 0.33.0 with a tuned config and patches, 1.52× the output throughput of vLLM's own MTP recipe.**
+**Gemma 4 12B on one RTX PRO 6000: up to 6.8× the output throughput of vLLM, and 3.8× as a geometric mean over eight workloads.**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0-30a2ff.svg)](https://github.com/vllm-project/vllm/releases/tag/v0.33.0)
 [![GPU: RTX PRO 6000 Blackwell](https://img.shields.io/badge/GPU-RTX%20PRO%206000%20Blackwell-76b900.svg)](#setup)
 
-[v2 results](#v2-results) · [What changed since v1](#what-changed-since-v1) · [v1 results](#v1-results) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
+[Against vLLM](#against-vllm) · [Against vLLM's MTP recipe](#v2-results) · [What changed since v1](#what-changed-since-v1) · [v1 results](#v1-results) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
 
 In November we tuned and patched stock vLLM to serve Gemma 4 12B on a single RTX PRO 6000 Blackwell, and published it as
 [gemma4-inference](https://github.com/amw720386/gemma4-inference) (v1). This repository is v2, the same project revisited with
 its full history: dynamic speculation trees, a long-context tree attention kernel, fused MLP kernels and an FP8 copy of the
 draft's KV cache take the same GPU to 1.25× v1's output throughput as a geometric mean over eight workloads, and up to 1.58×.
+Against vLLM 0.33.0 as it ships, with no speculative decoding, it serves up to 6.8× the output throughput, at one request
+with a 1K-token prompt, and 3.76× as a geometric mean over the eight workloads.
+
+## Against vLLM
+
+Same-GPU pairs against vLLM 0.33.0 with no speculative decoding ([`vllm-0.33.0-nospec`](configs/engines/vllm-0.33.0-nospec.yaml)),
+the same config as below, seed 0, two pairs per workload, one in each order ([D-165](docs/DECISIONS.md)).
+
+Table: output tokens per second and p90 time to first token, mean of the two pairs. Higher throughput and lower TTFT are better.
+
+| Workload<br><sub>input × conc.</sub> | vLLM<br><sub>tok/s</sub> | v2<br><sub>tok/s</sub> | v2<br><sub>speed-up</sub> | vLLM<br><sub>p90 TTFT ms</sub> | v2<br><sub>p90 TTFT ms</sub> |
+|---|---:|---:|---:|---:|---:|
+| 1K × 1  | 54.3 | **367.4** | **6.77×** | 88 | 76 |
+| 1K × 4  | 202.3 | **1094** | **5.41×** | 113 | 149 |
+| 1K × 16 | 669.7 | **2719** | **4.06×** | 177 | 206 |
+| 1K × 64 | 1609 | **4326** | **2.69×** | 341 | 417 |
+| 8K × 1  | 52.1 | **292.8** | **5.62×** | 642 | 494 |
+| 8K × 4  | 176.9 | **685.0** | **3.87×** | 719 | 818 |
+| 8K × 16 | 454.4 | **1165** | **2.56×** | 1417 | 1250 |
+| 8K × 64 | 792.6 | **1417** | **1.79×** | 2651 | 2852 |
+
+3.76× as a geometric mean. The two pairs agree within 1% at every workload but 1K × 4 (1.4%) and 8K × 4 (6%).
+v2's p90 TTFT is lower than vLLM's at 1K × 1, 8K × 1 and 8K × 16, and 8–32% higher at the other five. On one 1K-token prompt, v2 finished its 906 tokens in 2.24 s and vLLM took 16.72 s.
 
 ## v2 results
 
