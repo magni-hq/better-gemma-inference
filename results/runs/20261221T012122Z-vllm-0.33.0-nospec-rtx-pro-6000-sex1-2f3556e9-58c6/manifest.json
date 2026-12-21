@@ -1,0 +1,224 @@
+{
+  "datasets": {},
+  "run_id": "20261221T012122Z-vllm-0.33.0-nospec-rtx-pro-6000-sex1-2f3556e9-58c6",
+  "config_hash": "2f3556e9c070",
+  "engine_config": {
+    "name": "vllm-0.33.0-nospec",
+    "role": "variant",
+    "admissibility": "a",
+    "experiment": "E5a",
+    "engine": "vllm",
+    "version": "0.33.0",
+    "client_backend": "vllm",
+    "endpoint": "/v1/completions",
+    "port": 8000,
+    "health_path": "/health",
+    "args": [
+      [
+        "{target_repo}"
+      ],
+      [
+        "--revision",
+        "{target_rev}"
+      ],
+      [
+        "--tensor-parallel-size",
+        "1"
+      ],
+      [
+        "--dtype",
+        "bfloat16"
+      ],
+      [
+        "--gpu-memory-utilization",
+        "0.90"
+      ],
+      [
+        "--no-enable-prefix-caching"
+      ],
+      [
+        "--async-scheduling"
+      ],
+      [
+        "--host",
+        "0.0.0.0"
+      ],
+      [
+        "--port",
+        "{port}"
+      ]
+    ],
+    "env": {}
+  },
+  "matrix": {
+    "name": "backboard-repro-shared",
+    "isl": [
+      1024,
+      8192
+    ],
+    "osl": [
+      1024
+    ],
+    "conc": [
+      1,
+      4,
+      16,
+      64
+    ],
+    "seeds": [
+      0
+    ],
+    "trials_per_seed": 1,
+    "random_range_ratio": 0.8,
+    "use_chat_template": true,
+    "num_prompts_per_conc": 10,
+    "num_warmups_per_conc": 2,
+    "max_model_len": 10240,
+    "fresh_server_per_point": false
+  },
+  "pins": {
+    "model": {
+      "target": {
+        "repo": "google/gemma-4-12B-it",
+        "revision": "43c9d014b231474fa7212dbb48a762566c2b255d",
+        "architecture": "Gemma4UnifiedForConditionalGeneration",
+        "license": "apache-2.0",
+        "gated": false,
+        "weights_bytes": 23919549408
+      },
+      "draft": {
+        "repo": "google/gemma-4-12B-it-assistant",
+        "revision": "3b0b0a4a3b31b5556516329227fb55f275c23c9f",
+        "architecture": "Gemma4UnifiedAssistantForCausalLM",
+        "license": "apache-2.0",
+        "gated": false
+      }
+    },
+    "engines": {
+      "vllm": {
+        "version": "0.33.0",
+        "image": "vllm/vllm-openai:v0.33.0",
+        "image_index_digest": "sha256:d825baf9ce4b1b6bfc5ecc7b79880c7e6748c65a72d697ce3d47607aafa84c6e",
+        "image_amd64_digest": "sha256:91ee972ab751fb7180bc71c175865e36b091686600dca783d52b2511399810b3",
+        "image_python": "3.12",
+        "image_cuda": "13.0.2"
+      },
+      "sglang": {
+        "version": "0.5.23",
+        "image": "lmsysorg/sglang:v0.5.23",
+        "image_index_digest": "sha256:f832b5c39559c9caa900b22ad37c76fcce66470676855c42052102c537812f1f",
+        "image_amd64_digest": "sha256:f7876bef696ccf9cf75a2bf7ccb82970f5fac577f082fb8ca95c9a59d2160eb5",
+        "image_python": "3.12",
+        "image_cuda": "13.0.3"
+      }
+    },
+    "client": {
+      "name": "InferenceX bench_serving (vendored)",
+      "repo": "https://github.com/SemiAnalysisAI/InferenceX",
+      "commit": "0b991451d71d7dca4b478fad09a28f14c43fe804",
+      "path": "inferencex-e2e/infx/bench_serving",
+      "vendored_at": "third_party/inferencex/infx/bench_serving",
+      "checksums": "third_party/inferencex/SHA256SUMS"
+    }
+  },
+  "server_argv": [
+    "vllm",
+    "serve",
+    "google/gemma-4-12B-it",
+    "--revision",
+    "43c9d014b231474fa7212dbb48a762566c2b255d",
+    "--tensor-parallel-size",
+    "1",
+    "--dtype",
+    "bfloat16",
+    "--gpu-memory-utilization",
+    "0.90",
+    "--no-enable-prefix-caching",
+    "--async-scheduling",
+    "--host",
+    "0.0.0.0",
+    "--port",
+    "8000"
+  ],
+  "points": [
+    {
+      "isl": 1024,
+      "osl": 1024,
+      "conc": 16,
+      "seed": 0,
+      "trial": 0,
+      "num_prompts": 160,
+      "num_warmups": 32,
+      "random_range_ratio": 0.8,
+      "use_chat_template": true,
+      "dataset": "random",
+      "ignore_eos": true,
+      "key": "1024x16",
+      "point_id": "isl1024-osl1024-c16-s0-t0"
+    },
+    {
+      "isl": 1024,
+      "osl": 1024,
+      "conc": 16,
+      "seed": 0,
+      "trial": 1,
+      "num_prompts": 160,
+      "num_warmups": 32,
+      "random_range_ratio": 0.8,
+      "use_chat_template": true,
+      "dataset": "random",
+      "ignore_eos": true,
+      "key": "1024x16",
+      "point_id": "isl1024-osl1024-c16-s0-t1"
+    }
+  ],
+  "cost_estimate": {
+    "usd": 1.3905868758731863,
+    "gpu_seconds": 1276.9392799570123,
+    "summary": "2 points, ~0.35 GPU-h, ~$1.39 (pessimistic; slowdown x1.5, start 360s/server)"
+  },
+  "options": {
+    "engine": "vllm-0.33.0-nospec",
+    "matrix": "backboard-repro-shared",
+    "seeds": null,
+    "trials": 2,
+    "only_keys": [
+      "1024x16"
+    ],
+    "results_root": "/results/runs",
+    "max_wall_s": 4369.0,
+    "server_timeout_s": 1800,
+    "client_timeout_s": 3600,
+    "tokenizer": null,
+    "model_name": null,
+    "extra_server_args": null,
+    "dry_run": false,
+    "correctness": true,
+    "greedy": true,
+    "greedy_reference": null,
+    "batched_gate": null,
+    "correctness_only": false,
+    "notes": "lead vs vLLM without speculation at 1024x16 (D-165) [paired 20261221T012121Z-pair-vllm-0.33-vs-vllm-0.33-6138 slot A]",
+    "profile": null
+  },
+  "profile": null,
+  "runtime_image": "vllm-patched-exp",
+  "foreign_image": "vllm-patched-exp",
+  "cublas_request": {
+    "requested": null,
+    "mode": "image-default"
+  },
+  "argv": [
+    "/pkg/modal/_container_entrypoint.py"
+  ],
+  "paired": {
+    "pair_id": "20261221T012121Z-pair-vllm-0.33-vs-vllm-0.33-6138",
+    "slot": "A",
+    "engines": {
+      "A": "vllm-0.33.0-nospec",
+      "B": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu"
+    },
+    "order": "ABBA",
+    "repeats": 2
+  }
+}
