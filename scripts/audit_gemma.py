@@ -12,6 +12,8 @@ vendor = target("12-18", "backboard")
 rows = {k: [] for k in base}
 for path in Path("results/pairs").glob("*/paired.json"):
     job = json.loads(path.read_text())
+    if job.get("matrix") != "backboard-repro-shared":
+        continue
     if job.get("engines") != {"A": "vllm-0.33.0-mtp4", "B": "vllm-0.33.0-v2-lead-tree5-c4n25-b8704-pc2l16-tva-fmlp-sm-dkv8a-lmhq-ta6av7-llt-sk32-dfa-gu"}:
         continue
     for p in job["pairs"]:
