@@ -1,0 +1,74 @@
+# v2 with four draft tokens above 32 requests and no adaptive verification.
+name: vllm-0.33.0-natural-k4
+image_patches: [mtp_draft_prefill_last, splitk_per_group, mtp_draft_head_q, prefill_attn_g4, hybrid_tokenizer, max3d_qlen, mtp_draft_fp8, tree_spec, tree_attn, tree_draft, tree_draft_graphs, tree_target_graphs, prefill_cap, fused_mlp, draft_kv_fp8, verify_head, adaptive_verify, tree_adapt, last_layer_tail, last_layer_tail_arm]
+role: variant            # baseline = article's published recipe; variant = our experiment
+admissibility: b       # DECISIONS D-011: a like-for-like, b output-preserving but InferenceX-inadmissible, c not comparable
+experiment: natural-k4
+engine: vllm
+version: "0.33.0"
+client_backend: vllm          # InferenceX benchmark_serving --backend
+endpoint: /v1/completions
+port: 8000
+health_path: /health
+args:
+  - ["{target_repo}"]            # positional model_tag, as in the vLLM recipe
+  - [--revision, "{target_rev}"]
+  - [--tensor-parallel-size, "1"]
+  - [--dtype, bfloat16]
+  - [--gpu-memory-utilization, "0.83"]   # draft_kv_fp8: two 3.3 GiB shadows come out of the KV pool
+  - [--no-enable-prefix-caching]
+  - [--no-async-scheduling]   # E9 diagnostic
+  - [--speculative-config, '{"method":"mtp","model":"{draft_repo}","revision":"{draft_rev}","num_speculative_tokens":64,"num_speculative_tokens_per_batch_size":[[1,1,63],[2,2,45],[3,4,25],[5,15,8],[16,16,10],[17,32,8],[33,4096,4]],"use_local_argmax_reduction":true}']
+  - [--max-num-batched-tokens, "8704"]   # D-127: 8192 + decode charge, one long prompt per step
+  # No --cudagraph-capture-sizes: vLLM default list (see header).
+  # Deliberately NO --max-model-len / --limit-mm-per-prompt: article says "default settings".
+  # Those live in the vllm-0.33.0-mtp4-textonly variant (DECISIONS D-007).
+  - [--host, 0.0.0.0]
+  - [--port, "{port}"]
+env:
+  G4_TREE_DEPTHS: "61:20,62:8,64:28,44:8,46:20,24:8,26:16,27:18"   # tree_spec: depth of single budgets
+  G4_TREE_ADAPT: "63>64@13,63>61@8,63<62@4,45>46@8,45<44@4,25>27@8:4096,25>26@9.5,25<24@5"   # tree_adapt: budget from recent acceptance
+  G4_TREE_ADAPT_ALPHA: "0.4"
+  G4_TREE_ADAPT_TAIL: "8"     # tree_adapt: shallow drafts when at most 8 tokens are left
+  G4_TREE_ADAPT_LOG: "200"     # tree_adapt: log accepted counts and picks
+  G4_VERIFY_HEAD_LUT: "1"       # verify_head: target softcap as one exact BF16 table pass
+  G4_VERIFY_HEAD_Q: "int8"      # verify_head: certified INT8 scan + exact rescore (argmax-only batches)
+  G4_VERIFY_HEAD_Q_MAX_M: "104" # verify_head: up to this many logits rows; above: table only
+  G4_DRAFT_KV_FP8: "all"        # draft_kv_fp8: FP8 shadows of both shared target layers (last sliding, last full)
+  G4_DRAFT_ATTN_FP8: "1"        # draft_kv_fp8: shadow-path draft calls on the split-K FP8 kernel (draft_attn_fp8_rt)
+  G4_LAST_LAYER_TAIL: "1"      # last_layer_tail: last layer on the rows something reads (D-159)
+  G4_FUSED_MLP: "1"            # fused_mlp: fused gate_up + GELU_tanh*mul at M >= 768 (D-136)
+  G4_FUSED_MLP_SMALL: "72-192"   # fused_mlp: fused kernel (64x128x64 tile) also at 72-192 rows
+  G4_FUSED_MLP_PP: "1"          # fused_mlp: epilogue-tuned kernel (fused_gemm_pp.py) at >= 3072 rows
+  G4_PREFILL_CAP: "2"            # prefill_cap: at most 2 new requests per step (D-128)
+  G4_PREFILL_CAP_MAX_LOAD: "16"   # prefill_cap: only while running + waiting <= 16 (D-128)
+  G4_TREE_BUDGETS: "24,25,26,27,44,45,46,61,62,63,64"   # tree_spec: dynamic tree budgets: 64 (1 request) / 45 (2) / 25 (3-4)
+  G4_TREE_DYN: "1"              # Phase 3b dynamic (EAGLE-2-style) tree
+  G4_TREE_BEAM: "4"             # frontier nodes expanded per draft pass (draft rows per request)
+  G4_TREE_TOPK: "4"             # candidates per expanded node
+  G4_TREE_DEPTH: "12"           # chain depth = draft passes per tree step
+  G4_TVA_CHAIN: "global,sliding"  # chain verify attention on the tva kernel (>= 4 requests)
+  G4_TREE_TVA: "1"              # tree verify attention on the tva kernel (global + sliding)
+  G4_TREE_MAX_CTX: "1048576"    # no context gating: trees at every context length
+  G4_MAX_3D_QLEN: "16"          # max3d_qlen: split-K for verify q_len up to 16 (D-079)
+  G4_PREFILL_ATTN_MIN_Q: "16"   # prefill_attn_g4: only q_len > 16 goes to the prefill kernel (D-079)
+  G4_HYBRID_TOKENIZER: "1"     # hybrid_tokenizer gate: prompt encode -> fastokens, decode -> HF tokenizers; unset = upstream
+  G4_DRAFT_PREFILL_LAST: "1"    # mtp_draft_prefill_last gate (D-061): on; unset = upstream draft prefill
+  G4_CUBLAS: "13.10"            # side-installed cuBLAS 13.10 via LD_PRELOAD (D-061; in-image upgrade before)
+  G4_SPLITK_T_FULL: "192"      # full/global group: 3D iff num_seqs * q_len <= 112 (BLOCK_Q 1)
+  G4_SPLITK_T_SLIDING: "32"    # split-K for sliding calls up to 32 q-blocks: the draft's q_len-1 passes at 9-32 requests (padded sizes up to 32; 64: 1K x 64 loses 1.3 %)
+  G4_DRAFT_HEAD_Q: int4         # quantized draft-head scan format (fp8 | int4)
+  G4_DRAFT_HEAD_K: "32"         # candidates rescored exactly in BF16
+  G4_DRAFT_FP8: "w8a16"         # mtp_draft_fp8 weight-only backend: FP8 weights, BF16 activations, Triton W8A16 kernel
+  G4_DRAFT_W8A16_MAX_M: "32"     # D-089: cuBLAS BF16 (kept copy) above 32 draft rows, where W8A16 loses
+  VLLM_DISABLE_COMPILE_CACHE: "1"  # mtp_draft_fp8 changes draft weight shapes; the shared AOT compile cache key does not see it (D-087)
+  G4_PREFILL_ATTN: "1"          # q_len > 8 requests -> packed-head prefill kernel (prefill_attn_g4)
+  G4_PREFILL_ATTN_GLOBAL: "v4:cs_m64_n64_c64_w4x2_s3"  # D-099: v4 bench 260 TFLOPS vs v2 176 at 8K (1.48x)
+  G4_PREFILL_ATTN_SLIDING: "v4:cs_m64_n32_c64_w4x1_s4"  # D-099: v4 bench 235 TFLOPS vs v2 169 at 8K (1.39x)
+unknowns:
+  - "Article does not state max-model-len, max-num-seqs, max-num-batched-tokens, attention backend, or whether --limit-mm-per-prompt was set."
+  - "Article does not state whether speculative 'revision' was pinned (pinning has no perf effect)."
+  - "If the engine-default max-model-len fails to fit, the fallback is the textonly variant; log it in DECISIONS."
+  - "Draft (MTP) launches are q_len 1 and use the same per-group thresholds; 3D vs 2D at q_len 1 above 16 requests is unmeasured."
+  - "v2 paged gather (per-row block-table load in the cp.async path) is new vs the contiguous bench kernel; speed on the paged cache unmeasured."
+  - "mtp_draft_fp8 w8a16: Triton W8A16 kernel speed at M <= 64 on sm_120 (kernels/w8a16_gemv_bench.py), its behaviour under torch.compile + CUDA graphs, and the acceptance-length cost are unmeasured."

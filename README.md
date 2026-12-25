@@ -1,40 +1,31 @@
 # better-gemma-inference
 
-**Gemma 4 12B on one RTX PRO 6000: up to 6.8× the output throughput of vLLM, and 3.8× as a geometric mean over eight workloads.**
+**Gemma 4 12B on one RTX PRO 6000 beat vLLM’s MTP recipe on output throughput and p90 time to first token in 8 of 8 forced-length tests. Throughput averaged 1.52× (geometric mean).**
 
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![vLLM 0.33.0](https://img.shields.io/badge/vLLM-0.33.0-30a2ff.svg)](https://github.com/vllm-project/vllm/releases/tag/v0.33.0)
 [![GPU: RTX PRO 6000 Blackwell](https://img.shields.io/badge/GPU-RTX%20PRO%206000%20Blackwell-76b900.svg)](#setup)
 
-[Against vLLM](#against-vllm) · [Against vLLM's MTP recipe](#v2-results) · [What changed since v1](#what-changed-since-v1) · [v1 results](#v1-results) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
+[MTP results](#v2-results) · [Backboard](#how-close-is-backboard) · [No speculation](#against-vllm-without-speculation) · [What changed since v1](#what-changed-since-v1) · [v1 results](#v1-results) · [Reproduce](#reproduce) · [How we measured](#how-we-measured) · [Decision log](docs/DECISIONS.md)
 
-In November we tuned and patched stock vLLM to serve Gemma 4 12B on a single RTX PRO 6000 Blackwell, and published it as
-[gemma4-inference](https://github.com/amw720386/gemma4-inference) (v1). This repository is v2, the same project revisited with
-its full history: dynamic speculation trees, a long-context tree attention kernel, fused MLP kernels and an FP8 copy of the
-draft's KV cache take the same GPU to 1.25× v1's output throughput as a geometric mean over eight workloads, and up to 1.58×.
-Against vLLM 0.33.0 as it ships, with no speculative decoding, it serves up to 6.8× the output throughput, at one request
-with a 1K-token prompt, and 3.76× as a geometric mean over the eight workloads.
+We patched vLLM 0.33.0 and ran one configuration on one RTX PRO 6000 Blackwell Server Edition.
+Against vLLM's four-token MTP recipe, output throughput rose **17–95%** across 1K and 8K prompts
+at 1, 4, 16 and 64 concurrent requests. At 64 concurrent 1K prompts, throughput rose from
+3,679 to 4,304 output tokens/s while p90 time to first token fell from 680 to 346 ms.
 
-## Against vLLM
+**Correction to our first post.** We overstated the evidence by calling this the fastest engine.
+6.8× was one workload against vLLM with speculation disabled. Both sides below use speculation.
+The benchmark forces 819–1,024 output tokens and repetition favors our deeper drafts. These results
+do not establish natural conversation speed or a win against every tuned configuration.
 
-Same-GPU pairs against vLLM 0.33.0 with no speculative decoding ([`vllm-0.33.0-nospec`](configs/engines/vllm-0.33.0-nospec.yaml)),
-the same config as below, seed 0, two pairs per workload, one in each order ([D-165](docs/DECISIONS.md)).
+## Natural stopping on math questions
 
-Table: output tokens per second and p90 time to first token, mean of the two pairs. Higher throughput and lower TTFT are better.
-
-| Workload<br><sub>input × conc.</sub> | vLLM<br><sub>tok/s</sub> | v2<br><sub>tok/s</sub> | v2<br><sub>speed-up</sub> | vLLM<br><sub>p90 TTFT ms</sub> | v2<br><sub>p90 TTFT ms</sub> |
-|---|---:|---:|---:|---:|---:|
-| 1K × 1  | 54.3 | **367.4** | **6.77×** | 88 | 76 |
-| 1K × 4  | 202.3 | **1094** | **5.41×** | 113 | 149 |
-| 1K × 16 | 669.7 | **2719** | **4.06×** | 177 | 206 |
-| 1K × 64 | 1609 | **4326** | **2.69×** | 341 | 417 |
-| 8K × 1  | 52.1 | **292.8** | **5.62×** | 642 | 494 |
-| 8K × 4  | 176.9 | **685.0** | **3.87×** | 719 | 818 |
-| 8K × 16 | 454.4 | **1165** | **2.56×** | 1417 | 1250 |
-| 8K × 64 | 792.6 | **1417** | **1.79×** | 2651 | 2852 |
-
-3.76× as a geometric mean. The two pairs agree within 1% at every workload but 1K × 4 (1.4%) and 8K × 4 (6%).
-v2's p90 TTFT is lower than vLLM's at 1K × 1, 8K × 1 and 8K × 16, and 8–32% higher at the other five. On one 1K-token prompt, v2 finished its 906 tokens in 2.24 s and vLLM took 16.72 s.
+The original v2 configuration crashed in adaptive verification on real prompts. For this workload use
+[the separate K4 recipe](configs/engines/vllm-0.33.0-natural-k4.yaml). It delivered **9.2% more correct
+answers per second** than stock MTP4 across 256 and 512 clients (geometric mean, both run orders).
+On 1,024 held-out GSM8K questions, K4 scored 95.39% versus 95.43% across repeated passes. All four
+pairs passed our two-percentage-point noninferiority test for final-answer accuracy. The comparison
+does not establish general chat quality. [Methods, failure and all four pairs](docs/natural.md).
 
 ## v2 results
 
@@ -54,7 +45,7 @@ throughput and lower TTFT are better.
 | 8K × 1  | 164.6 | **284.7**  | **1.73×** | 1.27× | 651  | **498**  |
 | 8K × 4  | 402.9 | **681.3**  | **1.69×** | 1.33× | 1187 | **601**  |
 | 8K × 16 | 809.0 | **1168**   | **1.44×** | 1.26× | 1676 | **1300** |
-| 8K × 64 | 1104  | **1430**   | **1.30×** | 1.16× | 4268 | **2539** |
+| 8K × 64 | 1103.5 | **1430**   | **1.30×** | 1.16× | 4268 | **2539** |
 
 1.52× the recipe's output throughput as a geometric mean, against 1.22× for v1, with lower p90 TTFT at every workload and a
 median TTFT 17–36% lower. Speed-ups are per-pair ratios on one GPU (v1's from its own pairs against the same recipe,
@@ -64,6 +55,74 @@ median TTFT 17–36% lower. Speed-ups are per-pair ratios on one GPU (v1's from 
 > The benchmark asks for a fixed output length (`--ignore-eos`), and most outputs start repeating themselves about a quarter
 > of the way in. Repeated text is easier to draft, so deep speculation scores higher here than on answers that stop on their
 > own ([D-159](docs/DECISIONS.md)). We do not draft from the output's own repeats.
+
+### Tail latency
+
+Against MTP4, the mean of the two runs’ p99 completion times fell 3.7–47.3% across the eight workloads.
+P99 time to first token fell 5.9–23.0%. Streaming had one exception. At 1K × 64, p99 time per
+output token rose 3.5%. These are descriptive per-run percentiles, not pooled estimates.
+
+## 256 and 512 concurrent clients
+
+On December 25 we measured **19.4% more output throughput** across four additional tests
+(geometric mean). Both engines completed 10,752 requests each without a request failure.
+One RTX PRO 6000 per pair, vLLM 0.33.0 MTP4 first and v2 second, seed 0. Each cell below
+shows MTP4 → v2. These are single runs with queueing included, separate from the repeated tests.
+
+| Prompt × clients | Output tok/s | Gain | P99 first token (s) | P99 completion (s) | Exact matches vs reference |
+|---|---:|---:|---:|---:|---:|
+| 1K × 256 | 3,976 → 4,511 | +13.5% | 42.7 → 37.3 | 82.2 → 65.4 | 6/8 → 4/8 |
+| 1K × 512 | 3,960 → 4,504 | +13.7% | 94.6 → 86.2 | 134.6 → 117.3 | 4/8 → 5/8 |
+| 8K × 256 | 1,114 → 1,401 | +25.8% | 190.9 → 152.8 | 288.5 → 224.3 | 4/8 → 5/8 |
+| 8K × 512 | 1,130 → 1,416 | +25.3% | 385.5 → 312.6 | 480.9 → 380.8 | 4/8 → 5/8 |
+
+Both engines passed all eight basic probes each time. Both failed strict greedy equivalence
+against the stored reference. The differences were near ties. Output quality parity remains unverified.
+Doubling clients from 256 to 512 added at most 1.1% throughput for v2 and substantially increased wait times.
+
+We used 10 measured requests and two warmups per client at 1K, four and one at 8K to fit the job limit.
+The first 1K × 512 baseline exhausted host memory during analysis. We discarded the attempt and
+reran both sides after bounding bootstrap memory and omitting an unused interval during normalization.
+The model, decoding settings and request generator stayed unchanged.
+
+Run `python3 scripts/highload-check.py 8192x512` to inspect the [paired records](results/pairs/).
+Use `bash scripts/highload.sh 8192x512` for a dry run. Substitute any of the four input and client combinations.
+
+## How close is Backboard?
+
+We estimate **1.022×** Backboard's [December 18 figures](configs/targets/backboard-2026-12-18.json)
+across eight workloads (geometric mean). That's roughly even. We did not run their engine.
+
+| Input | 1 request | 4 | 16 | 64 |
+|---|---:|---:|---:|---:|
+| 1K | 1.083× | 1.042× | 1.017× | 0.963× |
+| 8K | 0.987× | 1.058× | 1.005× | 1.028× |
+
+Each cell multiplies our mean paired throughput ratio by [Backboard's published vLLM rate](configs/targets/backboard-2026-11-09.json)
+and divides by their revised engine rate. Below 1× favors Backboard. Our 8K × 4 result uses seed 0,
+while theirs averages three seeds. Hardware variation and run noise can change close rankings.
+Run `python3 scripts/audit_gemma.py` to recompute both comparisons from the archived pairs.
+
+## Against vLLM without speculation
+
+Same-GPU pairs against vLLM 0.33.0 with no speculative decoding ([`vllm-0.33.0-nospec`](configs/engines/vllm-0.33.0-nospec.yaml)),
+the same config as below, seed 0, two pairs per workload, one in each order ([D-165](docs/DECISIONS.md)).
+
+Table: output tokens per second and p90 time to first token, mean of the two pairs. Higher throughput and lower TTFT are better.
+
+| Workload<br><sub>input × conc.</sub> | vLLM<br><sub>tok/s</sub> | v2<br><sub>tok/s</sub> | v2<br><sub>speed-up</sub> | vLLM<br><sub>p90 TTFT ms</sub> | v2<br><sub>p90 TTFT ms</sub> |
+|---|---:|---:|---:|---:|---:|
+| 1K × 1  | 54.3 | **367.4** | **6.77×** | 88 | 76 |
+| 1K × 4  | 202.3 | **1094** | **5.41×** | 113 | 149 |
+| 1K × 16 | 669.7 | **2719** | **4.06×** | 177 | 206 |
+| 1K × 64 | 1609 | **4326** | **2.69×** | 341 | 417 |
+| 8K × 1  | 52.1 | **292.8** | **5.62×** | 642 | 494 |
+| 8K × 4  | 176.9 | **685.0** | **3.87×** | 719 | 818 |
+| 8K × 16 | 454.4 | **1165** | **2.56×** | 1417 | 1250 |
+| 8K × 64 | 792.6 | **1417** | **1.79×** | 2651 | 2852 |
+
+3.76× as a geometric mean. The two pairs agree within 1% at every workload but 1K × 4 (1.4%) and 8K × 4 (6%).
+v2's p90 TTFT is lower than vLLM's at 1K × 1, 8K × 1 and 8K × 16, and 8–32% higher at the other five. On one 1K-token prompt, v2 finished its 906 tokens in 2.24 s and vLLM took 16.72 s.
 
 ## What changed since v1
 
@@ -108,7 +167,7 @@ throughput and lower TTFT are better.
 | 8K × 16 | 800.4 | **1007**  | **1.26×** | 1637 | **1327** |
 | 8K × 64 | 1086  | **1264**  | **1.16×** | 5799 | **3005** |
 
-Gemma 4 12B-it BF16 + MTP draft, 1024 output tokens, InferenceX client. p99 TPOT and p99 end-to-end latency per workload:
+Gemma 4 12B-it BF16 + MTP draft, 819–1,024 output tokens, InferenceX client. p99 TPOT and p99 end-to-end latency per workload:
 [`results/summary/SUMMARY.md`](results/summary/SUMMARY.md).
 
 ## What v1 changed
@@ -141,10 +200,15 @@ hardware limit on this GPU (decode at the weight-read floor, prefill at 400–43
 - **Workloads:** the eight from Backboard's [Gemma 4 12B benchmark](https://backboard.io/blog/gemma-4-12b-vllm-sglang-inference)
   (2026-11-09), with its vLLM and SGLang recipes as baselines.
 - **Client:** [InferenceX](https://github.com/SemiAnalysisAI/InferenceX) `bench_serving` ([vendored](third_party/inferencex/)
-  @ `0b991451`): random prompts of 1K or 8K tokens, 1024 output tokens, concurrency 1 / 4 / 16 / 64, 10 requests per
+  @ `0b991451`): random prompts up to 1K or 8K tokens, 819–1,024 output tokens, concurrency 1 / 4 / 16 / 64, 10 requests per
   unit of concurrency.
 
 ## Reproduce
+
+The [December 25 reports](docs/natural.md) include natural stopping, calibration and a failed configuration.
+The [high-load runs](#256-and-512-concurrent-clients) use forced output lengths. The raw InferenceX files
+for both studies are under `results/runs/20261225*/points/`. The [data license](data/natural/LICENSE)
+applies to the included GSM8K excerpts.
 
 ```bash
 scripts/setup.sh                    # venv, pinned-revision and engine-flag checks

@@ -29,6 +29,8 @@ def data_dir() -> Path:
 
 
 def dataset_path(name: str) -> Path:
+    if name in {"gsm-natural-train", "gsm-natural-test"}:
+        return REPO / "data" / "natural" / f"{name}.jsonl"
     return data_dir() / f"{name}.jsonl"
 
 

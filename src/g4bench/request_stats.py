@@ -34,9 +34,15 @@ def _stat(x: np.ndarray, s: str) -> float:
 
 
 def _boot(x: np.ndarray, s: str, iters: int, rng: np.random.Generator) -> tuple[float, float]:
-    idx = rng.integers(0, x.size, size=(iters, x.size))
-    xs = x[idx]
-    vals = xs.mean(axis=1) if s == "mean" else np.percentile(xs, float(s[1:]), axis=1)
+    # Pooled inter-token samples can exceed a million entries. Keep RNG order
+    # unchanged while bounding the number of simultaneous bootstrap draws.
+    batch = max(1, 4_000_000 // x.size)
+    vals = np.empty(iters)
+    for start in range(0, iters, batch):
+        n = min(batch, iters - start)
+        xs = x[rng.integers(0, x.size, size=(n, x.size))]
+        vals[start:start+n] = (xs.mean(axis=1) if s == "mean" else
+                               np.percentile(xs, float(s[1:]), axis=1))
     return float(np.percentile(vals, 2.5)), float(np.percentile(vals, 97.5))
 
 
@@ -64,7 +70,7 @@ def extract(raw: dict[str, Any]) -> dict[str, Any]:
             "ttft": ttft, "tpot": tpot, "e2el": e2el, "itl": pooled, "L": L}
 
 
-def summarize(raw: dict[str, Any], *, conc: int, iters: int = 4000, seed: int = 0) -> dict[str, Any]:
+def summarize(raw: dict[str, Any], *, conc: int, iters: int = 4000, seed: int = 0, include_itl: bool = True) -> dict[str, Any]:
     ex = extract(raw)
     if ex["state"] != "ok":
         return {"state": ex["state"], "reason": ex["reason"]}
@@ -75,6 +81,8 @@ def summarize(raw: dict[str, Any], *, conc: int, iters: int = 4000, seed: int = 
         out["state"] = "no_successful_requests"
         return out
     for name in ("ttft", "tpot", "e2el", "itl"):
+        if name == "itl" and not include_itl:
+            continue
         x = ex[name] * 1000.0  # ms
         rec = {}
         for s in STATS:

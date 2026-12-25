@@ -76,7 +76,8 @@ def normalize(raw: dict[str, Any], *, context: dict[str, Any]) -> dict[str, Any]
     if raw:
         from .request_stats import summarize
 
-        rs = summarize(raw, conc=int(context.get("conc") or raw.get("max_concurrency") or 1))
+        # Normalization never consumes pooled ITL intervals. Keep all raw latencies.
+        rs = summarize(raw, include_itl=False, conc=int(context.get("conc") or raw.get("max_concurrency") or 1))
         rec["req_state"] = rs["state"]
         rec["req_n_ok"] = rs.get("n_ok")
         m = rs.get("metrics", {})
